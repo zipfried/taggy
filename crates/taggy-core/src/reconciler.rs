@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::AtomicBool;
 use std::time::UNIX_EPOCH;
 
 use rusqlite::{OptionalExtension, params};
-use walkdir::WalkDir;
 
 use crate::db::{delete_fts_entry, upsert_fts_entry};
 use crate::error::{Result, TaggyError};
@@ -13,11 +13,17 @@ use crate::hlc::current_wall_ms;
 use crate::id::{EntryId, OpId};
 use crate::oplog::{EntryKind, EntryStatus, Op, OpKind};
 use crate::os_id::OsFileId;
-use crate::path::{
-    TAGGY_DIR, join_rel_path, normalize_rel_path, normalize_rel_str, rel_name, rel_parent,
-};
+use crate::path::{join_rel_path, normalize_rel_str, rel_name, rel_parent};
+use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::Workspace;
-use crate::workspace_fs::is_nested_workspace_dir;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub synced_oplogs: bool,
+    pub missing_ids: Vec<EntryId>,
+    pub restored_present: usize,
+    pub refreshed_hashes: usize,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
@@ -31,20 +37,10 @@ pub struct ReconcileReport {
 }
 
 #[derive(Debug, Clone)]
-struct DiskItem {
-    rel_path: String,
-    kind: EntryKind,
-    size: Option<u64>,
-    mtime_ms: Option<i64>,
-    file_id: Option<OsFileId>,
-}
-
-#[derive(Debug, Clone)]
 struct DbEntry {
     id: EntryId,
     kind: EntryKind,
     rel_path: String,
-    managed: bool,
     size: Option<u64>,
     mtime_ms: Option<i64>,
     quick_hash: Option<String>,
@@ -61,86 +57,48 @@ fn meta_mtime_ms(meta: &std::fs::Metadata) -> Option<i64> {
         .map(|d| d.as_millis() as i64)
 }
 
-fn scan_disk(ws: &Workspace) -> Result<Vec<DiskItem>> {
-    let root = ws.root();
-    let cfg = ws.config();
-    let mut items = Vec::new();
-
-    let mut it = WalkDir::new(root).follow_links(false).into_iter();
-    while let Some(Ok(entry)) = it.next() {
-        let path = entry.path();
-        if path == root {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy();
-        if name == TAGGY_DIR || cfg.should_ignore_name(&name) {
-            if entry.file_type().is_dir() {
-                it.skip_current_dir();
-            }
-            continue;
-        }
-        if entry.file_type().is_dir() && is_nested_workspace_dir(root, path) {
-            // Strict nested workspace boundary: never enter or index nested workspaces.
-            it.skip_current_dir();
-            continue;
-        }
-        let Ok(rel_path) = normalize_rel_path(root, path) else {
-            continue;
-        };
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let kind = if meta.is_dir() {
-            EntryKind::Dir
-        } else if meta.is_file() {
-            EntryKind::File
-        } else {
-            continue;
-        };
-        let size = if kind == EntryKind::File {
-            Some(meta.len())
-        } else {
-            None
-        };
-        let mtime_ms = meta_mtime_ms(&meta);
-        let file_id = OsFileId::from_path(path).ok();
-        items.push(DiskItem {
-            rel_path,
-            kind,
-            size,
-            mtime_ms,
-            file_id,
-        });
+fn os_id_from_meta(abs: &Path, meta: &std::fs::Metadata) -> Option<OsFileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = abs;
+        Some(OsFileId {
+            volume_id: format!("dev:{}", meta.dev()),
+            file_id: format!("ino:{}", meta.ino()),
+        })
     }
-    Ok(items)
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        OsFileId::from_path(abs).ok()
+    }
 }
 
-fn load_db_entries(ws: &Workspace) -> Result<Vec<DbEntry>> {
+fn load_managed_entries(ws: &Workspace) -> Result<Vec<DbEntry>> {
     let mut stmt = ws.conn().prepare(
-        "SELECT e.id, e.kind, e.rel_path, e.managed, e.size, e.mtime_ms,
+        "SELECT e.id, e.kind, e.rel_path, e.size, e.mtime_ms,
                 e.quick_hash, e.content_hash, e.dir_sig, e.status,
                 l.volume_id, l.file_id
          FROM entries e
-         LEFT JOIN local_file_ids l ON l.entry_id = e.id",
+         LEFT JOIN local_file_ids l ON l.entry_id = e.id
+         WHERE e.managed = 1",
     )?;
     let rows = stmt.query_map([], |r| {
         let id_s: String = r.get(0)?;
         let kind_s: String = r.get(1)?;
         let rel_path: String = r.get(2)?;
-        let managed: i64 = r.get(3)?;
-        let size: Option<i64> = r.get(4)?;
-        let mtime_ms: Option<i64> = r.get(5)?;
-        let quick_hash: Option<String> = r.get(6)?;
-        let content_hash: Option<String> = r.get(7)?;
-        let dir_sig: Option<String> = r.get(8)?;
-        let status_s: String = r.get(9)?;
-        let vol: Option<String> = r.get(10)?;
-        let fid: Option<String> = r.get(11)?;
+        let size: Option<i64> = r.get(3)?;
+        let mtime_ms: Option<i64> = r.get(4)?;
+        let quick_hash: Option<String> = r.get(5)?;
+        let content_hash: Option<String> = r.get(6)?;
+        let dir_sig: Option<String> = r.get(7)?;
+        let status_s: String = r.get(8)?;
+        let vol: Option<String> = r.get(9)?;
+        let fid: Option<String> = r.get(10)?;
         Ok(DbEntry {
             id: EntryId::from_str(&id_s).unwrap(),
             kind: EntryKind::parse(&kind_s),
             rel_path,
-            managed: managed != 0,
             size: size.map(|v| v.max(0) as u64),
             mtime_ms,
             quick_hash,
@@ -170,133 +128,269 @@ fn path_affinity_score(old_rel: &str, new_rel: &str) -> (u8, u8, usize) {
 }
 
 impl Workspace {
-    /// Reconcile local disk state and any newly arrived foreign oplogs using the
-    /// 4-level tracking pipeline:
-    /// - L2: local OS File ID `(dev, ino)` / Windows file index
-    /// - L3: file `size -> quick_hash -> full blake3` / dir Jaccard signature
-    /// - L4: mark unmatched managed entries as `missing` (preserving all tags)
-    pub fn reconcile(&mut self) -> Result<ReconcileReport> {
-        let mut report = ReconcileReport {
+    /// Stage 1 (O(managed), zero full-disk scan):
+    /// Sync foreign oplogs and `stat` only managed (tagged) entries at their recorded paths.
+    /// Any absent managed entry IDs are returned in `missing_ids` so the caller can run
+    /// `reconcile_missing_with_scan` using a parallel background scan.
+    pub fn verify_managed(&mut self) -> Result<VerifyReport> {
+        let mut report = VerifyReport {
             synced_oplogs: self.sync_oplogs_if_needed()?,
             ..Default::default()
         };
 
-        let disk_items = scan_disk(self)?;
-        let db_entries = load_db_entries(self)?;
+        // Keep SQLite strictly managed-only: prune any leftover unmanaged rows cleanly.
+        {
+            let tx = self.conn.transaction()?;
+            let unmanaged: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT id FROM entries WHERE managed = 0")?;
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for id in unmanaged {
+                delete_fts_entry(&tx, &id)?;
+                tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+            }
+            tx.commit()?;
+        }
 
-        let disk_by_path: HashMap<String, usize> = disk_items
+        let managed = load_managed_entries(self)?;
+        if managed.is_empty() {
+            return Ok(report);
+        }
+
+        let now_ms = current_wall_ms() as i64;
+        let mut ops: Vec<Op> = Vec::new();
+        let tx = self.conn.transaction()?;
+
+        for db in managed {
+            let abs = join_rel_path(&self.root, &db.rel_path);
+            let meta = std::fs::symlink_metadata(&abs).ok();
+            let matches_kind = meta.as_ref().is_some_and(|m| match db.kind {
+                EntryKind::Dir => m.is_dir(),
+                EntryKind::File => m.is_file(),
+            });
+
+            if !matches_kind {
+                report.missing_ids.push(db.id);
+                continue;
+            }
+
+            let meta = meta.unwrap();
+            let es = db.id.to_string();
+            let size = if db.kind == EntryKind::File {
+                Some(meta.len())
+            } else {
+                None
+            };
+            let mtime_ms = meta_mtime_ms(&meta);
+            let fid = os_id_from_meta(&abs, &meta);
+
+            // Restore if previously missing and reappeared at original path.
+            if db.status == EntryStatus::Missing {
+                let hlc = self.clock.now();
+                tx.execute(
+                    "UPDATE entries SET status = 'present', size = ?1, mtime_ms = ?2, updated_hlc = ?3 WHERE id = ?4",
+                    params![size.map(|v| v as i64), mtime_ms, hlc.to_string(), es],
+                )?;
+                ops.push(Op {
+                    hlc,
+                    op_id: OpId::new_v7(),
+                    kind: OpKind::MoveEntry {
+                        entry_id: db.id,
+                        rel_path: db.rel_path.clone(),
+                    },
+                });
+                report.restored_present += 1;
+            } else if db.size != size || db.mtime_ms != mtime_ms {
+                tx.execute(
+                    "UPDATE entries SET size = ?1, mtime_ms = ?2 WHERE id = ?3",
+                    params![size.map(|v| v as i64), mtime_ms, es],
+                )?;
+            }
+
+            // Only write local_file_ids when changed (avoids pointless write amplification).
+            if let Some(ref f) = fid
+                && db.os_id.as_ref() != Some(f)
+            {
+                set_local_file_id(&tx, &es, f, now_ms)?;
+            }
+
+            let changed = db.size != size || db.mtime_ms != mtime_ms;
+            let needs_hash = match db.kind {
+                EntryKind::File => changed || db.quick_hash.is_none(),
+                EntryKind::Dir => changed || db.dir_sig.is_none(),
+            };
+            if needs_hash {
+                match db.kind {
+                    EntryKind::File => {
+                        let qh = compute_quick_hash(&abs).ok();
+                        let ch = if size.is_some_and(|s| s <= self.config.eager_hash_max_bytes) {
+                            compute_full_hash(&abs).ok()
+                        } else {
+                            None
+                        };
+                        tx.execute(
+                            "UPDATE entries SET quick_hash = ?1, content_hash = ?2 WHERE id = ?3",
+                            params![qh, ch, es],
+                        )?;
+                        report.refreshed_hashes += 1;
+                    }
+                    EntryKind::Dir => {
+                        let sig = DirSignature::from_dir(&abs)
+                            .ok()
+                            .and_then(|s| s.to_json().ok());
+                        tx.execute(
+                            "UPDATE entries SET dir_sig = ?1 WHERE id = ?2",
+                            params![sig, es],
+                        )?;
+                        report.refreshed_hashes += 1;
+                    }
+                }
+            }
+        }
+
+        tx.commit()?;
+        self.persist_ops_and_cursor(&ops)?;
+        Ok(report)
+    }
+
+    /// Stage 2: given a parallel `ScannedItem` list from disk, run L2/L3 tracking
+    /// ONLY for missing managed entries. Never inserts unmanaged files into SQLite.
+    pub fn reconcile_missing_with_scan(
+        &mut self,
+        scanned: &[ScannedItem],
+    ) -> Result<ReconcileReport> {
+        let mut report = ReconcileReport::default();
+        let managed = load_managed_entries(self)?;
+        if managed.is_empty() {
+            return Ok(report);
+        }
+
+        let present_managed_paths: HashSet<String> = managed
+            .iter()
+            .filter(|m| {
+                m.status == EntryStatus::Present
+                    && join_rel_path(&self.root, &m.rel_path).exists()
+            })
+            .map(|m| m.rel_path.clone())
+            .collect();
+
+        let missing_managed: Vec<DbEntry> = managed
+            .into_iter()
+            .filter(|m| !present_managed_paths.contains(m.rel_path.as_str()))
+            .collect();
+
+        if missing_managed.is_empty() {
+            return Ok(report);
+        }
+
+        let candidate_indices: Vec<usize> = scanned
             .iter()
             .enumerate()
-            .map(|(i, d)| (d.rel_path.clone(), i))
-            .collect();
-        let disk_by_os_id: HashMap<OsFileId, usize> = disk_items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| d.file_id.clone().map(|fid| (fid, i)))
+            .filter(|(_, s)| !present_managed_paths.contains(s.rel_path.as_str()))
+            .map(|(i, _)| i)
             .collect();
 
-        let mut matched_disk: HashSet<usize> = HashSet::new();
+        // Build zero-stat inode bucket index from `ScannedItem::ino` (Unix readdir d_ino).
+        let mut by_ino: HashMap<u64, Vec<usize>> = HashMap::new();
+        for &si in &candidate_indices {
+            if let Some(ino) = scanned[si].ino {
+                by_ino.entry(ino).or_default().push(si);
+            }
+        }
+        let by_path: HashMap<&str, usize> = candidate_indices
+            .iter()
+            .map(|&si| (scanned[si].rel_path.as_str(), si))
+            .collect();
+
+        let mut matched_scan: HashSet<usize> = HashSet::new();
         let mut matched_db: HashSet<EntryId> = HashSet::new();
-        let mut exact_path_pairs: Vec<(DbEntry, usize)> = Vec::new();
         let mut l2_moves: Vec<(DbEntry, usize)> = Vec::new();
 
-        // Pass 1: exact rel_path matches (handles unchanged files AND editor atomic saves
-        // that replace the inode at the same path).
-        for db in &db_entries {
-            if db.status == EntryStatus::Present
-                && let Some(&di) = disk_by_path.get(&db.rel_path)
-                && disk_items[di].kind == db.kind
+        // Pass 2: L2 OS File ID match (O(1) inode lookup on Unix, exact vol+ino verify).
+        for db in &missing_managed {
+            if let Some(&si) = by_path.get(db.rel_path.as_str())
+                && !matched_scan.contains(&si)
+                && scanned[si].kind == db.kind
             {
-                matched_disk.insert(di);
+                matched_scan.insert(si);
                 matched_db.insert(db.id);
-                exact_path_pairs.push((db.clone(), di));
-            }
-        }
-
-        // Pass 2: L2 OS File ID matches for entries whose path changed (or previously missing).
-        for db in &db_entries {
-            if matched_db.contains(&db.id) {
+                l2_moves.push((db.clone(), si));
                 continue;
             }
-            if let Some(ref oid) = db.os_id
-                && let Some(&di) = disk_by_os_id.get(oid)
-                && !matched_disk.contains(&di)
-                && disk_items[di].kind == db.kind
-            {
-                matched_disk.insert(di);
-                matched_db.insert(db.id);
-                l2_moves.push((db.clone(), di));
-            }
-        }
-
-        // Pass 2b: restore a missing managed entry if its exact original path reappeared.
-        for db in &db_entries {
-            if matched_db.contains(&db.id) || db.status != EntryStatus::Missing {
-                continue;
-            }
-            if let Some(&di) = disk_by_path.get(&db.rel_path)
-                && !matched_disk.contains(&di)
-                && disk_items[di].kind == db.kind
-            {
-                matched_disk.insert(di);
-                matched_db.insert(db.id);
-                l2_moves.push((db.clone(), di));
-            }
-        }
-
-        // Partition remaining unmatched DB entries and disk items.
-        let mut vanished_unmanaged: Vec<EntryId> = Vec::new();
-        let mut missing_managed: Vec<DbEntry> = Vec::new();
-        for db in &db_entries {
-            if matched_db.contains(&db.id) {
-                continue;
-            }
-            if db.managed {
-                missing_managed.push(db.clone());
+            let Some(ref oid) = db.os_id else { continue };
+            let target_ino = oid.file_id.strip_prefix("ino:").and_then(|s| s.parse::<u64>().ok());
+            if let Some(ino) = target_ino {
+                if let Some(cands) = by_ino.get(&ino) {
+                    for &si in cands {
+                        if matched_scan.contains(&si) || scanned[si].kind != db.kind {
+                            continue;
+                        }
+                        let abs = join_rel_path(&self.root, &scanned[si].rel_path);
+                        if let Ok(actual) = OsFileId::from_path(&abs)
+                            && &actual == oid
+                        {
+                            matched_scan.insert(si);
+                            matched_db.insert(db.id);
+                            l2_moves.push((db.clone(), si));
+                            break;
+                        }
+                    }
+                }
             } else {
-                vanished_unmanaged.push(db.id);
+                // Non-Unix fallback: compare full OsFileId on candidate items of matching kind.
+                for &si in &candidate_indices {
+                    if matched_scan.contains(&si) || scanned[si].kind != db.kind {
+                        continue;
+                    }
+                    let abs = join_rel_path(&self.root, &scanned[si].rel_path);
+                    if let Ok(actual) = OsFileId::from_path(&abs)
+                        && &actual == oid
+                    {
+                        matched_scan.insert(si);
+                        matched_db.insert(db.id);
+                        l2_moves.push((db.clone(), si));
+                        break;
+                    }
+                }
             }
         }
-        let mut unmatched_disk: Vec<usize> = (0..disk_items.len())
-            .filter(|i| !matched_disk.contains(i))
+
+        let mut remaining_missing: Vec<DbEntry> = missing_managed
+            .into_iter()
+            .filter(|m| !matched_db.contains(&m.id))
+            .collect();
+        let remaining_scan: Vec<usize> = candidate_indices
+            .into_iter()
+            .filter(|si| !matched_scan.contains(si))
             .collect();
 
         // Pass 3: L3 content/structure fingerprint matching.
         let mut l3_moves: Vec<(DbEntry, usize)> = Vec::new();
-        if !missing_managed.is_empty() && !unmatched_disk.is_empty() {
-            let root = self.root.clone();
+        if !remaining_missing.is_empty() && !remaining_scan.is_empty() {
             let (file_matches, dir_matches) =
-                match_l3(&root, &missing_managed, &disk_items, &unmatched_disk);
-            let mut matched_missing_ids: HashSet<EntryId> = HashSet::new();
-            for (db, di) in file_matches.into_iter().chain(dir_matches) {
-                matched_disk.insert(di);
+                match_l3(&self.root, &remaining_missing, scanned, &remaining_scan);
+            let mut l3_ids: HashSet<EntryId> = HashSet::new();
+            for (db, si) in file_matches.into_iter().chain(dir_matches) {
+                matched_scan.insert(si);
                 matched_db.insert(db.id);
-                matched_missing_ids.insert(db.id);
-                l3_moves.push((db, di));
+                l3_ids.insert(db.id);
+                l3_moves.push((db, si));
             }
-            missing_managed.retain(|m| !matched_missing_ids.contains(&m.id));
-            unmatched_disk.retain(|di| !matched_disk.contains(di));
+            remaining_missing.retain(|m| !l3_ids.contains(&m.id));
         }
 
         let mut ops: Vec<Op> = Vec::new();
         let now_ms = current_wall_ms() as i64;
         let tx = self.conn.transaction()?;
 
-        // Delete vanished unmanaged entries first so their paths are freed.
-        for eid in &vanished_unmanaged {
-            let es = eid.to_string();
-            delete_fts_entry(&tx, &es)?;
-            tx.execute("DELETE FROM entries WHERE id = ?1", params![es])?;
-            report.removed_unmanaged += 1;
-        }
-
-        // Apply L2 & L3 moves using a temporary sentinel path to prevent swaps/case-only collisions.
+        // Apply L2 & L3 moves using temporary sentinel paths to avoid swap/case-only collisions.
         let mut all_moves: Vec<(DbEntry, usize, bool)> = Vec::new();
-        for (db, di) in l2_moves {
-            all_moves.push((db, di, false));
+        for (db, si) in l2_moves {
+            all_moves.push((db, si, false));
         }
-        for (db, di) in l3_moves {
-            all_moves.push((db, di, true));
+        for (db, si) in l3_moves {
+            all_moves.push((db, si, true));
         }
 
         for (idx, (db, _, _)) in all_moves.iter().enumerate() {
@@ -307,33 +401,43 @@ impl Workspace {
             )?;
         }
 
-        for (db, di, is_l3) in all_moves {
-            let disk = &disk_items[di];
+        for (db, si, is_l3) in all_moves {
+            let item = &scanned[si];
             let es = db.id.to_string();
+            let abs = join_rel_path(&self.root, &item.rel_path);
+            let meta = std::fs::symlink_metadata(&abs).ok();
+            let size = if item.kind == EntryKind::File {
+                meta.as_ref().map(|m| m.len())
+            } else {
+                None
+            };
+            let mtime_ms = meta.as_ref().and_then(meta_mtime_ms);
+            let fid = meta.as_ref().and_then(|m| os_id_from_meta(&abs, m));
             let hlc = self.clock.now();
+
             tx.execute(
                 "UPDATE entries
                  SET rel_path = ?1, size = ?2, mtime_ms = ?3, status = 'present', updated_hlc = ?4
                  WHERE id = ?5",
                 params![
-                    disk.rel_path,
-                    disk.size.map(|v| v as i64),
-                    disk.mtime_ms,
+                    item.rel_path,
+                    size.map(|v| v as i64),
+                    mtime_ms,
                     hlc.to_string(),
                     es
                 ],
             )?;
-            upsert_fts_entry(&tx, &es, &disk.rel_path)?;
-            if let Some(ref fid) = disk.file_id {
-                set_local_file_id(&tx, &es, fid, now_ms)?;
+            upsert_fts_entry(&tx, &es, &item.rel_path)?;
+            if let Some(ref f) = fid {
+                set_local_file_id(&tx, &es, f, now_ms)?;
             }
-            if db.managed && (db.rel_path != disk.rel_path || db.status == EntryStatus::Missing) {
+            if db.rel_path != item.rel_path || db.status == EntryStatus::Missing {
                 ops.push(Op {
                     hlc,
                     op_id: OpId::new_v7(),
                     kind: OpKind::MoveEntry {
                         entry_id: db.id,
-                        rel_path: disk.rel_path.clone(),
+                        rel_path: item.rel_path.clone(),
                     },
                 });
             }
@@ -344,8 +448,8 @@ impl Workspace {
             }
         }
 
-        // L4: mark unmatched managed entries as `missing` (never drop tags!).
-        for db in missing_managed {
+        // Pass 4 (L4): mark remaining unmatched managed entries as `missing` (never drop tags!).
+        for db in remaining_missing {
             if db.status == EntryStatus::Present {
                 let hlc = self.clock.now();
                 tx.execute(
@@ -365,87 +469,27 @@ impl Workspace {
             }
         }
 
-        // Refresh metadata, local_file_ids, and fingerprints on exact-path matches.
-        for (db, di) in exact_path_pairs {
-            let disk = &disk_items[di];
-            let es = db.id.to_string();
-            let changed = db.size != disk.size || db.mtime_ms != disk.mtime_ms;
-            if changed {
-                tx.execute(
-                    "UPDATE entries SET size = ?1, mtime_ms = ?2 WHERE id = ?3",
-                    params![disk.size.map(|v| v as i64), disk.mtime_ms, es],
-                )?;
-            }
-            if let Some(ref fid) = disk.file_id {
-                set_local_file_id(&tx, &es, fid, now_ms)?;
-            }
-            if db.managed {
-                let needs_hash = match db.kind {
-                    EntryKind::File => changed || db.quick_hash.is_none(),
-                    EntryKind::Dir => changed || db.dir_sig.is_none(),
-                };
-                if needs_hash {
-                    let abs = join_rel_path(&self.root, &disk.rel_path);
-                    match db.kind {
-                        EntryKind::File => {
-                            let qh = compute_quick_hash(&abs).ok();
-                            let ch = if disk
-                                .size
-                                .is_some_and(|s| s <= self.config.eager_hash_max_bytes)
-                            {
-                                compute_full_hash(&abs).ok()
-                            } else {
-                                None
-                            };
-                            tx.execute(
-                                "UPDATE entries SET quick_hash = ?1, content_hash = ?2 WHERE id = ?3",
-                                params![qh, ch, es],
-                            )?;
-                            report.refreshed_hashes += 1;
-                        }
-                        EntryKind::Dir => {
-                            let sig = DirSignature::from_dir(&abs)
-                                .ok()
-                                .and_then(|s| s.to_json().ok());
-                            tx.execute(
-                                "UPDATE entries SET dir_sig = ?1 WHERE id = ?2",
-                                params![sig, es],
-                            )?;
-                            report.refreshed_hashes += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Insert newly discovered unmanaged disk items.
-        for di in unmatched_disk {
-            let disk = &disk_items[di];
-            let id = EntryId::new_v7();
-            let es = id.to_string();
-            let hlc_s = self.clock.now().to_string();
-            tx.execute(
-                "INSERT INTO entries (id, kind, rel_path, managed, size, mtime_ms, status, created_hlc, updated_hlc)
-                 VALUES (?1, ?2, ?3, 0, ?4, ?5, 'present', ?6, ?6)",
-                params![
-                    es,
-                    disk.kind.as_str(),
-                    disk.rel_path,
-                    disk.size.map(|v| v as i64),
-                    disk.mtime_ms,
-                    hlc_s
-                ],
-            )?;
-            upsert_fts_entry(&tx, &es, &disk.rel_path)?;
-            if let Some(ref fid) = disk.file_id {
-                set_local_file_id(&tx, &es, fid, now_ms)?;
-            }
-            report.added_local += 1;
-        }
-
         tx.commit()?;
         self.persist_ops_and_cursor(&ops)?;
         Ok(report)
+    }
+
+    /// Synchronous two-stage reconcile: fast-paths when all managed entries are intact,
+    /// falling back to the parallel `rayon` scan only if any managed entry is missing.
+    pub fn reconcile(&mut self) -> Result<ReconcileReport> {
+        let vr = self.verify_managed()?;
+        if vr.missing_ids.is_empty() {
+            return Ok(ReconcileReport {
+                synced_oplogs: vr.synced_oplogs,
+                refreshed_hashes: vr.refreshed_hashes,
+                ..Default::default()
+            });
+        }
+        let scanned = scan_workspace_parallel(&self.root, &self.config, &AtomicBool::new(false));
+        let mut rep = self.reconcile_missing_with_scan(&scanned)?;
+        rep.synced_oplogs = vr.synced_oplogs;
+        rep.refreshed_hashes = vr.refreshed_hashes;
+        Ok(rep)
     }
 
     // -------------------------------------------------------------------------
@@ -474,28 +518,13 @@ impl Workspace {
     }
 
     pub fn rename_entry(&mut self, entry_id: EntryId, new_name: &str) -> Result<String> {
-        let seg = new_name.trim();
-        if seg.is_empty() || seg.contains('/') || seg.contains('\\') || seg == "." || seg == ".." {
-            return Err(TaggyError::InvalidPath(format!("invalid name: {new_name}")));
-        }
-        let (old_rel, _kind, _managed) = self.fetch_entry_basic(entry_id)?;
-        let new_rel = match rel_parent(&old_rel) {
-            Some(parent) => normalize_rel_str(&format!("{parent}/{seg}"))?,
-            None => normalize_rel_str(seg)?,
-        };
-        self.apply_in_app_move(entry_id, &old_rel, &new_rel)?;
-        Ok(new_rel)
+        let (old_rel, _, _) = self.fetch_entry_basic(entry_id)?;
+        self.rename_path(&old_rel, new_name)
     }
 
     pub fn move_entry(&mut self, entry_id: EntryId, dest_dir_rel: Option<&str>) -> Result<String> {
-        let (old_rel, _kind, _managed) = self.fetch_entry_basic(entry_id)?;
-        let name = rel_name(&old_rel);
-        let new_rel = match dest_dir_rel.filter(|p| !p.trim().is_empty()) {
-            Some(dest) => normalize_rel_str(&format!("{dest}/{name}"))?,
-            None => normalize_rel_str(name)?,
-        };
-        self.apply_in_app_move(entry_id, &old_rel, &new_rel)?;
-        Ok(new_rel)
+        let (old_rel, _, _) = self.fetch_entry_basic(entry_id)?;
+        self.move_path(&old_rel, dest_dir_rel)
     }
 
     fn fetch_entry_basic(&self, entry_id: EntryId) -> Result<(String, EntryKind, bool)> {
@@ -515,74 +544,12 @@ impl Workspace {
             .ok_or(TaggyError::EntryNotFound(entry_id))
     }
 
-    fn apply_in_app_move(
-        &mut self,
-        entry_id: EntryId,
-        old_rel: &str,
-        new_rel: &str,
-    ) -> Result<()> {
-        if old_rel == new_rel {
-            return Ok(());
-        }
-        let old_abs = join_rel_path(&self.root, old_rel);
-        let new_abs = join_rel_path(&self.root, new_rel);
-        if let Some(parent) = new_abs.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::rename(&old_abs, &new_abs)?;
-
-        let prefix = format!("{old_rel}/%");
-        let mut to_update: Vec<(EntryId, String, bool)> = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, rel_path, managed FROM entries
-                 WHERE status = 'present' AND (id = ?1 OR rel_path LIKE ?2)",
-            )?;
-            let rows = stmt.query_map(params![entry_id.to_string(), prefix], |r| {
-                Ok((
-                    EntryId::from_str(&r.get::<_, String>(0)?).unwrap(),
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                ))
-            })?;
-            for row in rows {
-                to_update.push(row?);
-            }
-        }
-
-        let mut ops = Vec::new();
-        let tx = self.conn.transaction()?;
-        for (eid, cur_rel, managed) in to_update {
-            let updated_rel = if cur_rel == old_rel {
-                new_rel.to_string()
-            } else {
-                let suffix = cur_rel.strip_prefix(&format!("{old_rel}/")).unwrap();
-                format!("{new_rel}/{suffix}")
-            };
-            let hlc = self.clock.now();
-            tx.execute(
-                "UPDATE entries SET rel_path = ?1, updated_hlc = ?2 WHERE id = ?3",
-                params![updated_rel, hlc.to_string(), eid.to_string()],
-            )?;
-            upsert_fts_entry(&tx, &eid.to_string(), &updated_rel)?;
-            if managed {
-                ops.push(Op {
-                    hlc,
-                    op_id: OpId::new_v7(),
-                    kind: OpKind::MoveEntry {
-                        entry_id: eid,
-                        rel_path: updated_rel,
-                    },
-                });
-            }
-        }
-        tx.commit()?;
-        self.persist_ops_and_cursor(&ops)?;
-        Ok(())
-    }
-
     /// Manually relink a `missing` managed entry to an existing relative path on disk.
-    pub fn relink_missing(&mut self, missing_entry_id: EntryId, target_rel_path: &str) -> Result<()> {
+    pub fn relink_missing(
+        &mut self,
+        missing_entry_id: EntryId,
+        target_rel_path: &str,
+    ) -> Result<()> {
         let target_rel = normalize_rel_str(target_rel_path)?;
         let abs = join_rel_path(&self.root, &target_rel);
         if !abs.exists() {
@@ -595,12 +562,11 @@ impl Workspace {
             None
         };
         let mtime_ms = meta_mtime_ms(&meta);
-        let os_id = OsFileId::from_path(&abs).ok();
+        let os_id = os_id_from_meta(&abs, &meta);
         let now_ms = current_wall_ms() as i64;
         let hlc = self.clock.now();
 
         let tx = self.conn.transaction()?;
-        // Drop any unmanaged entry currently occupying target_rel.
         if let Some(unmanaged_id) = tx
             .query_row(
                 "SELECT id FROM entries WHERE rel_path = ?1 AND status = 'present' AND managed = 0",
@@ -617,7 +583,13 @@ impl Workspace {
             "UPDATE entries
              SET rel_path = ?1, size = ?2, mtime_ms = ?3, status = 'present', updated_hlc = ?4
              WHERE id = ?5",
-            params![target_rel, size.map(|v| v as i64), mtime_ms, hlc.to_string(), ms],
+            params![
+                target_rel,
+                size.map(|v| v as i64),
+                mtime_ms,
+                hlc.to_string(),
+                ms
+            ],
         )?;
         upsert_fts_entry(&tx, &ms, &target_rel)?;
         if let Some(ref fid) = os_id {
@@ -693,22 +665,25 @@ type MatchPair = (DbEntry, usize);
 fn match_l3(
     root: &Path,
     missing: &[DbEntry],
-    disk: &[DiskItem],
-    unmatched_disk: &[usize],
+    scanned: &[ScannedItem],
+    unmatched_scan: &[usize],
 ) -> (Vec<MatchPair>, Vec<MatchPair>) {
-    // Files: size -> quick_hash -> content_hash with path affinity disambiguation.
-    let mut disk_quick_cache: HashMap<usize, Option<String>> = HashMap::new();
-    let mut disk_full_cache: HashMap<usize, Option<String>> = HashMap::new();
-    let mut used_disk: HashSet<usize> = HashSet::new();
-    let mut file_matches: Vec<(DbEntry, usize)> = Vec::new();
+    let mut quick_cache: HashMap<usize, Option<String>> = HashMap::new();
+    let mut full_cache: HashMap<usize, Option<String>> = HashMap::new();
+    let mut used_scan: HashSet<usize> = HashSet::new();
+    let mut file_matches: Vec<MatchPair> = Vec::new();
 
-    // Group unmatched disk files by byte size.
-    let mut disk_files_by_size: HashMap<u64, Vec<usize>> = HashMap::new();
-    for &di in unmatched_disk {
-        if disk[di].kind == EntryKind::File
-            && let Some(sz) = disk[di].size
-        {
-            disk_files_by_size.entry(sz).or_default().push(di);
+    // Only stat unmatched scanned files if we actually have missing managed files!
+    let has_missing_files = missing.iter().any(|m| m.kind == EntryKind::File && m.size.is_some());
+    let mut scan_files_by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+    if has_missing_files {
+        for &si in unmatched_scan {
+            if scanned[si].kind == EntryKind::File {
+                let abs = join_rel_path(root, &scanned[si].rel_path);
+                if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+                    scan_files_by_size.entry(meta.len()).or_default().push(si);
+                }
+            }
         }
     }
 
@@ -720,97 +695,101 @@ fn match_l3(
         let Some(ref db_qh) = db.quick_hash else {
             continue;
         };
-        let Some(cands) = disk_files_by_size.get(&sz) else {
+        let Some(cands) = scan_files_by_size.get(&sz) else {
             continue;
         };
 
         let mut scored: Vec<((u8, u8, usize), usize)> = Vec::new();
-        for &di in cands {
-            if used_disk.contains(&di) {
+        for &si in cands {
+            if used_scan.contains(&si) {
                 continue;
             }
-            let abs = join_rel_path(root, &disk[di].rel_path);
-            let qh = disk_quick_cache
-                .entry(di)
+            let abs = join_rel_path(root, &scanned[si].rel_path);
+            let qh = quick_cache
+                .entry(si)
                 .or_insert_with(|| compute_quick_hash(&abs).ok());
             if qh.as_deref() != Some(db_qh.as_str()) {
                 continue;
             }
             if let Some(ref db_ch) = db.content_hash {
-                let ch = disk_full_cache
-                    .entry(di)
+                let ch = full_cache
+                    .entry(si)
                     .or_insert_with(|| compute_full_hash(&abs).ok());
                 if ch.as_deref() != Some(db_ch.as_str()) {
                     continue;
                 }
             }
-            scored.push((path_affinity_score(&db.rel_path, &disk[di].rel_path), di));
+            scored.push((path_affinity_score(&db.rel_path, &scanned[si].rel_path), si));
         }
 
         if scored.is_empty() {
             continue;
         }
         scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-        // Auto-relink ONLY if there is a unique best candidate.
         if scored.len() == 1 || scored[0].0 > scored[1].0 {
             let best = scored[0].1;
-            used_disk.insert(best);
+            used_scan.insert(best);
             file_matches.push((db.clone(), best));
         }
     }
 
-    // Directories: Jaccard similarity on direct children.
-    let new_dirs: Vec<(usize, DirSignature)> = unmatched_disk
-        .iter()
-        .copied()
-        .filter(|&di| disk[di].kind == EntryKind::Dir && !used_disk.contains(&di))
-        .filter_map(|di| {
-            let abs = join_rel_path(root, &disk[di].rel_path);
-            DirSignature::from_dir(&abs).ok().map(|s| (di, s))
-        })
-        .collect();
+    // Directories: Jaccard similarity on direct children (only if missing managed dirs exist).
+    let has_missing_dirs = missing.iter().any(|m| m.kind == EntryKind::Dir && m.dir_sig.is_some());
+    let mut dir_matches: Vec<MatchPair> = Vec::new();
+    if has_missing_dirs {
+        let new_dirs: Vec<(usize, DirSignature)> = unmatched_scan
+            .iter()
+            .copied()
+            .filter(|&si| scanned[si].kind == EntryKind::Dir && !used_scan.contains(&si))
+            .filter_map(|si| {
+                let abs = join_rel_path(root, &scanned[si].rel_path);
+                DirSignature::from_dir(&abs).ok().map(|s| (si, s))
+            })
+            .collect();
 
-    let mut dir_matches: Vec<(DbEntry, usize)> = Vec::new();
-    for db in missing {
-        if db.kind != EntryKind::Dir {
-            continue;
-        }
-        let Some(ref sig_json) = db.dir_sig else {
-            continue;
-        };
-        let Ok(db_sig) = DirSignature::from_json(sig_json) else {
-            continue;
-        };
-        if db_sig.children.is_empty() {
-            continue;
-        }
-
-        let mut scored: Vec<(i64, (u8, u8, usize), usize)> = Vec::new();
-        for (di, dsig) in &new_dirs {
-            if used_disk.contains(di) {
+        for db in missing {
+            if db.kind != EntryKind::Dir {
                 continue;
             }
-            let (sim, inter) = db_sig.similarity(dsig);
-            let strong = sim >= 0.8
-                && (inter >= 2
-                    || (inter == 1 && db_sig.children.len() == 1 && dsig.children.len() == 1));
-            if strong {
-                let sim_key = (sim * 1_000_000.0) as i64;
-                scored.push((
-                    sim_key,
-                    path_affinity_score(&db.rel_path, &disk[*di].rel_path),
-                    *di,
-                ));
+            let Some(ref sig_json) = db.dir_sig else {
+                continue;
+            };
+            let Ok(db_sig) = DirSignature::from_json(sig_json) else {
+                continue;
+            };
+            if db_sig.children.is_empty() {
+                continue;
             }
-        }
-        if scored.is_empty() {
-            continue;
-        }
-        scored.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
-        if scored.len() == 1 || (scored[0].0, scored[0].1) > (scored[1].0, scored[1].1) {
-            let best = scored[0].2;
-            used_disk.insert(best);
-            dir_matches.push((db.clone(), best));
+
+            let mut scored: Vec<(i64, (u8, u8, usize), usize)> = Vec::new();
+            for (si, dsig) in &new_dirs {
+                if used_scan.contains(si) {
+                    continue;
+                }
+                let (sim, inter) = db_sig.similarity(dsig);
+                let strong = sim >= 0.8
+                    && (inter >= 2
+                        || (inter == 1
+                            && db_sig.children.len() == 1
+                            && dsig.children.len() == 1));
+                if strong {
+                    let sim_key = (sim * 1_000_000.0) as i64;
+                    scored.push((
+                        sim_key,
+                        path_affinity_score(&db.rel_path, &scanned[*si].rel_path),
+                        *si,
+                    ));
+                }
+            }
+            if scored.is_empty() {
+                continue;
+            }
+            scored.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+            if scored.len() == 1 || (scored[0].0, scored[0].1) > (scored[1].0, scored[1].1) {
+                let best = scored[0].2;
+                used_scan.insert(best);
+                dir_matches.push((db.clone(), best));
+            }
         }
     }
 
@@ -824,6 +803,30 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn reconcile_skips_unmanaged_files_and_fast_paths_when_intact() {
+        let dir = tempdir().unwrap();
+        for i in 0..50 {
+            std::fs::write(dir.path().join(format!("unmanaged_{i}.wav")), b"raw").unwrap();
+        }
+        std::fs::write(dir.path().join("tagged.wav"), b"tagged").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t = ws.ensure_tag_path("drums").unwrap();
+        ws.tag_path("tagged.wav", EntryKind::File, t).unwrap();
+
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 0);
+        assert_eq!(rep.moved_l3, 0);
+        assert_eq!(rep.marked_missing, 0);
+
+        let count: i64 = ws
+            .conn()
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
     fn l2_tracks_external_rename_of_tagged_file_and_dir() {
         let dir = tempdir().unwrap();
         let f = dir.path().join("kick.wav");
@@ -833,23 +836,18 @@ mod tests {
         std::fs::write(d.join("lead.wav"), b"lead bytes").unwrap();
 
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
-        ws.reconcile().unwrap();
-
         let t_kick = ws.ensure_tag_path("drums/kick").unwrap();
         let t_stem = ws.ensure_tag_path("stem").unwrap();
-        let ef = ws.ensure_entry_for_path("kick.wav", EntryKind::File, None, None).unwrap();
-        let ed = ws.ensure_entry_for_path("vocals", EntryKind::Dir, None, None).unwrap();
-        ws.tag_entry(ef, t_kick).unwrap();
-        ws.tag_entry(ed, t_stem).unwrap();
+        let ef = ws.tag_path("kick.wav", EntryKind::File, t_kick).unwrap();
+        let ed = ws.tag_path("vocals", EntryKind::Dir, t_stem).unwrap();
 
-        // External same-volume rename & move
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         std::fs::rename(&f, dir.path().join("sub/kick_new.wav")).unwrap();
         std::fs::rename(&d, dir.path().join("vox_moved")).unwrap();
 
         let rep = ws.reconcile().unwrap();
-        // 3 moves: kick.wav, vocals/, AND unmanaged vocals/lead.wav -> vox_moved/lead.wav
-        assert_eq!(rep.moved_l2, 3);
+        // Only the 2 managed entries are tracked!
+        assert_eq!(rep.moved_l2, 2);
         assert_eq!(ws.missing_count().unwrap(), 0);
         assert_eq!(ws.entry_explicit_tags(ef).unwrap(), vec![t_kick]);
         assert_eq!(ws.entry_explicit_tags(ed).unwrap(), vec![t_stem]);
@@ -866,15 +864,11 @@ mod tests {
         std::fs::write(d.join("b.wav"), b"bbbb").unwrap();
 
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
-        ws.reconcile().unwrap();
         let t_synth = ws.ensure_tag_path("synth").unwrap();
         let t_pack = ws.ensure_tag_path("pack").unwrap();
-        let ef = ws.ensure_entry_for_path("pad.wav", EntryKind::File, None, None).unwrap();
-        let ed = ws.ensure_entry_for_path("stems", EntryKind::Dir, None, None).unwrap();
-        ws.tag_entry(ef, t_synth).unwrap();
-        ws.tag_entry(ed, t_pack).unwrap();
+        let ef = ws.tag_path("pad.wav", EntryKind::File, t_synth).unwrap();
+        let ed = ws.tag_path("stems", EntryKind::Dir, t_pack).unwrap();
 
-        // Copy + delete -> brand new inode
         let f_new = dir.path().join("pad_moved.wav");
         std::fs::copy(&f, &f_new).unwrap();
         std::fs::remove_file(&f).unwrap();
@@ -899,12 +893,9 @@ mod tests {
         std::fs::write(&f, b"v1").unwrap();
 
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
-        ws.reconcile().unwrap();
         let t = ws.ensure_tag_path("doc").unwrap();
-        let e = ws.ensure_entry_for_path("notes.md", EntryKind::File, None, None).unwrap();
-        ws.tag_entry(e, t).unwrap();
+        let e = ws.tag_path("notes.md", EntryKind::File, t).unwrap();
 
-        // Simulate editor atomic save: write temp -> rename over original (new inode).
         let tmp = dir.path().join("notes.md.tmp");
         std::fs::write(&tmp, b"v2 updated content").unwrap();
         std::fs::rename(&tmp, &f).unwrap();
@@ -921,12 +912,9 @@ mod tests {
         std::fs::write(&orig, b"identical bytes everywhere").unwrap();
 
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
-        ws.reconcile().unwrap();
         let t = ws.ensure_tag_path("sample").unwrap();
-        let e = ws.ensure_entry_for_path("orig.bin", EntryKind::File, None, None).unwrap();
-        ws.tag_entry(e, t).unwrap();
+        let e = ws.tag_path("orig.bin", EntryKind::File, t).unwrap();
 
-        // Create two identical copies in same dir with different names and delete orig.
         std::fs::copy(&orig, dir.path().join("copy_1.bin")).unwrap();
         std::fs::copy(&orig, dir.path().join("copy_2.bin")).unwrap();
         std::fs::remove_file(&orig).unwrap();
@@ -944,10 +932,8 @@ mod tests {
         std::fs::write(&f, b"pdf-1").unwrap();
 
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
-        ws.reconcile().unwrap();
         let t = ws.ensure_tag_path("ref").unwrap();
-        let e = ws.ensure_entry_for_path("ref.pdf", EntryKind::File, None, None).unwrap();
-        ws.tag_entry(e, t).unwrap();
+        let e = ws.tag_path("ref.pdf", EntryKind::File, t).unwrap();
 
         std::fs::remove_file(&f).unwrap();
         ws.reconcile().unwrap();
@@ -976,16 +962,12 @@ mod tests {
         std::fs::write(sub.join("inside.txt"), b"inside").unwrap();
 
         let _sub_ws = Workspace::init_and_open(&sub).unwrap();
-        let mut root_ws = Workspace::init_and_open(dir.path()).unwrap();
-        root_ws.reconcile().unwrap();
+        let root_ws = Workspace::init_and_open(dir.path()).unwrap();
 
-        let spec = root_ws.parse_query("").unwrap();
-        let paths: Vec<String> = root_ws
-            .query(&spec)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.rel_path)
-            .collect();
+        let browse = root_ws
+            .read_dir_merged(None, crate::query::SortOrder::NameAsc)
+            .unwrap();
+        let paths: Vec<String> = browse.into_iter().map(|r| r.rel_path).collect();
         assert_eq!(paths, vec!["top.txt"]);
     }
 
@@ -998,14 +980,10 @@ mod tests {
 
         let mut ws_a = Workspace::init_and_open(d_a.path()).unwrap();
         let mut ws_b = Workspace::init_and_open(d_b.path()).unwrap();
-        ws_a.reconcile().unwrap();
-        ws_b.reconcile().unwrap();
 
         let drums = ws_a.ensure_tag_path("drums").unwrap();
-        let e_a = ws_a.ensure_entry_for_path("song.wav", EntryKind::File, None, None).unwrap();
-        ws_a.tag_entry(e_a, drums).unwrap();
+        let e_a = ws_a.tag_path("song.wav", EntryKind::File, drums).unwrap();
 
-        // Simulate Syncthing copying ws_a's oplog into ws_b's oplog dir.
         for f in std::fs::read_dir(oplog_dir(d_a.path())).unwrap() {
             let f = f.unwrap();
             std::fs::copy(f.path(), oplog_dir(d_b.path()).join(f.file_name())).unwrap();
