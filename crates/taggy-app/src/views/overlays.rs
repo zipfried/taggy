@@ -231,6 +231,7 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
         ModalKind::RenameEntry(_)
         | ModalKind::NewFolder
         | ModalKind::NewTag(_)
+        | ModalKind::MergeTag(_)
         | ModalKind::RelinkEntry(_) => div().into_any_element(),
     };
 

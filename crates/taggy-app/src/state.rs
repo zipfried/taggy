@@ -964,6 +964,27 @@ impl TaggyApp {
                 }
                 self.close_modal(window, cx);
             }
+            ModalKind::MergeTag(source_id) => {
+                if !trimmed.is_empty()
+                    && let Some(ws) = &mut self.workspace
+                {
+                    match ws.resolve_tag_path(&trimmed) {
+                        Ok(Some(target_id)) => match ws.merge_tags(source_id, target_id) {
+                            Ok(()) => {
+                                self.filter_chips.retain(|c| c.tag_id != source_id);
+                                self.refresh_all(cx);
+                                self.status_flash = Some(format!("merged → {trimmed}"));
+                            }
+                            Err(err) => self.status_flash = Some(err.to_string()),
+                        },
+                        Ok(None) => {
+                            self.status_flash = Some(format!("tag not found: {trimmed}"));
+                        }
+                        Err(err) => self.status_flash = Some(err.to_string()),
+                    }
+                }
+                self.close_modal(window, cx);
+            }
             ModalKind::RelinkEntry(eid) => {
                 if !trimmed.is_empty()
                     && let Some(ws) = &mut self.workspace
@@ -1057,6 +1078,24 @@ impl TaggyApp {
                     cx.notify();
                 }
             }
+            CommandId::MergeActiveTag => {
+                if self.filter_chips.len() == 1 {
+                    let tid = self.filter_chips[0].tag_id;
+                    self.open_modal(ModalKind::MergeTag(tid), "", window, cx);
+                } else {
+                    self.status_flash = Some("select 1 tag filter".into());
+                    cx.notify();
+                }
+            }
+            CommandId::CompactSnapshot => {
+                if let Some(ws) = &mut self.workspace {
+                    match ws.compact_snapshot() {
+                        Ok(_) => self.status_flash = Some("compacted".into()),
+                        Err(err) => self.status_flash = Some(err.to_string()),
+                    }
+                    cx.notify();
+                }
+            }
         }
     }
 }
@@ -1118,6 +1157,8 @@ pub enum CommandId {
     RelinkMissing,
     PurgeMissing,
     DeleteActiveTag,
+    MergeActiveTag,
+    CompactSnapshot,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1174,6 +1215,14 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::DeleteActiveTag,
         label: "Delete Active Tag",
+    },
+    CommandItem {
+        id: CommandId::MergeActiveTag,
+        label: "Merge Active Tag…",
+    },
+    CommandItem {
+        id: CommandId::CompactSnapshot,
+        label: "Compact Snapshot",
     },
 ];
 

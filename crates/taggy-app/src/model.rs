@@ -26,6 +26,7 @@ pub enum ModalKind {
     RenameEntry(EntryId),
     NewFolder,
     NewTag(Option<TagId>),
+    MergeTag(TagId),
     RelinkEntry(EntryId),
 }
 
