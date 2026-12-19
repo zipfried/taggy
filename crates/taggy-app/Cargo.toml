@@ -1,0 +1,8 @@
+[package]
+name = "taggy-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui-kit = "1.0.0"
+taggy-core = { path = "../taggy-core" }

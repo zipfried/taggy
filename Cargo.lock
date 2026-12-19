@@ -6487,11 +6487,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "taggy"
+name = "taggy-app"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "taggy-core",
 ]
+
+[[package]]
+name = "taggy-core"
+version = "0.1.0"
 
 [[package]]
 name = "target-features"
