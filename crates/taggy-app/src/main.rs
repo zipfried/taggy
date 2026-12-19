@@ -1,6 +1,7 @@
 mod actions;
 mod app_config;
 mod model;
+mod preview;
 mod state;
 #[cfg(test)]
 mod tests;

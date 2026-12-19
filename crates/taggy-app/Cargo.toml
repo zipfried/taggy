@@ -6,8 +6,10 @@ edition.workspace = true
 [dependencies]
 directories = "6"
 gpui-kit = "1.0.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 open = "5"
 serde = { version = "1", features = ["derive"] }
+symphonia = { version = "0.5", default-features = false, features = ["wav", "flac", "mp3", "ogg", "vorbis", "pcm", "isomp4", "aac"] }
 taggy-core = { path = "../taggy-core" }
 toml = "0.8"
 trash = "5"
