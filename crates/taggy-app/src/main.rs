@@ -7,18 +7,75 @@ mod views;
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
-    AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, TaskExt,
-    Window, div, prelude::FluentBuilder,
+    AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Size, Styled,
+    TaskExt, Window, WindowBounds, WindowOptions, bounds, div, point, prelude::FluentBuilder, px,
+    size,
 };
+use model::ModalKind;
 use state::TaggyApp;
 
 impl Render for TaggyApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar_visible = self.sidebar_visible;
+        let overlay = views::overlays::render_overlay(self, cx);
+
         div()
             .id("root")
             .track_focus(&self.focus_handle)
             .key_context(actions::CONTEXT)
+            .on_action(cx.listener(|this, _: &actions::MoveUp, _, cx| {
+                this.move_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::MoveDown, _, cx| {
+                this.move_selection(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenSelected, _, cx| {
+                this.open_selected_entry(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::FocusSearch, window, cx| {
+                this.search_input.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenQuickTag, window, cx| {
+                if this.workspace.is_some() && !this.selected_or_focused_ids().is_empty() {
+                    this.open_modal(ModalKind::QuickTag, "", window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenCommandPalette, window, cx| {
+                this.open_modal(ModalKind::CommandPalette, "", window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenQuickJump, window, cx| {
+                if this.workspace.is_some() {
+                    this.open_modal(ModalKind::QuickJump, "", window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleSidebar, _, cx| {
+                this.sidebar_visible = !this.sidebar_visible;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::TogglePreview, _, cx| {
+                this.preview_open = !this.preview_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::RenameSelected, window, cx| {
+                if let Some(e) = this.focused_entry() {
+                    let id = e.id;
+                    let name = taggy_core::path::rel_name(&e.rel_path).to_string();
+                    this.open_modal(ModalKind::RenameEntry(id), &name, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::TrashSelected, _, cx| {
+                this.trash_selected_entries(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CopySelectedPaths, _, cx| {
+                this.copy_selected_paths(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::RefreshReconcile, _, cx| {
+                this.reconcile_now(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::CloseModal, window, cx| {
+                this.close_modal(window, cx);
+            }))
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -34,9 +91,11 @@ impl Render for TaggyApp {
                     .when(sidebar_visible, |el| {
                         el.child(views::sidebar::render_sidebar(self, cx))
                     })
-                    .child(div().flex_1().h_full()),
+                    .child(views::file_list::render_main_pane(self, cx)),
             )
             .child(views::statusbar::render_statusbar(self, cx))
+            .when_some(overlay, |el, modal| el.child(modal))
+            .when(window.is_window_active(), |el| el)
     }
 }
 
@@ -48,7 +107,17 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             actions::bind_keys(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds(
+                    point(px(120.0), px(80.0)),
+                    Size {
+                        width: size(px(1200.0), px(760.0)).width,
+                        height: size(px(1200.0), px(760.0)).height,
+                    },
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 let p = initial_path.clone();
                 cx.new(|cx| TaggyApp::new(p, window, cx))
             })
