@@ -729,7 +729,7 @@ impl TaggyApp {
         let kind = self.modal.clone();
 
         match kind {
-            ModalKind::None => return,
+            ModalKind::None => (),
             ModalKind::QuickTag => {
                 if !trimmed.is_empty() {
                     self.apply_quick_tag_text(&trimmed, cx);
@@ -896,6 +896,15 @@ impl TaggyApp {
                     }
                 }
             }
+            CommandId::DeleteActiveTag => {
+                if self.filter_chips.len() == 1 {
+                    let tid = self.filter_chips[0].tag_id;
+                    self.delete_tag(tid, DeleteTagMode::PromoteChildren, cx);
+                } else {
+                    self.status_flash = Some("select 1 tag filter".into());
+                    cx.notify();
+                }
+            }
         }
     }
 }
@@ -956,6 +965,7 @@ pub enum CommandId {
     ClearFilters,
     RelinkMissing,
     PurgeMissing,
+    DeleteActiveTag,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1008,6 +1018,10 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::PurgeMissing,
         label: "Purge Missing",
+    },
+    CommandItem {
+        id: CommandId::DeleteActiveTag,
+        label: "Delete Active Tag",
     },
 ];
 

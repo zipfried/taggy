@@ -45,9 +45,4 @@ impl RecentWorkspaces {
         self.recent.truncate(MAX_RECENT);
         self.save();
     }
-
-    pub fn remove(&mut self, root: &Path) {
-        self.recent.retain(|p| p != root);
-        self.save();
-    }
 }
