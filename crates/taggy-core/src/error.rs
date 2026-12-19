@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::id::{EntryId, TagGroupId, TagId};
+use crate::id::{EntryId, TagId};
 
 #[derive(Debug, Error)]
 pub enum TaggyError {
@@ -15,17 +15,14 @@ pub enum TaggyError {
     #[error("duplicate tag name: {0}")]
     DuplicateTagName(String),
 
-    #[error("duplicate tag group name: {0}")]
-    DuplicateTagGroupName(String),
-
     #[error("tag not found: {0}")]
     TagNotFound(TagId),
 
-    #[error("tag group not found: {0}")]
-    TagGroupNotFound(TagGroupId),
-
     #[error("tag path not found: {0}")]
     TagPathNotFound(String),
+
+    #[error("cannot tag entry with group: {0}")]
+    CannotTagGroup(TagId),
 
     #[error("entry not found: {0}")]
     EntryNotFound(EntryId),
@@ -38,9 +35,6 @@ pub enum TaggyError {
 
     #[error("invalid tag name: {0}")]
     InvalidTagName(String),
-
-    #[error("invalid tag group name: {0}")]
-    InvalidTagGroupName(String),
 
     #[error("invalid path: {0}")]
     InvalidPath(String),

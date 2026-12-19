@@ -1,17 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::time::UNIX_EPOCH;
 
 use rayon::prelude::*;
-use rusqlite::{OptionalExtension, params};
 
-use crate::db::{canonicalize_entry_tags, delete_fts_entry, upsert_fts_entry};
+use crate::config::WorkspaceConfig;
+use crate::db::{delete_local_file_id, load_local_file_ids, rename_media_meta, set_local_file_id};
 use crate::error::{Result, TaggyError};
 use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
 use crate::hlc::current_wall_ms;
-use crate::id::{EntryId, OpId, TagId};
+use crate::id::{EntryId, TagId};
 use crate::oplog::{EntryKind, EntryStatus, Op, OpKind};
 use crate::os_id::OsFileId;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -44,7 +43,7 @@ pub struct ComputedFingerprint {
 /// Pure background-safe I/O computation of file hashes and directory signatures.
 pub fn compute_entry_fingerprints(
     root: &Path,
-    eager_hash_max_bytes: u64,
+    config: &WorkspaceConfig,
     items: &[(EntryId, EntryKind, String)],
 ) -> Vec<ComputedFingerprint> {
     items
@@ -61,7 +60,7 @@ pub fn compute_entry_fingerprints(
                         return None;
                     }
                     let quick_hash = compute_quick_hash(&abs).ok();
-                    let content_hash = if meta.len() <= eager_hash_max_bytes {
+                    let content_hash = if meta.len() <= config.eager_hash_max_bytes {
                         compute_full_hash(&abs).ok()
                     } else {
                         None
@@ -77,7 +76,7 @@ pub fn compute_entry_fingerprints(
                     if !meta.is_dir() {
                         return None;
                     }
-                    let dir_sig = DirSignature::from_dir(&abs)
+                    let dir_sig = DirSignature::from_dir(&abs, config)
                         .ok()
                         .and_then(|s| s.to_json().ok());
                     Some(ComputedFingerprint {
@@ -140,8 +139,6 @@ pub struct ReconcileReport {
     pub moved_l2: usize,
     pub moved_l3: usize,
     pub marked_missing: usize,
-    pub added_local: usize,
-    pub removed_unmanaged: usize,
     pub refreshed_hashes: usize,
 }
 
@@ -184,43 +181,32 @@ fn os_id_from_meta(abs: &Path, meta: &std::fs::Metadata) -> Option<OsFileId> {
 }
 
 fn load_managed_entries(ws: &Workspace) -> Result<Vec<DbEntry>> {
-    let mut stmt = ws.conn().prepare(
-        "SELECT e.id, e.kind, e.rel_path, e.size, e.mtime_ms,
-                e.quick_hash, e.content_hash, e.dir_sig, e.status,
-                l.volume_id, l.file_id
-         FROM entries e
-         LEFT JOIN local_file_ids l ON l.entry_id = e.id
-         WHERE e.managed = 1",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        let id_s: String = r.get(0)?;
-        let kind_s: String = r.get(1)?;
-        let rel_path: String = r.get(2)?;
-        let size: Option<i64> = r.get(3)?;
-        let mtime_ms: Option<i64> = r.get(4)?;
-        let quick_hash: Option<String> = r.get(5)?;
-        let content_hash: Option<String> = r.get(6)?;
-        let dir_sig: Option<String> = r.get(7)?;
-        let status_s: String = r.get(8)?;
-        let vol: Option<String> = r.get(9)?;
-        let fid: Option<String> = r.get(10)?;
-        Ok(DbEntry {
-            id: EntryId::from_str(&id_s).unwrap(),
-            kind: EntryKind::parse(&kind_s),
-            rel_path,
-            size: size.map(|v| v.max(0) as u64),
-            mtime_ms,
-            quick_hash,
-            content_hash,
-            dir_sig,
-            status: EntryStatus::parse(&status_s),
-            os_id: match (vol, fid) {
-                (Some(volume_id), Some(file_id)) => Some(OsFileId { volume_id, file_id }),
-                _ => None,
-            },
+    let file_ids = load_local_file_ids(&ws.conn)?;
+    let entries = ws
+        .state
+        .entries
+        .values()
+        .filter(|e| !e.deleted)
+        .map(|e| {
+            let status = ws
+                .state
+                .entry_status(e.id)
+                .unwrap_or(EntryStatus::Missing);
+            DbEntry {
+                id: e.id,
+                kind: e.kind,
+                rel_path: e.rel_path.clone(),
+                size: e.size,
+                mtime_ms: e.mtime_ms,
+                quick_hash: e.quick_hash.clone(),
+                content_hash: e.content_hash.clone(),
+                dir_sig: e.dir_sig.clone(),
+                status,
+                os_id: file_ids.get(&e.id).cloned(),
+            }
         })
-    })?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        .collect();
+    Ok(entries)
 }
 
 /// Similarity score tuple for disambiguating identical-content file copies:
@@ -239,28 +225,11 @@ fn path_affinity_score(old_rel: &str, new_rel: &str) -> (u8, u8, usize) {
 impl Workspace {
     /// Stage 1 (O(managed), zero full-disk scan, zero file hashing):
     /// Sync foreign oplogs and `symlink_metadata` only managed entries at their recorded paths.
-    /// Separates newly absent entries (`newly_missing_ids`) from already-known missing ones
-    /// (`known_missing_ids`) and collects `stale_hashes` for background computation.
     pub fn verify_managed(&mut self) -> Result<VerifyReport> {
         let mut report = VerifyReport {
             synced_oplogs: self.sync_oplogs_if_needed()?,
             ..Default::default()
         };
-
-        // Keep SQLite strictly managed-only: prune any leftover unmanaged rows cleanly.
-        {
-            let tx = self.conn.transaction()?;
-            let unmanaged: Vec<String> = {
-                let mut stmt = tx.prepare("SELECT id FROM entries WHERE managed = 0")?;
-                stmt.query_map([], |r| r.get(0))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for id in unmanaged {
-                delete_fts_entry(&tx, &id)?;
-                tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
-            }
-            tx.commit()?;
-        }
 
         let managed = load_managed_entries(self)?;
         if managed.is_empty() {
@@ -269,7 +238,6 @@ impl Workspace {
 
         let now_ms = current_wall_ms() as i64;
         let mut ops: Vec<Op> = Vec::new();
-        let tx = self.conn.transaction()?;
 
         for db in managed {
             let abs = join_rel_path(&self.root, &db.rel_path);
@@ -292,7 +260,6 @@ impl Workspace {
             }
 
             let meta = meta.unwrap();
-            let es = db.id.to_string();
             let size = if db.kind == EntryKind::File {
                 Some(meta.len())
             } else {
@@ -307,68 +274,43 @@ impl Workspace {
             )]
             let mut effective_rel = db.rel_path.clone();
 
-            // On case-insensitive filesystems, detect external case-only renames.
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if let Ok(canon) = abs.canonicalize()
                 && let Ok(disk_rel) = normalize_rel_path(&self.root, &canon)
                 && disk_rel != db.rel_path
                 && disk_rel.eq_ignore_ascii_case(&db.rel_path)
             {
-                let hlc = self.clock.now();
-                let _ = tx.execute(
-                    "UPDATE entries SET rel_path = ?1, status = 'present', size = ?2, mtime_ms = ?3, updated_hlc = ?4 WHERE id = ?5",
-                    params![
-                        disk_rel,
-                        size.map(|v| v as i64),
-                        mtime_ms,
-                        hlc.to_string(),
-                        es
-                    ],
-                );
-                let _ = upsert_fts_entry(&tx, &es, &disk_rel);
-                ops.push(Op {
-                    hlc,
-                    op_id: OpId::new_v7(),
-                    kind: OpKind::MoveEntry {
-                        entry_id: db.id,
-                        rel_path: disk_rel.clone(),
-                    },
-                });
+                let _ = rename_media_meta(&self.conn, &db.rel_path, &disk_rel);
+                ops.push(self.make_op(OpKind::MoveEntry {
+                    entry_id: db.id,
+                    rel_path: disk_rel.clone(),
+                }));
                 effective_rel = disk_rel;
                 report.case_updated += 1;
             }
 
-            // Restore if previously missing and reappeared at original path.
             if db.status == EntryStatus::Missing {
-                let hlc = self.clock.now();
-                tx.execute(
-                    "UPDATE entries SET status = 'present', size = ?1, mtime_ms = ?2, updated_hlc = ?3 WHERE id = ?4",
-                    params![size.map(|v| v as i64), mtime_ms, hlc.to_string(), es],
-                )?;
-                ops.push(Op {
-                    hlc,
-                    op_id: OpId::new_v7(),
-                    kind: OpKind::MoveEntry {
-                        entry_id: db.id,
-                        rel_path: effective_rel.clone(),
-                    },
-                });
+                ops.push(self.make_op(OpKind::MoveEntry {
+                    entry_id: db.id,
+                    rel_path: effective_rel.clone(),
+                }));
                 report.restored_present += 1;
-            } else if db.size != size || db.mtime_ms != mtime_ms {
-                tx.execute(
-                    "UPDATE entries SET size = ?1, mtime_ms = ?2 WHERE id = ?3",
-                    params![size.map(|v| v as i64), mtime_ms, es],
-                )?;
-            }
-
-            // Only write local_file_ids when changed (avoids pointless write amplification).
-            if let Some(ref f) = fid
-                && db.os_id.as_ref() != Some(f)
-            {
-                set_local_file_id(&tx, &es, f, now_ms)?;
             }
 
             let changed = db.size != size || db.mtime_ms != mtime_ms;
+            if changed
+                && let Some(entry_state) = self.state.entries.get_mut(&db.id)
+            {
+                entry_state.size = size;
+                entry_state.mtime_ms = mtime_ms;
+            }
+
+            if let Some(ref f) = fid
+                && db.os_id.as_ref() != Some(f)
+            {
+                let _ = set_local_file_id(&self.conn, db.id, f, now_ms);
+            }
+
             let needs_hash = match db.kind {
                 EntryKind::File => changed || db.quick_hash.is_none(),
                 EntryKind::Dir => changed || db.dir_sig.is_none(),
@@ -378,43 +320,48 @@ impl Workspace {
             }
         }
 
-        tx.commit()?;
-        self.persist_ops_and_cursor(&ops)?;
+        self.commit_ops(&ops)?;
         Ok(report)
     }
 
-    /// Persist background-computed fingerprints into SQLite.
+    /// Persist background-computed fingerprints to oplog and `DomainState` so they
+    /// survive `replay_oplogs()` and sync to other devices.
     pub fn apply_computed_fingerprints(&mut self, fps: &[ComputedFingerprint]) -> Result<usize> {
         if fps.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.transaction()?;
-        let mut updated = 0;
+        let mut ops = Vec::new();
         for fp in fps {
-            let es = fp.entry_id.to_string();
-            let rows = if fp.dir_sig.is_some() {
-                tx.execute(
-                    "UPDATE entries SET dir_sig = ?1 WHERE id = ?2",
-                    params![fp.dir_sig, es],
-                )?
-            } else if fp.quick_hash.is_some() || fp.content_hash.is_some() {
-                tx.execute(
-                    "UPDATE entries
-                     SET quick_hash = COALESCE(?1, quick_hash),
-                         content_hash = COALESCE(?2, content_hash)
-                     WHERE id = ?3",
-                    params![fp.quick_hash, fp.content_hash, es],
-                )?
-            } else {
-                0
+            let Some(e) = self.state.entries.get(&fp.entry_id).filter(|e| !e.deleted) else {
+                continue;
             };
-            updated += rows;
+            let qh_changed = fp.quick_hash.is_some() && fp.quick_hash != e.quick_hash;
+            let ch_changed = fp.content_hash.is_some() && fp.content_hash != e.content_hash;
+            let ds_changed = fp.dir_sig.is_some() && fp.dir_sig != e.dir_sig;
+            if !qh_changed && !ch_changed && !ds_changed {
+                continue;
+            }
+            ops.push(Op {
+                hlc: self.clock.now(),
+                op_id: crate::id::OpId::new_v7(),
+                kind: OpKind::UpsertEntry {
+                    entry_id: e.id,
+                    entry_kind: e.kind,
+                    rel_path: e.rel_path.clone(),
+                    size: e.size,
+                    mtime_ms: e.mtime_ms,
+                    quick_hash: fp.quick_hash.clone(),
+                    content_hash: fp.content_hash.clone(),
+                    dir_sig: fp.dir_sig.clone(),
+                },
+            });
         }
-        tx.commit()?;
+        let updated = ops.len();
+        self.commit_ops(&ops)?;
         Ok(updated)
     }
 
-    /// Prepare a DB snapshot of missing managed entries for off-thread L2/L3 planning.
+    /// Prepare a snapshot of missing managed entries for off-thread L2/L3 planning.
     pub fn prepare_reconcile_missing(
         &self,
         include_known_missing: bool,
@@ -445,7 +392,7 @@ impl Workspace {
         })
     }
 
-    /// Apply a precomputed `ReconcilePlan` into SQLite and oplog quickly on the UI thread.
+    /// Apply a precomputed `ReconcilePlan` into `DomainState`, oplog, and local caches.
     pub fn apply_reconcile_plan(&mut self, plan: ReconcilePlan) -> Result<ReconcileReport> {
         let mut report = ReconcileReport::default();
         if plan.is_empty() {
@@ -454,45 +401,23 @@ impl Workspace {
 
         let mut ops: Vec<Op> = Vec::new();
         let now_ms = current_wall_ms() as i64;
-        let tx = self.conn.transaction()?;
-
-        // Temporary sentinel paths prevent swap/case-only UNIQUE collisions.
-        for (idx, mv) in plan.moves.iter().enumerate() {
-            let sentinel = format!("__taggy_tmp_move_{idx}_{}", mv.entry_id);
-            tx.execute(
-                "UPDATE entries SET rel_path = ?1, status = 'present' WHERE id = ?2",
-                params![sentinel, mv.entry_id.to_string()],
-            )?;
-        }
 
         for mv in plan.moves {
-            let es = mv.entry_id.to_string();
-            let hlc = self.clock.now();
-            tx.execute(
-                "UPDATE entries
-                 SET rel_path = ?1, size = ?2, mtime_ms = ?3, status = 'present', updated_hlc = ?4
-                 WHERE id = ?5",
-                params![
-                    mv.new_rel_path,
-                    mv.size.map(|v| v as i64),
-                    mv.mtime_ms,
-                    hlc.to_string(),
-                    es
-                ],
-            )?;
-            upsert_fts_entry(&tx, &es, &mv.new_rel_path)?;
             if let Some(ref f) = mv.os_id {
-                set_local_file_id(&tx, &es, f, now_ms)?;
+                let _ = set_local_file_id(&self.conn, mv.entry_id, f, now_ms);
+            }
+            if mv.old_rel_path != mv.new_rel_path {
+                let _ = rename_media_meta(&self.conn, &mv.old_rel_path, &mv.new_rel_path);
+            }
+            if let Some(entry_state) = self.state.entries.get_mut(&mv.entry_id) {
+                entry_state.size = mv.size;
+                entry_state.mtime_ms = mv.mtime_ms;
             }
             if mv.old_rel_path != mv.new_rel_path || mv.was_missing {
-                ops.push(Op {
-                    hlc,
-                    op_id: OpId::new_v7(),
-                    kind: OpKind::MoveEntry {
-                        entry_id: mv.entry_id,
-                        rel_path: mv.new_rel_path,
-                    },
-                });
+                ops.push(self.make_op(OpKind::MoveEntry {
+                    entry_id: mv.entry_id,
+                    rel_path: mv.new_rel_path,
+                }));
             }
             if mv.is_l3 {
                 report.moved_l3 += 1;
@@ -503,31 +428,18 @@ impl Workspace {
 
         for (eid, status) in plan.unmatched_missing_ids {
             if status == EntryStatus::Present {
-                let hlc = self.clock.now();
-                tx.execute(
-                    "UPDATE entries SET status = 'missing', updated_hlc = ?1 WHERE id = ?2",
-                    params![hlc.to_string(), eid.to_string()],
-                )?;
-                tx.execute(
-                    "DELETE FROM local_file_ids WHERE entry_id = ?1",
-                    params![eid.to_string()],
-                )?;
-                ops.push(Op {
-                    hlc,
-                    op_id: OpId::new_v7(),
-                    kind: OpKind::MarkMissing { entry_id: eid },
-                });
+                let _ = delete_local_file_id(&self.conn, eid);
+                ops.push(self.make_op(OpKind::MarkMissing { entry_id: eid }));
                 report.marked_missing += 1;
             }
         }
 
-        tx.commit()?;
-        self.persist_ops_and_cursor(&ops)?;
+        self.commit_ops(&ops)?;
         Ok(report)
     }
 
     /// Stage 2: given a parallel `ScannedItem` list from disk, run L2/L3 tracking
-    /// ONLY for missing managed entries. Never inserts unmanaged files into SQLite.
+    /// ONLY for missing managed entries.
     pub fn reconcile_missing_with_scan(
         &mut self,
         scanned: &[ScannedItem],
@@ -545,11 +457,7 @@ impl Workspace {
     pub fn reconcile(&mut self) -> Result<ReconcileReport> {
         let vr = self.verify_managed()?;
         let refreshed_hashes = if !vr.stale_hashes.is_empty() {
-            let fps = compute_entry_fingerprints(
-                &self.root,
-                self.config.eager_hash_max_bytes,
-                &vr.stale_hashes,
-            );
+            let fps = compute_entry_fingerprints(&self.root, &self.config, &vr.stale_hashes);
             self.apply_computed_fingerprints(&fps)?
         } else {
             0
@@ -587,35 +495,30 @@ impl Workspace {
     }
 
     pub fn rename_entry(&mut self, entry_id: EntryId, new_name: &str) -> Result<String> {
-        let (old_rel, _, _) = self.fetch_entry_basic(entry_id)?;
+        let old_rel = self
+            .state
+            .entries
+            .get(&entry_id)
+            .filter(|e| !e.deleted)
+            .map(|e| e.rel_path.clone())
+            .ok_or(TaggyError::EntryNotFound(entry_id))?;
         self.rename_path(&old_rel, new_name)
     }
 
     pub fn move_entry(&mut self, entry_id: EntryId, dest_dir_rel: Option<&str>) -> Result<String> {
-        let (old_rel, _, _) = self.fetch_entry_basic(entry_id)?;
+        let old_rel = self
+            .state
+            .entries
+            .get(&entry_id)
+            .filter(|e| !e.deleted)
+            .map(|e| e.rel_path.clone())
+            .ok_or(TaggyError::EntryNotFound(entry_id))?;
         self.move_path(&old_rel, dest_dir_rel)
-    }
-
-    fn fetch_entry_basic(&self, entry_id: EntryId) -> Result<(String, EntryKind, bool)> {
-        self.conn
-            .query_row(
-                "SELECT rel_path, kind, managed FROM entries WHERE id = ?1",
-                params![entry_id.to_string()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        EntryKind::parse(&r.get::<_, String>(1)?),
-                        r.get::<_, i64>(2)? != 0,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or(TaggyError::EntryNotFound(entry_id))
     }
 
     /// Manually relink a `missing` managed entry to an existing relative path on disk.
     /// If `target_rel_path` is already a present managed entry, merges tags into it and
-    /// deletes the missing entry instead of colliding on UNIQUE(rel_path).
+    /// deletes the missing entry.
     pub fn relink_missing(
         &mut self,
         missing_entry_id: EntryId,
@@ -633,57 +536,25 @@ impl Workspace {
             )));
         }
 
-        let existing_managed: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM entries
-                 WHERE rel_path = ?1 AND status = 'present' AND managed = 1 AND id != ?2",
-                params![target_rel, missing_entry_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        if let Some(target_id_s) = existing_managed {
-            let target_id = EntryId::from_str(&target_id_s).unwrap();
-            let ms = missing_entry_id.to_string();
-            let tag_ids: Vec<TagId> = {
-                let mut stmt = self.conn.prepare(
-                    "SELECT et.tag_id FROM entry_tags et
-                     JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
-                     WHERE et.entry_id = ?1",
-                )?;
-                let rows = stmt.query_map(params![ms], |r| r.get::<_, String>(0))?;
-                rows.filter_map(|r| r.ok())
-                    .filter_map(|s| TagId::from_str(&s).ok())
-                    .collect()
-            };
+        if let Some(&target_id) = self
+            .state
+            .present_path_to_entry
+            .get(&target_rel)
+            .filter(|&&id| id != missing_entry_id)
+        {
+            let tag_ids: Vec<TagId> = self.state.active_entry_tags(missing_entry_id).to_vec();
             let mut ops = Vec::new();
-            for tid in &tag_ids {
+            for tid in tag_ids {
                 ops.push(self.make_op(OpKind::TagEntry {
                     entry_id: target_id,
-                    tag_id: *tid,
+                    tag_id: tid,
                 }));
             }
-            let del_op = self.make_op(OpKind::DeleteEntry {
+            ops.push(self.make_op(OpKind::DeleteEntry {
                 entry_id: missing_entry_id,
-            });
-            let hlc_s = del_op.hlc.to_string();
-            ops.push(del_op);
-
-            let tx = self.conn.transaction()?;
-            for tid in &tag_ids {
-                tx.execute(
-                    "INSERT OR REPLACE INTO entry_tags (entry_id, tag_id, updated_hlc)
-                     VALUES (?1, ?2, ?3)",
-                    params![target_id_s, tid.to_string(), hlc_s],
-                )?;
-            }
-            canonicalize_entry_tags(&tx, &target_id_s)?;
-            delete_fts_entry(&tx, &ms)?;
-            tx.execute("DELETE FROM local_file_ids WHERE entry_id = ?1", params![ms])?;
-            tx.execute("DELETE FROM entries WHERE id = ?1", params![ms])?;
-            tx.commit()?;
-            self.persist_ops_and_cursor(&ops)?;
+            }));
+            let _ = delete_local_file_id(&self.conn, missing_entry_id);
+            self.commit_ops(&ops)?;
             return Ok(());
         }
 
@@ -694,101 +565,37 @@ impl Workspace {
         };
         let mtime_ms = meta_mtime_ms(&meta);
         let os_id = os_id_from_meta(&abs, &meta);
-        let now_ms = current_wall_ms() as i64;
-        let hlc = self.clock.now();
-
-        let tx = self.conn.transaction()?;
-        if let Some(unmanaged_id) = tx
-            .query_row(
-                "SELECT id FROM entries WHERE rel_path = ?1 AND status = 'present' AND managed = 0",
-                params![target_rel],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            delete_fts_entry(&tx, &unmanaged_id)?;
-            tx.execute("DELETE FROM entries WHERE id = ?1", params![unmanaged_id])?;
-        }
-        let ms = missing_entry_id.to_string();
-        tx.execute(
-            "UPDATE entries
-             SET rel_path = ?1, size = ?2, mtime_ms = ?3, status = 'present', updated_hlc = ?4
-             WHERE id = ?5",
-            params![
-                target_rel,
-                size.map(|v| v as i64),
-                mtime_ms,
-                hlc.to_string(),
-                ms
-            ],
-        )?;
-        upsert_fts_entry(&tx, &ms, &target_rel)?;
         if let Some(ref fid) = os_id {
-            set_local_file_id(&tx, &ms, fid, now_ms)?;
+            let _ = set_local_file_id(&self.conn, missing_entry_id, fid, current_wall_ms() as i64);
         }
-        tx.commit()?;
+        if let Some(entry_state) = self.state.entries.get_mut(&missing_entry_id) {
+            entry_state.size = size;
+            entry_state.mtime_ms = mtime_ms;
+        }
 
-        self.persist_ops_and_cursor(&[Op {
-            hlc,
-            op_id: OpId::new_v7(),
-            kind: OpKind::MoveEntry {
-                entry_id: missing_entry_id,
-                rel_path: target_rel,
-            },
-        }])?;
-        Ok(())
+        let op = self.make_op(OpKind::MoveEntry {
+            entry_id: missing_entry_id,
+            rel_path: target_rel,
+        });
+        self.commit_ops(&[op])
     }
 
     /// Permanently delete a missing entry and its tag associations.
     pub fn purge_missing(&mut self, missing_entry_id: EntryId) -> Result<()> {
+        let _ = delete_local_file_id(&self.conn, missing_entry_id);
         let op = self.make_op(OpKind::DeleteEntry {
             entry_id: missing_entry_id,
         });
-        let es = missing_entry_id.to_string();
-        let tx = self.conn.transaction()?;
-        delete_fts_entry(&tx, &es)?;
-        tx.execute("DELETE FROM entries WHERE id = ?1", params![es])?;
-        tx.commit()?;
-        self.persist_ops_and_cursor(&[op])?;
-        Ok(())
+        self.commit_ops(&[op])
     }
 
-    pub fn list_directories(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT rel_path FROM entries
-             WHERE kind = 'dir' AND status = 'present'
-             ORDER BY rel_path COLLATE NOCASE ASC",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    pub fn missing_count(&self) -> usize {
+        self.state
+            .effective_status
+            .values()
+            .filter(|&&s| s == EntryStatus::Missing)
+            .count()
     }
-
-    pub fn missing_count(&self) -> Result<usize> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM entries WHERE status = 'missing'",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(count.max(0) as usize)
-    }
-}
-
-fn set_local_file_id(
-    tx: &rusqlite::Transaction<'_>,
-    entry_id: &str,
-    fid: &OsFileId,
-    now_ms: i64,
-) -> Result<()> {
-    tx.execute(
-        "DELETE FROM local_file_ids WHERE (volume_id = ?1 AND file_id = ?2) OR entry_id = ?3",
-        params![fid.volume_id, fid.file_id, entry_id],
-    )?;
-    tx.execute(
-        "INSERT INTO local_file_ids (entry_id, volume_id, file_id, updated_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![entry_id, fid.volume_id, fid.file_id, now_ms],
-    )?;
-    Ok(())
 }
 
 /// Pure background-safe L2/L3 planner operating on a `MissingReconcileInput` snapshot
@@ -809,7 +616,6 @@ pub fn plan_reconcile_missing(
         .map(|(i, _)| i)
         .collect();
 
-    // Build zero-stat inode bucket index on Unix; on non-Unix, precompute OsFileId once in parallel.
     let mut by_ino: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut has_any_ino = false;
     for &si in &candidate_indices {
@@ -970,7 +776,6 @@ fn match_l3(
     let mut used_scan: HashSet<usize> = HashSet::new();
     let mut file_matches: Vec<MatchPair> = Vec::new();
 
-    // Only stat unmatched scanned files matching a needed size, done in parallel via rayon.
     let needed_sizes: HashSet<u64> = missing
         .iter()
         .filter(|m| m.kind == EntryKind::File && m.quick_hash.is_some())
@@ -1041,19 +846,19 @@ fn match_l3(
         }
     }
 
-    // Directories: Jaccard similarity on direct children (parallelized with rayon).
     let has_missing_dirs = missing
         .iter()
         .any(|m| m.kind == EntryKind::Dir && m.dir_sig.is_some());
     let mut dir_matches: Vec<MatchPair> = Vec::new();
     if has_missing_dirs {
+        let cfg = WorkspaceConfig::default();
         let new_dirs: Vec<(usize, DirSignature)> = unmatched_scan
             .par_iter()
             .copied()
             .filter(|&si| scanned[si].kind == EntryKind::Dir && !used_scan.contains(&si))
             .filter_map(|si| {
                 let abs = join_rel_path(root, &scanned[si].rel_path);
-                DirSignature::from_dir(&abs).ok().map(|s| (si, s))
+                DirSignature::from_dir(&abs, &cfg).ok().map(|s| (si, s))
             })
             .collect();
 
@@ -1128,12 +933,7 @@ mod tests {
         assert_eq!(rep.moved_l2, 0);
         assert_eq!(rep.moved_l3, 0);
         assert_eq!(rep.marked_missing, 0);
-
-        let count: i64 = ws
-            .conn()
-            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(ws.state().present_path_to_entry.len(), 1);
     }
 
     #[test]
@@ -1156,11 +956,10 @@ mod tests {
         std::fs::rename(&d, dir.path().join("vox_moved")).unwrap();
 
         let rep = ws.reconcile().unwrap();
-        // Only the 2 managed entries are tracked!
         assert_eq!(rep.moved_l2, 2);
-        assert_eq!(ws.missing_count().unwrap(), 0);
-        assert_eq!(ws.entry_explicit_tags(ef).unwrap(), vec![t_kick]);
-        assert_eq!(ws.entry_explicit_tags(ed).unwrap(), vec![t_stem]);
+        assert_eq!(ws.missing_count(), 0);
+        assert_eq!(ws.entry_explicit_tags(ef), vec![t_kick]);
+        assert_eq!(ws.entry_explicit_tags(ed), vec![t_stem]);
     }
 
     #[test]
@@ -1191,9 +990,34 @@ mod tests {
 
         let rep = ws.reconcile().unwrap();
         assert_eq!(rep.moved_l3, 2);
-        assert_eq!(ws.missing_count().unwrap(), 0);
-        assert_eq!(ws.entry_explicit_tags(ef).unwrap(), vec![t_synth]);
-        assert_eq!(ws.entry_explicit_tags(ed).unwrap(), vec![t_pack]);
+        assert_eq!(ws.missing_count(), 0);
+        assert_eq!(ws.entry_explicit_tags(ef), vec![t_synth]);
+        assert_eq!(ws.entry_explicit_tags(ed), vec![t_pack]);
+    }
+
+    #[test]
+    fn apply_computed_fingerprints_persists_across_replay_oplogs() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("big.bin");
+        std::fs::write(&f, b"initial").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t = ws.ensure_tag_path("asset").unwrap();
+        let e = ws.tag_path("big.bin", EntryKind::File, t).unwrap();
+
+        let fp = ComputedFingerprint {
+            entry_id: e,
+            quick_hash: Some("qhash-updated".into()),
+            content_hash: Some("chash-updated".into()),
+            dir_sig: None,
+        };
+        let n = ws.apply_computed_fingerprints(&[fp]).unwrap();
+        assert_eq!(n, 1);
+
+        ws.replay_oplogs().unwrap();
+        let state = ws.state().entries.get(&e).unwrap();
+        assert_eq!(state.quick_hash.as_deref(), Some("qhash-updated"));
+        assert_eq!(state.content_hash.as_deref(), Some("chash-updated"));
     }
 
     #[test]
@@ -1212,7 +1036,7 @@ mod tests {
 
         let rep = ws.reconcile().unwrap();
         assert_eq!(rep.marked_missing, 0);
-        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![t]);
+        assert_eq!(ws.entry_explicit_tags(e), vec![t]);
     }
 
     #[test]
@@ -1232,7 +1056,7 @@ mod tests {
         let rep = ws.reconcile().unwrap();
         assert_eq!(rep.moved_l3, 0);
         assert_eq!(rep.marked_missing, 1);
-        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![t]);
+        assert_eq!(ws.entry_explicit_tags(e), vec![t]);
     }
 
     #[test]
@@ -1247,20 +1071,20 @@ mod tests {
 
         std::fs::remove_file(&f).unwrap();
         ws.reconcile().unwrap();
-        assert_eq!(ws.missing_count().unwrap(), 1);
-        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![t]);
+        assert_eq!(ws.missing_count(), 1);
+        assert_eq!(ws.entry_explicit_tags(e), vec![t]);
 
         let alt = dir.path().join("new_ref.pdf");
         std::fs::write(&alt, b"different content").unwrap();
         ws.relink_missing(e, "new_ref.pdf").unwrap();
-        assert_eq!(ws.missing_count().unwrap(), 0);
-        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![t]);
+        assert_eq!(ws.missing_count(), 0);
+        assert_eq!(ws.entry_explicit_tags(e), vec![t]);
 
         std::fs::remove_file(&alt).unwrap();
         ws.reconcile().unwrap();
-        assert_eq!(ws.missing_count().unwrap(), 1);
+        assert_eq!(ws.missing_count(), 1);
         ws.purge_missing(e).unwrap();
-        assert_eq!(ws.missing_count().unwrap(), 0);
+        assert_eq!(ws.missing_count(), 0);
     }
 
     #[test]
@@ -1302,7 +1126,7 @@ mod tests {
         let rep = ws_b.reconcile().unwrap();
         assert!(rep.synced_oplogs);
         assert_eq!(ws_b.resolve_tag_path("drums").unwrap(), Some(drums));
-        assert_eq!(ws_b.entry_explicit_tags(e_a).unwrap(), vec![drums]);
+        assert_eq!(ws_b.entry_explicit_tags(e_a), vec![drums]);
     }
 
     #[test]
@@ -1319,11 +1143,11 @@ mod tests {
 
         std::fs::remove_file(dir.path().join("old.wav")).unwrap();
         ws.reconcile().unwrap();
-        assert_eq!(ws.missing_count().unwrap(), 1);
+        assert_eq!(ws.missing_count(), 1);
 
         ws.relink_missing(e_old, "new.wav").unwrap();
-        assert_eq!(ws.missing_count().unwrap(), 0);
-        assert_eq!(ws.entry_explicit_tags(e_new).unwrap(), vec![t_b]);
+        assert_eq!(ws.missing_count(), 0);
+        assert_eq!(ws.entry_explicit_tags(e_new), vec![t_b]);
     }
 
     #[test]
@@ -1341,7 +1165,7 @@ mod tests {
         assert!(v1.known_missing_ids.is_empty());
 
         ws.reconcile().unwrap();
-        assert_eq!(ws.missing_count().unwrap(), 1);
+        assert_eq!(ws.missing_count(), 1);
 
         let v2 = ws.verify_managed().unwrap();
         assert!(v2.newly_missing_ids.is_empty());

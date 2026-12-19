@@ -1,12 +1,17 @@
-use std::str::FromStr;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::types::Value;
+use rayon::prelude::*;
 
 use crate::error::Result;
-use crate::id::{EntryId, TagId};
+use crate::id::TagId;
 use crate::oplog::{EntryKind, EntryStatus};
-use crate::workspace::{EntryRecord, Workspace, path_prefix_bounds};
+use crate::path::join_rel_path;
+use crate::scanner::{ScannedItem, scan_workspace_parallel};
+use crate::workspace::{BrowseItem, MediaDimsCache, Workspace, sort_browse_items};
+
+const MAX_QUERY_RESULTS: usize = 5_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirScope {
@@ -110,8 +115,30 @@ pub enum Term {
     ImageOrientation(ImageOrientation),
     /// Exclude image orientation.
     NotImageOrientation(ImageOrientation),
-    /// Filename/path text search (via FTS5).
+    /// Filename/path substring search.
     Text(String),
+}
+
+impl Term {
+    pub fn needs_meta(&self) -> bool {
+        matches!(
+            self,
+            Term::Size(_)
+                | Term::ModifiedMs(_)
+                | Term::ImageResolution { .. }
+                | Term::ImageOrientation(_)
+                | Term::NotImageOrientation(_)
+        )
+    }
+
+    pub fn needs_image_dims(&self) -> bool {
+        matches!(
+            self,
+            Term::ImageResolution { .. }
+                | Term::ImageOrientation(_)
+                | Term::NotImageOrientation(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +168,156 @@ impl QuerySpec {
         self.sort = sort;
         self
     }
+
+    pub fn needs_meta(&self) -> bool {
+        self.groups.iter().flatten().any(Term::needs_meta)
+    }
+
+    pub fn needs_image_dims(&self) -> bool {
+        self.groups.iter().flatten().any(Term::needs_image_dims)
+    }
+
+    /// True if every matching item must be a managed entry in `DomainState`.
+    pub fn requires_managed(&self) -> bool {
+        self.groups.iter().any(|g| {
+            !g.is_empty()
+                && g.iter().all(|t| {
+                    matches!(
+                        t,
+                        Term::TagSubtree(_)
+                            | Term::TagDirect(_)
+                            | Term::Status(EntryStatus::Missing)
+                    )
+                })
+        })
+    }
+
+    /// True if the query does not explicitly restrict to `status:present`.
+    pub fn can_match_missing(&self) -> bool {
+        self.groups.iter().all(|g| {
+            g.iter()
+                .all(|t| !matches!(t, Term::Status(EntryStatus::Present)))
+        })
+    }
+}
+
+pub fn matches_dir_scope(rel_path: &str, scope: Option<&DirScope>) -> bool {
+    let Some(scope) = scope else {
+        return true;
+    };
+    let dir = scope.rel_path.trim_matches('/');
+    if dir.is_empty() {
+        return scope.recursive || !rel_path.contains('/');
+    }
+    let prefix = format!("{dir}/");
+    let Some(rest) = rel_path.strip_prefix(&prefix) else {
+        return false;
+    };
+    scope.recursive || !rest.contains('/')
+}
+
+fn matches_any_ext(rel_lower: &str, exts: &[String]) -> bool {
+    let Some((_, file_ext)) = rel_lower.rsplit_once('.') else {
+        return false;
+    };
+    !file_ext.contains('/') && exts.iter().any(|e| e == file_ext)
+}
+
+fn valid_cached_dims(
+    media_dims: &MediaDimsCache,
+    rel_path: &str,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+) -> Option<(u32, u32)> {
+    let (Some(sz), Some(mt)) = (size, mtime_ms) else {
+        return None;
+    };
+    let &(cached_sz, cached_mt, dims) = media_dims.get(rel_path)?;
+    if cached_sz == sz && cached_mt == mt {
+        dims
+    } else {
+        None
+    }
+}
+
+fn has_valid_dims_entry(
+    media_dims: &MediaDimsCache,
+    rel_path: &str,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+) -> bool {
+    let (Some(sz), Some(mt)) = (size, mtime_ms) else {
+        return false;
+    };
+    matches!(media_dims.get(rel_path), Some(&(cs, cm, _)) if cs == sz && cm == mt)
+}
+
+fn pre_lower_groups(groups: &[Vec<Term>]) -> Vec<Vec<(Term, Option<String>)>> {
+    groups
+        .iter()
+        .map(|g| {
+            g.iter()
+                .map(|t| {
+                    let lc = match t {
+                        Term::Text(s) => Some(s.to_lowercase()),
+                        _ => None,
+                    };
+                    (t.clone(), lc)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_groups_in_mem(
+    groups: &[Vec<(Term, Option<String>)>],
+    kind: EntryKind,
+    status: EntryStatus,
+    rel_lower: &str,
+    explicit: &[TagId],
+    closure: &HashMap<TagId, HashSet<TagId>>,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    dims: Option<(u32, u32)>,
+) -> bool {
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        let ok = group.iter().any(|(term, lower)| match term {
+            Term::TagSubtree(tid) => explicit
+                .iter()
+                .any(|et| closure.get(et).is_some_and(|ancs| ancs.contains(tid))),
+            Term::TagDirect(tid) => explicit.contains(tid),
+            Term::NotTagSubtree(tid) => !explicit
+                .iter()
+                .any(|et| closure.get(et).is_some_and(|ancs| ancs.contains(tid))),
+            Term::NotTagDirect(tid) => !explicit.contains(tid),
+            Term::Kind(k) => kind == *k,
+            Term::Untagged => explicit.is_empty(),
+            Term::Status(s) => status == *s,
+            Term::Ext(exts) => kind == EntryKind::File && matches_any_ext(rel_lower, exts),
+            Term::NotExt(exts) => !(kind == EntryKind::File && matches_any_ext(rel_lower, exts)),
+            Term::Size(range) => kind == EntryKind::File && size.is_some_and(|s| range.matches(s)),
+            Term::ModifiedMs(range) => mtime_ms.is_some_and(|m| range.matches(m)),
+            Term::ImageResolution { width, height } => {
+                kind == EntryKind::File
+                    && dims.is_some_and(|(w, h)| width.matches(w) && height.matches(h))
+            }
+            Term::ImageOrientation(ori) => {
+                kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h))
+            }
+            Term::NotImageOrientation(ori) => {
+                !(kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h)))
+            }
+            Term::Text(_) => lower.as_deref().is_some_and(|l| rel_lower.contains(l)),
+        });
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// Tokenize a query string preserving quoted phrases and `|` OR separators.
@@ -219,7 +396,6 @@ impl Workspace {
             _ => {}
         }
 
-        // Structured filters (`ext:`, `size:`, `date:`, `res:`, `width:`, `height:`, `orientation:`).
         if let Some(rest) = strip_prefix_ci(tok, "-ext:") {
             let exts = parse_ext_list(rest);
             return Ok(if exts.is_empty() {
@@ -312,11 +488,11 @@ impl Workspace {
             return self.resolve_tag_term(rest, negated, direct);
         }
 
-        // Plain token: try resolving as a tag path / leaf name first; fallback to FTS text.
+        // Plain token: try resolving as a tag path / leaf name first; fallback to text search.
         if let Some(tid) = self.resolve_tag_or_none(tok)? {
             return Ok(vec![Term::TagSubtree(tid)]);
         }
-        let by_leaf = self.find_tags_by_leaf_name(tok)?;
+        let by_leaf = self.find_tags_by_leaf_name(tok);
         if !by_leaf.is_empty() {
             return Ok(by_leaf.into_iter().map(Term::TagSubtree).collect());
         }
@@ -327,7 +503,7 @@ impl Workspace {
         let ids: Vec<TagId> = if raw.contains('/') {
             self.resolve_tag_or_none(raw)?.into_iter().collect()
         } else {
-            let leaves = self.find_tags_by_leaf_name(raw)?;
+            let leaves = self.find_tags_by_leaf_name(raw);
             if leaves.is_empty() {
                 self.resolve_tag_or_none(raw)?.into_iter().collect()
             } else {
@@ -335,7 +511,6 @@ impl Workspace {
             }
         };
         if ids.is_empty() {
-            // Unresolved tag: if negated, no-op (matches nothing to exclude); else matches no entries.
             if negated {
                 return Ok(vec![]);
             }
@@ -355,7 +530,6 @@ impl Workspace {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        // Reject invalid characters before hitting resolve_tag_path.
         if trimmed.contains('\0')
             || trimmed
                 .split('/')
@@ -366,265 +540,333 @@ impl Workspace {
         self.resolve_tag_path(trimmed)
     }
 
-    /// Execute a `QuerySpec` against local SQLite and return matching entries with explicit tags.
-    pub fn query(&self, spec: &QuerySpec) -> Result<Vec<EntryRecord>> {
-        let mut where_clauses: Vec<String> = Vec::new();
-        let mut bind: Vec<Value> = Vec::new();
+    /// Identify candidate relative paths that still need filesystem stat and/or image header
+    /// dimension probing to evaluate `spec` accurately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_unprobed_candidates(
+        &self,
+        spec: &QuerySpec,
+        disk_items: &[ScannedItem],
+        meta_cache: &HashMap<String, (u64, i64)>,
+        media_dims: &MediaDimsCache,
+        is_image: impl Fn(&str) -> bool,
+        max_batch: usize,
+    ) -> Vec<String> {
+        let need_meta = spec.needs_meta();
+        let need_dims = spec.needs_image_dims();
+        if !need_meta && !need_dims {
+            return Vec::new();
+        }
+        let mut to_probe = Vec::new();
+        let lower_groups = pre_lower_groups(&spec.groups);
+        let cheap_groups: Vec<Vec<(Term, Option<String>)>> = lower_groups
+            .into_iter()
+            .filter(|g| g.iter().all(|(t, _)| !t.needs_meta()))
+            .collect();
+        let scope = spec.dir_scope.as_ref();
 
-        let needs_media_join = spec.groups.iter().flatten().any(|t| {
-            matches!(
-                t,
-                Term::ImageResolution { .. }
-                    | Term::ImageOrientation(_)
-                    | Term::NotImageOrientation(_)
-            )
-        });
-
-        if let Some(scope) = &spec.dir_scope {
-            let dir = scope.rel_path.trim_matches('/');
-            if !dir.is_empty() {
-                let (lo, hi) = path_prefix_bounds(dir);
-                bind.push(Value::Text(lo));
-                let p1 = bind.len();
-                bind.push(Value::Text(hi));
-                let p2 = bind.len();
-                if scope.recursive {
-                    where_clauses.push(format!("(e.rel_path >= ?{p1} AND e.rel_path < ?{p2})"));
-                } else {
-                    where_clauses.push(format!(
-                        "(e.rel_path >= ?{p1} AND e.rel_path < ?{p2} AND instr(substr(e.rel_path, length(?{p1}) + 1), '/') = 0)"
-                    ));
-                }
-            } else if !scope.recursive {
-                where_clauses.push("instr(e.rel_path, '/') = 0".into());
+        if spec.requires_managed() {
+            if !need_dims {
+                return Vec::new();
             }
+            for e in self.state.entries.values() {
+                if e.deleted || e.kind != EntryKind::File {
+                    continue;
+                }
+                let status = self
+                    .state
+                    .entry_status(e.id)
+                    .unwrap_or(EntryStatus::Missing);
+                if status != EntryStatus::Present
+                    || !matches_dir_scope(&e.rel_path, scope)
+                    || !is_image(&e.rel_path)
+                {
+                    continue;
+                }
+                let (sz, mt) = meta_cache
+                    .get(&e.rel_path)
+                    .map(|&(s, m)| (Some(s), Some(m)))
+                    .unwrap_or((e.size, e.mtime_ms));
+                if !has_valid_dims_entry(media_dims, &e.rel_path, sz, mt) {
+                    to_probe.push(e.rel_path.clone());
+                    if to_probe.len() >= max_batch {
+                        break;
+                    }
+                }
+            }
+            return to_probe;
         }
 
-        for group in &spec.groups {
-            if group.is_empty() {
+        let closure = self.tag_closure_ancestors();
+        let source_iter: Vec<(String, EntryKind, Option<u64>, Option<i64>)> =
+            if !disk_items.is_empty() {
+                disk_items
+                    .iter()
+                    .filter(|s| matches_dir_scope(&s.rel_path, scope))
+                    .map(|s| {
+                        let (sz, mt) = meta_cache
+                            .get(&s.rel_path)
+                            .map(|&(sz, mt)| (Some(sz), Some(mt)))
+                            .unwrap_or((None, None));
+                        (s.rel_path.clone(), s.kind, sz, mt)
+                    })
+                    .collect()
+            } else {
+                self.read_dir_merged(scope.map(|s| s.rel_path.as_str()), SortOrder::NameAsc)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|bi| bi.status == EntryStatus::Present)
+                    .map(|bi| (bi.rel_path, bi.kind, bi.size, bi.mtime_ms))
+                    .collect()
+            };
+
+        for (rel, kind, sz, mt) in source_iter {
+            let rel_lower = rel.to_lowercase();
+            let explicit = self
+                .state
+                .present_path_to_entry
+                .get(&rel)
+                .map(|&eid| self.state.active_entry_tags(eid))
+                .unwrap_or(&[]);
+            if !cheap_groups.is_empty()
+                && !eval_groups_in_mem(
+                    &cheap_groups,
+                    kind,
+                    EntryStatus::Present,
+                    &rel_lower,
+                    explicit,
+                    closure,
+                    None,
+                    None,
+                    None,
+                )
+            {
                 continue;
             }
-            let mut or_parts: Vec<String> = Vec::new();
-            for term in group {
-                let clause = match term {
-                    Term::TagSubtree(tid) => {
-                        bind.push(Value::Text(tid.to_string()));
-                        let p = bind.len();
-                        format!(
-                            "EXISTS (
-                                SELECT 1 FROM entry_tags et
-                                JOIN tag_closure tc ON tc.descendant_id = et.tag_id
-                                WHERE et.entry_id = e.id AND tc.ancestor_id = ?{p}
-                            )"
-                        )
-                    }
-                    Term::TagDirect(tid) => {
-                        bind.push(Value::Text(tid.to_string()));
-                        let p = bind.len();
-                        format!(
-                            "EXISTS (
-                                SELECT 1 FROM entry_tags et
-                                WHERE et.entry_id = e.id AND et.tag_id = ?{p}
-                            )"
-                        )
-                    }
-                    Term::NotTagSubtree(tid) => {
-                        bind.push(Value::Text(tid.to_string()));
-                        let p = bind.len();
-                        format!(
-                            "NOT EXISTS (
-                                SELECT 1 FROM entry_tags et
-                                JOIN tag_closure tc ON tc.descendant_id = et.tag_id
-                                WHERE et.entry_id = e.id AND tc.ancestor_id = ?{p}
-                            )"
-                        )
-                    }
-                    Term::NotTagDirect(tid) => {
-                        bind.push(Value::Text(tid.to_string()));
-                        let p = bind.len();
-                        format!(
-                            "NOT EXISTS (
-                                SELECT 1 FROM entry_tags et
-                                WHERE et.entry_id = e.id AND et.tag_id = ?{p}
-                            )"
-                        )
-                    }
-                    Term::Kind(k) => {
-                        bind.push(Value::Text(k.as_str().into()));
-                        format!("e.kind = ?{}", bind.len())
-                    }
-                    Term::Untagged => {
-                        "NOT EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id = e.id)".into()
-                    }
-                    Term::Status(s) => {
-                        bind.push(Value::Text(s.as_str().into()));
-                        format!("e.status = ?{}", bind.len())
-                    }
-                    Term::Ext(exts) => {
-                        let conds = build_ext_sql(exts, &mut bind);
-                        format!("(e.kind = 'file' AND ({conds}))")
-                    }
-                    Term::NotExt(exts) => {
-                        let conds = build_ext_sql(exts, &mut bind);
-                        format!("NOT (e.kind = 'file' AND ({conds}))")
-                    }
-                    Term::Size(range) => {
-                        let mut parts = vec!["e.kind = 'file'".to_string(), "e.size IS NOT NULL".to_string()];
-                        push_range_sql("e.size", range.min.map(|(v, i)| (v as i64, i)), range.max.map(|(v, i)| (v as i64, i)), &mut parts, &mut bind);
-                        format!("({})", parts.join(" AND "))
-                    }
-                    Term::ModifiedMs(range) => {
-                        let mut parts = vec!["e.mtime_ms IS NOT NULL".to_string()];
-                        push_range_sql("e.mtime_ms", range.min, range.max, &mut parts, &mut bind);
-                        format!("({})", parts.join(" AND "))
-                    }
-                    Term::ImageResolution { width, height } => {
-                        let mut parts = vec![
-                            "e.kind = 'file'".to_string(),
-                            "m.width IS NOT NULL".to_string(),
-                            "m.height IS NOT NULL".to_string(),
-                        ];
-                        push_range_sql(
-                            "m.width",
-                            width.min.map(|(v, i)| (v as i64, i)),
-                            width.max.map(|(v, i)| (v as i64, i)),
-                            &mut parts,
-                            &mut bind,
-                        );
-                        push_range_sql(
-                            "m.height",
-                            height.min.map(|(v, i)| (v as i64, i)),
-                            height.max.map(|(v, i)| (v as i64, i)),
-                            &mut parts,
-                            &mut bind,
-                        );
-                        format!("({})", parts.join(" AND "))
-                    }
-                    Term::ImageOrientation(ori) => {
-                        let cmp = orientation_sql(*ori);
-                        format!("(e.kind = 'file' AND m.width > 0 AND m.height > 0 AND {cmp})")
-                    }
-                    Term::NotImageOrientation(ori) => {
-                        let cmp = orientation_sql(*ori);
-                        format!("NOT (e.kind = 'file' AND m.width > 0 AND m.height > 0 AND {cmp})")
-                    }
-                    Term::Text(t) => {
-                        let escaped = escape_like_pattern(t);
-                        let pat = format!("%{escaped}%");
-                        let fts = escape_fts_prefix(t);
-                        bind.push(Value::Text(fts));
-                        let p_fts = bind.len();
-                        bind.push(Value::Text(pat));
-                        let p_like = bind.len();
-                        format!(
-                            "(e.id IN (SELECT entry_id FROM entries_fts WHERE entries_fts MATCH ?{p_fts})
-                              OR e.rel_path LIKE ?{p_like} ESCAPE '\\' COLLATE NOCASE)"
-                        )
-                    }
+            let missing_meta = sz.is_none() || mt.is_none();
+            let missing_dims = need_dims
+                && kind == EntryKind::File
+                && is_image(&rel)
+                && !has_valid_dims_entry(media_dims, &rel, sz, mt);
+            if missing_meta || missing_dims {
+                to_probe.push(rel);
+                if to_probe.len() >= max_batch {
+                    break;
+                }
+            }
+        }
+        to_probe
+    }
+
+    /// Single unified in-memory query evaluator.
+    /// Sorts ALL matching items before truncating to `MAX_QUERY_RESULTS`.
+    pub fn eval_query(
+        &self,
+        spec: &QuerySpec,
+        disk_items: &[ScannedItem],
+        meta_cache: &HashMap<String, (u64, i64)>,
+        media_dims: &MediaDimsCache,
+    ) -> Vec<BrowseItem> {
+        let lower_groups = pre_lower_groups(&spec.groups);
+        let closure = self.tag_closure_ancestors();
+        let scope = spec.dir_scope.as_ref();
+        let need_dims = spec.needs_image_dims();
+        let mut out = Vec::new();
+
+        if spec.requires_managed() {
+            for e in self.state.entries.values() {
+                if e.deleted || !matches_dir_scope(&e.rel_path, scope) {
+                    continue;
+                }
+                let status = self
+                    .state
+                    .entry_status(e.id)
+                    .unwrap_or(EntryStatus::Missing);
+                let (size, mtime_ms) = meta_cache
+                    .get(&e.rel_path)
+                    .map(|&(s, m)| (Some(s), Some(m)))
+                    .unwrap_or((e.size, e.mtime_ms));
+                let dims = if need_dims && status == EntryStatus::Present {
+                    valid_cached_dims(media_dims, &e.rel_path, size, mtime_ms)
+                } else {
+                    None
                 };
-                or_parts.push(clause);
-            }
-            if or_parts.len() == 1 {
-                where_clauses.push(or_parts.pop().unwrap());
-            } else {
-                where_clauses.push(format!("({})", or_parts.join(" OR ")));
-            }
-        }
-
-        let order_sql = match spec.sort {
-            SortOrder::NameAsc => "e.kind = 'file', e.rel_path COLLATE NOCASE ASC",
-            SortOrder::NameDesc => "e.kind = 'file', e.rel_path COLLATE NOCASE DESC",
-            SortOrder::SizeDesc => "COALESCE(e.size, -1) DESC, e.rel_path COLLATE NOCASE ASC",
-            SortOrder::ModifiedDesc => {
-                "COALESCE(e.mtime_ms, 0) DESC, e.rel_path COLLATE NOCASE ASC"
-            }
-        };
-
-        let mut sql = String::from(
-            "SELECT e.id, e.kind, e.rel_path, e.managed, e.size, e.mtime_ms, e.status
-             FROM entries e",
-        );
-        if needs_media_join {
-            sql.push_str(" LEFT JOIN local_media_meta m ON m.rel_path = e.rel_path");
-        }
-        if !where_clauses.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_clauses.join(" AND "));
-        }
-        sql.push_str(" ORDER BY ");
-        sql.push_str(order_sql);
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut records: Vec<EntryRecord> = stmt
-            .query_map(rusqlite::params_from_iter(bind.iter()), |r| {
-                let id_s: String = r.get(0)?;
-                let kind_s: String = r.get(1)?;
-                let rel_path: String = r.get(2)?;
-                let managed: i64 = r.get(3)?;
-                let size: Option<i64> = r.get(4)?;
-                let mtime_ms: Option<i64> = r.get(5)?;
-                let status_s: String = r.get(6)?;
-                Ok(EntryRecord {
-                    id: EntryId::from_str(&id_s).unwrap(),
-                    kind: EntryKind::parse(&kind_s),
-                    rel_path,
-                    managed: managed != 0,
-                    size: size.map(|v| v.max(0) as u64),
+                let explicit = self.state.active_entry_tags(e.id);
+                let rel_lower = e.rel_path.to_lowercase();
+                if eval_groups_in_mem(
+                    &lower_groups,
+                    e.kind,
+                    status,
+                    &rel_lower,
+                    explicit,
+                    closure,
+                    size,
                     mtime_ms,
-                    status: EntryStatus::parse(&status_s),
-                    explicit_tags: Vec::new(),
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+                    dims,
+                ) {
+                    out.push(BrowseItem {
+                        entry_id: Some(e.id),
+                        kind: e.kind,
+                        rel_path: e.rel_path.clone(),
+                        size,
+                        mtime_ms,
+                        status,
+                        explicit_tags: explicit.to_vec(),
+                    });
+                }
+            }
+            sort_browse_items(&mut out, spec.sort);
+            out.truncate(MAX_QUERY_RESULTS);
+            return out;
+        }
 
-        if !records.is_empty() {
-            let ids: Vec<EntryId> = records.iter().map(|r| r.id).collect();
-            let mut tags_map = self.tags_for_entry_ids(&ids)?;
-            for rec in &mut records {
-                if let Some(t) = tags_map.remove(&rec.id) {
-                    rec.explicit_tags = t;
+        let mut seen_paths = HashSet::new();
+        if !disk_items.is_empty() {
+            for item in disk_items {
+                if !matches_dir_scope(&item.rel_path, scope) {
+                    continue;
+                }
+                let managed_id = self.state.present_path_to_entry.get(&item.rel_path).copied();
+                let explicit = managed_id
+                    .map(|eid| self.state.active_entry_tags(eid))
+                    .unwrap_or(&[]);
+                let (size, mtime_ms) = meta_cache
+                    .get(&item.rel_path)
+                    .map(|&(s, m)| (Some(s), Some(m)))
+                    .unwrap_or((None, None));
+                let dims = if need_dims {
+                    valid_cached_dims(media_dims, &item.rel_path, size, mtime_ms)
+                } else {
+                    None
+                };
+                let rel_lower = item.rel_path.to_lowercase();
+                if eval_groups_in_mem(
+                    &lower_groups,
+                    item.kind,
+                    EntryStatus::Present,
+                    &rel_lower,
+                    explicit,
+                    closure,
+                    size,
+                    mtime_ms,
+                    dims,
+                ) {
+                    seen_paths.insert(item.rel_path.clone());
+                    out.push(BrowseItem {
+                        entry_id: managed_id,
+                        kind: item.kind,
+                        rel_path: item.rel_path.clone(),
+                        size,
+                        mtime_ms,
+                        status: EntryStatus::Present,
+                        explicit_tags: explicit.to_vec(),
+                    });
+                }
+            }
+        } else {
+            let dir_items = self
+                .read_dir_merged(scope.map(|s| s.rel_path.as_str()), SortOrder::NameAsc)
+                .unwrap_or_default();
+            for bi in dir_items {
+                if bi.status != EntryStatus::Present {
+                    continue;
+                }
+                let dims = if need_dims {
+                    valid_cached_dims(media_dims, &bi.rel_path, bi.size, bi.mtime_ms)
+                } else {
+                    None
+                };
+                let rel_lower = bi.rel_path.to_lowercase();
+                if eval_groups_in_mem(
+                    &lower_groups,
+                    bi.kind,
+                    bi.status,
+                    &rel_lower,
+                    &bi.explicit_tags,
+                    closure,
+                    bi.size,
+                    bi.mtime_ms,
+                    dims,
+                ) {
+                    seen_paths.insert(bi.rel_path.clone());
+                    out.push(bi);
                 }
             }
         }
 
-        Ok(records)
-    }
-}
+        if spec.can_match_missing() {
+            for e in self.state.entries.values() {
+                if e.deleted || !matches_dir_scope(&e.rel_path, scope) {
+                    continue;
+                }
+                let status = self
+                    .state
+                    .entry_status(e.id)
+                    .unwrap_or(EntryStatus::Missing);
+                if status != EntryStatus::Missing || seen_paths.contains(&e.rel_path) {
+                    continue;
+                }
+                let explicit = self.state.active_entry_tags(e.id);
+                let rel_lower = e.rel_path.to_lowercase();
+                if eval_groups_in_mem(
+                    &lower_groups,
+                    e.kind,
+                    EntryStatus::Missing,
+                    &rel_lower,
+                    explicit,
+                    closure,
+                    e.size,
+                    e.mtime_ms,
+                    None,
+                ) {
+                    out.push(BrowseItem {
+                        entry_id: Some(e.id),
+                        kind: e.kind,
+                        rel_path: e.rel_path.clone(),
+                        size: e.size,
+                        mtime_ms: e.mtime_ms,
+                        status: EntryStatus::Missing,
+                        explicit_tags: explicit.to_vec(),
+                    });
+                }
+            }
+        }
 
-fn build_ext_sql(exts: &[String], bind: &mut Vec<Value>) -> String {
-    let mut parts = Vec::with_capacity(exts.len());
-    for ext in exts {
-        let escaped = escape_like_pattern(ext);
-        bind.push(Value::Text(format!("%.{escaped}")));
-        parts.push(format!("lower(e.rel_path) LIKE ?{} ESCAPE '\\'", bind.len()));
+        sort_browse_items(&mut out, spec.sort);
+        out.truncate(MAX_QUERY_RESULTS);
+        out
     }
-    parts.join(" OR ")
-}
 
-fn push_range_sql(
-    col: &str,
-    min: Option<(i64, bool)>,
-    max: Option<(i64, bool)>,
-    parts: &mut Vec<String>,
-    bind: &mut Vec<Value>,
-) {
-    if let Some((v, inc)) = min {
-        bind.push(Value::Integer(v));
-        let op = if inc { ">=" } else { ">" };
-        parts.push(format!("{col} {op} ?{}", bind.len()));
-    }
-    if let Some((v, inc)) = max {
-        bind.push(Value::Integer(v));
-        let op = if inc { "<=" } else { "<" };
-        parts.push(format!("{col} {op} ?{}", bind.len()));
-    }
-}
-
-fn orientation_sql(ori: ImageOrientation) -> &'static str {
-    match ori {
-        ImageOrientation::Portrait => "m.height > m.width",
-        ImageOrientation::Landscape => "m.width > m.height",
-        ImageOrientation::Square => "m.width = m.height",
+    /// Convenience synchronous query used by tests and non-UI callers.
+    pub fn query(&self, spec: &QuerySpec) -> Result<Vec<BrowseItem>> {
+        let media_dims = self.load_media_dims_cache().unwrap_or_default();
+        if spec.requires_managed() {
+            return Ok(self.eval_query(spec, &[], &HashMap::new(), &media_dims));
+        }
+        let disk_items = scan_workspace_parallel(&self.root, &self.config, &AtomicBool::new(false));
+        let mut meta_cache = HashMap::new();
+        if spec.needs_meta() {
+            let root = self.root.as_path();
+            let metas: Vec<(String, u64, i64)> = disk_items
+                .par_iter()
+                .filter_map(|item| {
+                    let abs = join_rel_path(root, &item.rel_path);
+                    let meta = std::fs::symlink_metadata(&abs).ok()?;
+                    let sz = if meta.is_file() { meta.len() } else { 0 };
+                    let mt = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    Some((item.rel_path.clone(), sz, mt))
+                })
+                .collect();
+            for (rel, sz, mt) in metas {
+                meta_cache.insert(rel, (sz, mt));
+            }
+        }
+        Ok(self.eval_query(spec, &disk_items, &meta_cache, &media_dims))
     }
 }
 
@@ -676,7 +918,10 @@ fn parse_byte_size(raw: &str) -> Option<u64> {
     Some((val * mult).round() as u64)
 }
 
-fn parse_range<T: Ord + Copy>(raw: &str, parse_val: impl Fn(&str) -> Option<T>) -> Option<RangeFilter<T>> {
+fn parse_range<T: Ord + Copy>(
+    raw: &str,
+    parse_val: impl Fn(&str) -> Option<T>,
+) -> Option<RangeFilter<T>> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -994,7 +1239,6 @@ fn parse_date_filter(raw: &str) -> Option<RangeFilter<i64>> {
     if s.is_empty() {
         return None;
     }
-    // Relative window like `date:7d`, `date:24h`, `date:2w`, `date:3m`, `date:1y`
     if let Some(dur) = parse_relative_duration_ms(s) {
         return Some(RangeFilter {
             min: Some((current_now_ms().saturating_sub(dur), true)),
@@ -1050,22 +1294,6 @@ fn parse_date_filter(raw: &str) -> Option<RangeFilter<i64>> {
     })
 }
 
-fn escape_fts_prefix(raw: &str) -> String {
-    let cleaned = raw.replace('"', "\"\"");
-    format!("\"{cleaned}\"*")
-}
-
-fn escape_like_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,34 +1302,28 @@ mod tests {
     #[test]
     fn query_subtree_vs_direct_and_exclusions() {
         let dir = tempdir().unwrap();
-        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("drums")).unwrap();
+        std::fs::write(root.join("drums/misc.wav"), b"0123456789").unwrap();
+        std::fs::write(root.join("drums/kick_01.wav"), b"kick-bytes").unwrap();
+        std::fs::write(root.join("drums/snare_01.wav"), b"snare-bytes").unwrap();
+        std::fs::write(root.join("readme.txt"), b"hello").unwrap();
 
+        let mut ws = Workspace::init_and_open(root).unwrap();
         let drums = ws.ensure_tag_path("drums").unwrap();
         let kick = ws.ensure_tag_path("drums/kick").unwrap();
         let snare = ws.ensure_tag_path("drums/snare").unwrap();
         let wip = ws.ensure_tag_path("wip").unwrap();
 
-        let e_root = ws
-            .ensure_entry_for_path("drums/misc.wav", EntryKind::File, Some(10), None)
+        ws.tag_path("drums/misc.wav", EntryKind::File, drums)
             .unwrap();
         let e_kick = ws
-            .ensure_entry_for_path("drums/kick_01.wav", EntryKind::File, Some(20), None)
+            .tag_path("drums/kick_01.wav", EntryKind::File, kick)
             .unwrap();
-        let e_snare = ws
-            .ensure_entry_for_path("drums/snare_01.wav", EntryKind::File, Some(30), None)
-            .unwrap();
-        let e_dir = ws
-            .ensure_entry_for_path("drums", EntryKind::Dir, None, None)
-            .unwrap();
-        let _e_untagged = ws
-            .ensure_entry_for_path("readme.txt", EntryKind::File, Some(5), None)
-            .unwrap();
-
-        ws.tag_entry(e_root, drums).unwrap();
-        ws.tag_entry(e_kick, kick).unwrap();
         ws.tag_entry(e_kick, wip).unwrap();
-        ws.tag_entry(e_snare, snare).unwrap();
-        ws.tag_entry(e_dir, drums).unwrap();
+        ws.tag_path("drums/snare_01.wav", EntryKind::File, snare)
+            .unwrap();
+        ws.tag_path("drums", EntryKind::Dir, drums).unwrap();
 
         let paths = |q: &str| -> Vec<String> {
             let spec = ws.parse_query(q).unwrap();
@@ -1112,15 +1334,8 @@ mod tests {
                 .collect()
         };
 
-        // Subtree hits drums, drums/kick, drums/snare
-        let all_drums = paths("drums");
-        assert_eq!(all_drums.len(), 4);
-
-        // Direct (=drums) only hits unrefined items directly on drums
-        let direct = paths("=drums");
-        assert_eq!(direct, vec!["drums", "drums/misc.wav"]);
-
-        // Exclusion (subtree and direct-only both -= and =-)
+        assert_eq!(paths("drums").len(), 4);
+        assert_eq!(paths("=drums"), vec!["drums", "drums/misc.wav"]);
         assert_eq!(
             paths("drums -wip"),
             vec!["drums", "drums/misc.wav", "drums/snare_01.wav"]
@@ -1133,37 +1348,35 @@ mod tests {
             paths("drums =-drums"),
             vec!["drums/kick_01.wav", "drums/snare_01.wav"]
         );
-
-        // OR
         assert_eq!(
             paths("drums/kick | drums/snare"),
             vec!["drums/kick_01.wav", "drums/snare_01.wav"]
         );
-
-        // type filter & untagged
         assert_eq!(paths("type:dir"), vec!["drums"]);
         assert_eq!(paths("untagged"), vec!["readme.txt"]);
-
-        // FTS/filename text filter
         assert_eq!(paths("kick_01"), vec!["drums/kick_01.wav"]);
     }
 
     #[test]
-    fn query_ext_size_date_resolution_and_orientation() {
+    fn query_ext_size_date_res_orientation_and_stale_cache_invalidation() {
         let dir = tempdir().unwrap();
-        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("wide.png"), vec![0u8; 2048]).unwrap();
+        std::fs::write(root.join("tall.jxl"), vec![0u8; 512]).unwrap();
+        std::fs::write(root.join("sq.webp"), vec![0u8; 1024]).unwrap();
+        std::fs::write(root.join("notes.md"), vec![0u8; 128]).unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let disk = scan_workspace_parallel(root, ws.config(), &AtomicBool::new(false));
 
         let t_2024 = days_from_civil(2024, 6, 15) * MS_PER_DAY + 1000;
         let t_2025 = days_from_civil(2025, 3, 20) * MS_PER_DAY + 1000;
 
-        ws.ensure_entry_for_path("wide.png", EntryKind::File, Some(2 * 1024 * 1024), Some(t_2025))
-            .unwrap();
-        ws.ensure_entry_for_path("tall.jxl", EntryKind::File, Some(500 * 1024), Some(t_2024))
-            .unwrap();
-        ws.ensure_entry_for_path("sq.webp", EntryKind::File, Some(1024), Some(t_2025))
-            .unwrap();
-        ws.ensure_entry_for_path("notes.md", EntryKind::File, Some(128), Some(t_2024))
-            .unwrap();
+        let mut meta_cache = HashMap::new();
+        meta_cache.insert("wide.png".into(), (2 * 1024 * 1024, t_2025));
+        meta_cache.insert("tall.jxl".into(), (500 * 1024, t_2024));
+        meta_cache.insert("sq.webp".into(), (1024, t_2025));
+        meta_cache.insert("notes.md".into(), (128, t_2024));
 
         ws.upsert_media_dims(&[
             ("wide.png".into(), 2 * 1024 * 1024, t_2025, Some((3840, 2160))),
@@ -1171,48 +1384,94 @@ mod tests {
             ("sq.webp".into(), 1024, t_2025, Some((800, 800))),
         ])
         .unwrap();
+        let media = ws.load_media_dims_cache().unwrap();
 
-        let paths = |q: &str| -> Vec<String> {
+        let paths = |q: &str, mc: &HashMap<String, (u64, i64)>, md: &MediaDimsCache| -> Vec<String> {
             let spec = ws.parse_query(q).unwrap();
-            ws.query(&spec)
-                .unwrap()
+            ws.eval_query(&spec, &disk, mc, md)
                 .into_iter()
                 .map(|r| r.rel_path)
                 .collect()
         };
 
-        // 1. ext
-        assert_eq!(paths("ext:png"), vec!["wide.png"]);
-        assert_eq!(paths("ext:.png,jxl"), vec!["tall.jxl", "wide.png"]);
-        assert_eq!(paths("-ext:png,jxl,webp"), vec!["notes.md"]);
+        assert_eq!(paths("ext:png", &meta_cache, &media), vec!["wide.png"]);
+        assert_eq!(
+            paths("ext:.png,jxl", &meta_cache, &media),
+            vec!["tall.jxl", "wide.png"]
+        );
+        assert_eq!(
+            paths("-ext:png,jxl,webp", &meta_cache, &media),
+            vec!["notes.md"]
+        );
+        assert_eq!(paths("size:>1m", &meta_cache, &media), vec!["wide.png"]);
+        assert_eq!(
+            paths("size:100k..1m", &meta_cache, &media),
+            vec!["tall.jxl"]
+        );
+        assert_eq!(paths("size:<1k", &meta_cache, &media), vec!["notes.md"]);
+        assert_eq!(paths("size:1k", &meta_cache, &media), vec!["sq.webp"]);
+        assert_eq!(
+            paths("date:2024", &meta_cache, &media),
+            vec!["notes.md", "tall.jxl"]
+        );
+        assert_eq!(
+            paths("date:2025-03", &meta_cache, &media),
+            vec!["sq.webp", "wide.png"]
+        );
+        assert_eq!(
+            paths("date:2025-03-20", &meta_cache, &media),
+            vec!["sq.webp", "wide.png"]
+        );
+        assert_eq!(
+            paths("date:>=2025-01-01", &meta_cache, &media),
+            vec!["sq.webp", "wide.png"]
+        );
+        assert_eq!(
+            paths("date:2024-01-01..2024-12-31", &meta_cache, &media),
+            vec!["notes.md", "tall.jxl"]
+        );
+        assert_eq!(paths("res:4k", &meta_cache, &media), vec!["wide.png"]);
+        assert_eq!(
+            paths("res:>=1080x1080", &meta_cache, &media),
+            vec!["tall.jxl", "wide.png"]
+        );
+        assert_eq!(paths("res:800x800", &meta_cache, &media), vec!["sq.webp"]);
+        assert_eq!(paths("width:>2000", &meta_cache, &media), vec!["wide.png"]);
+        assert_eq!(
+            paths("height:1000..2000", &meta_cache, &media),
+            vec!["tall.jxl"]
+        );
+        assert_eq!(
+            paths("orientation:landscape", &meta_cache, &media),
+            vec!["wide.png"]
+        );
+        assert_eq!(
+            paths("is:portrait", &meta_cache, &media),
+            vec!["tall.jxl"]
+        );
+        assert_eq!(
+            paths("aspect:square", &meta_cache, &media),
+            vec!["sq.webp"]
+        );
+        assert_eq!(
+            paths("-orientation:landscape ext:png,jxl,webp", &meta_cache, &media),
+            vec!["sq.webp", "tall.jxl"]
+        );
 
-        // 2. size
-        assert_eq!(paths("size:>1m"), vec!["wide.png"]);
-        assert_eq!(paths("size:100k..1m"), vec!["tall.jxl"]);
-        assert_eq!(paths("size:<1k"), vec!["notes.md"]);
-        assert_eq!(paths("size:1k"), vec!["sq.webp"]);
+        // Changing file size invalidates cached media dimensions (never returns stale 4k).
+        meta_cache.insert("wide.png".into(), (9999, t_2025));
+        assert!(paths("res:4k", &meta_cache, &media).is_empty());
 
-        // 3. date
-        assert_eq!(paths("date:2024"), vec!["notes.md", "tall.jxl"]);
-        assert_eq!(paths("date:2025-03"), vec!["sq.webp", "wide.png"]);
-        assert_eq!(paths("date:2025-03-20"), vec!["sq.webp", "wide.png"]);
-        assert_eq!(paths("date:>=2025-01-01"), vec!["sq.webp", "wide.png"]);
-        assert_eq!(paths("date:2024-01-01..2024-12-31"), vec!["notes.md", "tall.jxl"]);
+        // rename_path migrates local_media_meta.
+        ws.rename_path("tall.jxl", "portrait.jxl").unwrap();
+        let renamed_cache = ws.load_media_dims_cache().unwrap();
+        assert!(!renamed_cache.contains_key("tall.jxl"));
+        assert_eq!(
+            renamed_cache.get("portrait.jxl"),
+            Some(&(500 * 1024, t_2024, Some((1080, 1920))))
+        );
 
-        // 4. resolution
-        assert_eq!(paths("res:4k"), vec!["wide.png"]);
-        assert_eq!(paths("res:>=1080x1080"), vec!["tall.jxl", "wide.png"]);
-        assert_eq!(paths("res:800x800"), vec!["sq.webp"]);
-        assert_eq!(paths("width:>2000"), vec!["wide.png"]);
-        assert_eq!(paths("height:1000..2000"), vec!["tall.jxl"]);
-
-        // 5. orientation
-        assert_eq!(paths("orientation:landscape"), vec!["wide.png"]);
-        assert_eq!(paths("is:portrait"), vec!["tall.jxl"]);
-        assert_eq!(paths("aspect:square"), vec!["sq.webp"]);
-        assert_eq!(paths("-orientation:landscape ext:png,jxl,webp"), vec!["sq.webp", "tall.jxl"]);
-
-        // Incomplete structured token while typing should not break or turn into text search
+        // Incomplete structured token while typing does not break.
         assert!(ws.parse_query("ext:").unwrap().groups.is_empty());
         assert!(ws.parse_query("size:>").unwrap().groups.is_empty());
         assert!(ws.parse_query("date:2025-").unwrap().groups.is_empty());

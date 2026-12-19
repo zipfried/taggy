@@ -1,116 +1,24 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::Path;
+use std::str::FromStr;
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::Result;
-use crate::id::TagId;
+use crate::hlc::Hlc;
+use crate::id::EntryId;
+use crate::os_id::OsFileId;
+use crate::workspace::{MediaDimsCache, MediaDimsRow};
 
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS tag_groups (
-    id               TEXT PRIMARY KEY,
-    parent_tag_id    TEXT REFERENCES tags(id),
-    parent_group_id  TEXT REFERENCES tag_groups(id),
-    name             TEXT NOT NULL,
-    sort_order       INTEGER NOT NULL DEFAULT 0,
-    deleted          INTEGER NOT NULL DEFAULT 0,
-    name_hlc         TEXT NOT NULL DEFAULT '',
-    parent_group_hlc TEXT NOT NULL DEFAULT '',
-    sort_order_hlc   TEXT NOT NULL DEFAULT '',
-    updated_hlc      TEXT NOT NULL
-);
+const LOCAL_DB_VERSION: i32 = 2;
 
-CREATE TABLE IF NOT EXISTS tags (
-    id             TEXT PRIMARY KEY,
-    parent_id      TEXT REFERENCES tags(id),
-    group_id       TEXT REFERENCES tag_groups(id),
-    name           TEXT NOT NULL,
-    color          TEXT,
-    sort_order     INTEGER NOT NULL DEFAULT 0,
-    deleted        INTEGER NOT NULL DEFAULT 0,
-    name_hlc       TEXT NOT NULL DEFAULT '',
-    parent_hlc     TEXT NOT NULL DEFAULT '',
-    group_hlc      TEXT NOT NULL DEFAULT '',
-    color_hlc      TEXT NOT NULL DEFAULT '',
-    sort_order_hlc TEXT NOT NULL DEFAULT '',
-    updated_hlc    TEXT NOT NULL
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_root_name
-    ON tags(name COLLATE NOCASE)
-    WHERE parent_id IS NULL AND deleted = 0;
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_child_name
-    ON tags(parent_id, name COLLATE NOCASE)
-    WHERE parent_id IS NOT NULL AND deleted = 0;
-
-CREATE TABLE IF NOT EXISTS tag_closure (
-    ancestor_id   TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-    descendant_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-    depth         INTEGER NOT NULL,
-    PRIMARY KEY (ancestor_id, descendant_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_tag_closure_descendant
-    ON tag_closure(descendant_id, ancestor_id);
-
-CREATE TABLE IF NOT EXISTS entries (
-    id           TEXT PRIMARY KEY,
-    kind         TEXT NOT NULL CHECK (kind IN ('file', 'dir')),
-    rel_path     TEXT NOT NULL,
-    managed      INTEGER NOT NULL DEFAULT 0,
-    size         INTEGER,
-    mtime_ms     INTEGER,
-    quick_hash   TEXT,
-    content_hash TEXT,
-    dir_sig      TEXT,
-    status       TEXT NOT NULL DEFAULT 'present'
-                 CHECK (status IN ('present', 'missing')),
-    created_hlc  TEXT NOT NULL,
-    updated_hlc  TEXT NOT NULL
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_present_path
-    ON entries(rel_path)
-    WHERE status = 'present';
-
-CREATE INDEX IF NOT EXISTS idx_entries_content_hash
-    ON entries(content_hash)
-    WHERE content_hash IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_entries_quick_hash
-    ON entries(quick_hash)
-    WHERE quick_hash IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS entry_tags (
-    entry_id    TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
-    tag_id      TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-    updated_hlc TEXT NOT NULL,
-    PRIMARY KEY (entry_id, tag_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_entry_tags_tag
-    ON entry_tags(tag_id, entry_id);
-
+const LOCAL_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS local_file_ids (
-    entry_id   TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+    entry_id   TEXT PRIMARY KEY,
     volume_id  TEXT NOT NULL,
     file_id    TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE (volume_id, file_id)
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
-    entry_id UNINDEXED,
-    name,
-    rel_path,
-    tokenize = 'unicode61'
-);
-
-CREATE TABLE IF NOT EXISTS sync_cursors (
-    device_id   TEXT PRIMARY KEY,
-    byte_offset INTEGER NOT NULL DEFAULT 0,
-    last_hlc    TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS local_media_meta (
@@ -120,6 +28,26 @@ CREATE TABLE IF NOT EXISTS local_media_meta (
     width    INTEGER,
     height   INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS sync_cursors (
+    device_id   TEXT PRIMARY KEY,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    last_hlc    TEXT NOT NULL DEFAULT ''
+);
+"#;
+
+const DROP_ALL_TABLES_SQL: &str = r#"
+PRAGMA foreign_keys = OFF;
+DROP TABLE IF EXISTS entries_fts;
+DROP TABLE IF EXISTS entry_tags;
+DROP TABLE IF EXISTS tag_closure;
+DROP TABLE IF EXISTS tags;
+DROP TABLE IF EXISTS tag_groups;
+DROP TABLE IF EXISTS entries;
+DROP TABLE IF EXISTS local_file_ids;
+DROP TABLE IF EXISTS local_media_meta;
+DROP TABLE IF EXISTS sync_cursors;
+PRAGMA foreign_keys = ON;
 "#;
 
 pub fn open_db(path: &Path) -> Result<Connection> {
@@ -137,262 +65,194 @@ pub fn open_in_memory() -> Result<Connection> {
 
 fn init_connection(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         PRAGMA journal_mode = WAL;
+        "PRAGMA journal_mode = WAL;
          PRAGMA busy_timeout = 5000;",
     )?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    let (has_sort_order_hlc, has_group_id, has_group_hlc) = {
-        let mut stmt = conn.prepare("PRAGMA table_info(tags)")?;
-        let mut rows = stmt.query([])?;
-        let mut sort_order_hlc = false;
-        let mut group_id = false;
-        let mut group_hlc = false;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(1)?;
-            match name.as_str() {
-                "sort_order_hlc" => sort_order_hlc = true,
-                "group_id" => group_id = true,
-                "group_hlc" => group_hlc = true,
-                _ => {}
-            }
-        }
-        (sort_order_hlc, group_id, group_hlc)
-    };
-    if !has_sort_order_hlc {
-        conn.execute(
-            "ALTER TABLE tags ADD COLUMN sort_order_hlc TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-    if !has_group_id {
-        conn.execute(
-            "ALTER TABLE tags ADD COLUMN group_id TEXT REFERENCES tag_groups(id)",
-            [],
-        )?;
-    }
-    if !has_group_hlc {
-        conn.execute(
-            "ALTER TABLE tags ADD COLUMN group_hlc TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-    let (has_parent_tag_id, has_parent_group_id, has_parent_group_hlc) = {
-        let mut stmt = conn.prepare("PRAGMA table_info(tag_groups)")?;
-        let mut rows = stmt.query([])?;
-        let mut parent_tag_id = false;
-        let mut parent_group_id = false;
-        let mut parent_group_hlc = false;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(1)?;
-            match name.as_str() {
-                "parent_tag_id" => parent_tag_id = true,
-                "parent_group_id" => parent_group_id = true,
-                "parent_group_hlc" => parent_group_hlc = true,
-                _ => {}
-            }
-        }
-        (parent_tag_id, parent_group_id, parent_group_hlc)
-    };
-    if !has_parent_tag_id {
-        conn.execute(
-            "ALTER TABLE tag_groups ADD COLUMN parent_tag_id TEXT REFERENCES tags(id)",
-            [],
-        )?;
-    }
-    if !has_parent_group_id {
-        conn.execute(
-            "ALTER TABLE tag_groups ADD COLUMN parent_group_id TEXT REFERENCES tag_groups(id)",
-            [],
-        )?;
-    }
-    if !has_parent_group_hlc {
-        conn.execute(
-            "ALTER TABLE tag_groups ADD COLUMN parent_group_hlc TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-    conn.execute_batch(
-        "DROP INDEX IF EXISTS idx_tag_groups_unique_name;
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_tag_groups_unique_scoped_name
-             ON tag_groups(COALESCE(parent_tag_id, ''), COALESCE(parent_group_id, ''), name COLLATE NOCASE)
-             WHERE deleted = 0;",
-    )?;
-    Ok(())
-}
-
-/// Rebuild `tag_closure` from all active (non-deleted) rows in `tags`.
-pub fn rebuild_tag_closure(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute("DELETE FROM tag_closure", [])?;
-    let mut children: HashMap<Option<String>, Vec<String>> = HashMap::new();
-    let mut active_ids: Vec<String> = Vec::new();
-    {
-        let mut stmt = tx.prepare("SELECT id, parent_id FROM tags WHERE deleted = 0")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        for row in rows {
-            let (id, parent_id) = row?;
-            active_ids.push(id.clone());
-            children.entry(parent_id).or_default().push(id);
-        }
-    }
-
-    let mut insert = tx.prepare(
-        "INSERT OR REPLACE INTO tag_closure (ancestor_id, descendant_id, depth) VALUES (?1, ?2, ?3)",
-    )?;
-    let mut active_set: std::collections::HashSet<&str> =
-        active_ids.iter().map(String::as_str).collect();
-
-    // Build closure from every root (and any orphaned node whose parent is deleted).
-    let mut roots: Vec<String> = Vec::new();
-    {
-        let mut stmt = tx.prepare("SELECT id, parent_id FROM tags WHERE deleted = 0")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        for row in rows {
-            let (id, parent_id) = row?;
-            match parent_id {
-                None => roots.push(id),
-                Some(p) if !active_set.contains(p.as_str()) => roots.push(id),
-                _ => {}
-            }
-        }
-    }
-
-    let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
-    for root in roots {
-        queue.push_back((root, Vec::new()));
-    }
-
-    while let Some((node, ancestors)) = queue.pop_front() {
-        // Self row (depth 0)
-        insert.execute(params![node, node, 0_i64])?;
-        for (idx, anc) in ancestors.iter().rev().enumerate() {
-            insert.execute(params![anc, node, (idx + 1) as i64])?;
-        }
-        active_set.remove(node.as_str());
-        if let Some(kids) = children.get(&Some(node.clone())) {
-            let mut next_anc = ancestors;
-            next_anc.push(node);
-            for kid in kids {
-                queue.push_back((kid.clone(), next_anc.clone()));
-            }
-        }
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != LOCAL_DB_VERSION {
+        conn.execute_batch(DROP_ALL_TABLES_SQL)?;
+        conn.execute_batch(LOCAL_SCHEMA_SQL)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {LOCAL_DB_VERSION};"))?;
+    } else {
+        conn.execute_batch(LOCAL_SCHEMA_SQL)?;
     }
     Ok(())
 }
 
-/// Insert closure rows for a newly created active tag.
-pub fn insert_closure_for_new_tag(
-    tx: &Transaction<'_>,
-    tag_id: TagId,
-    parent_id: Option<TagId>,
-) -> Result<()> {
-    let tid = tag_id.to_string();
-    tx.execute(
-        "INSERT OR REPLACE INTO tag_closure (ancestor_id, descendant_id, depth) VALUES (?1, ?1, 0)",
-        params![tid],
-    )?;
-    if let Some(pid) = parent_id {
-        let p = pid.to_string();
-        tx.execute(
-            "INSERT OR REPLACE INTO tag_closure (ancestor_id, descendant_id, depth)
-             SELECT ancestor_id, ?1, depth + 1
-             FROM tag_closure
-             WHERE descendant_id = ?2",
-            params![tid, p],
-        )?;
+pub fn load_local_file_ids(conn: &Connection) -> Result<HashMap<EntryId, OsFileId>> {
+    let mut map = HashMap::new();
+    let mut stmt = conn.prepare("SELECT entry_id, volume_id, file_id FROM local_file_ids")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (es, volume_id, file_id) = row?;
+        if let Ok(entry_id) = EntryId::from_str(&es) {
+            map.insert(entry_id, OsFileId { volume_id, file_id });
+        }
     }
-    Ok(())
+    Ok(map)
 }
 
-/// Return true if `candidate_ancestor` is equal to or an ancestor of `node`.
-pub fn is_ancestor_or_self(
+pub fn set_local_file_id(
     conn: &Connection,
-    candidate_ancestor: TagId,
-    node: TagId,
-) -> Result<bool> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM tag_closure
-            WHERE ancestor_id = ?1 AND descendant_id = ?2
-        )",
-        params![candidate_ancestor.to_string(), node.to_string()],
-        |row| row.get(0),
+    entry_id: EntryId,
+    fid: &OsFileId,
+    now_ms: i64,
+) -> Result<()> {
+    let es = entry_id.to_string();
+    conn.execute(
+        "DELETE FROM local_file_ids WHERE (volume_id = ?1 AND file_id = ?2) OR entry_id = ?3",
+        params![fid.volume_id, fid.file_id, es],
     )?;
-    Ok(exists)
-}
-
-/// Enforce the canonical antichain invariant for a single entry inside `tx`:
-/// if an entry has both an ancestor and a strict descendant, delete the ancestor.
-pub fn canonicalize_entry_tags(tx: &Transaction<'_>, entry_id: &str) -> Result<()> {
-    tx.execute(
-        "DELETE FROM entry_tags
-         WHERE entry_id = ?1
-           AND tag_id IN (
-               SELECT tc.ancestor_id
-               FROM tag_closure tc
-               JOIN entry_tags et ON et.tag_id = tc.descendant_id
-               WHERE et.entry_id = ?1 AND tc.depth > 0
-           )",
-        params![entry_id],
+    conn.execute(
+        "INSERT INTO local_file_ids (entry_id, volume_id, file_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![es, fid.volume_id, fid.file_id, now_ms],
     )?;
     Ok(())
 }
 
-/// Enforce canonical antichain across every entry in `tx`.
-pub fn canonicalize_all_entry_tags(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute(
-        "DELETE FROM entry_tags
-         WHERE EXISTS (
-             SELECT 1
-             FROM tag_closure tc
-             JOIN entry_tags et2
-               ON et2.entry_id = entry_tags.entry_id
-              AND et2.tag_id = tc.descendant_id
-             WHERE tc.ancestor_id = entry_tags.tag_id
-               AND tc.depth > 0
-         )",
-        [],
+pub fn delete_local_file_id(conn: &Connection, entry_id: EntryId) -> Result<()> {
+    conn.execute(
+        "DELETE FROM local_file_ids WHERE entry_id = ?1",
+        params![entry_id.to_string()],
     )?;
     Ok(())
 }
 
-/// Refresh the FTS5 index row for an entry in O(log N) via `entries.rowid`.
-pub fn upsert_fts_entry(tx: &Transaction<'_>, entry_id: &str, rel_path: &str) -> Result<()> {
-    let rowid: i64 = {
-        let mut stmt = tx.prepare_cached("SELECT rowid FROM entries WHERE id = ?1")?;
-        stmt.query_row(params![entry_id], |r| r.get(0))?
-    };
+pub fn load_media_dims_cache(conn: &Connection) -> Result<MediaDimsCache> {
+    let mut map = HashMap::new();
+    let mut stmt =
+        conn.prepare("SELECT rel_path, size, mtime_ms, width, height FROM local_media_meta")?;
+    let rows = stmt.query_map([], |r| {
+        let rel: String = r.get(0)?;
+        let sz: i64 = r.get(1)?;
+        let mt: i64 = r.get(2)?;
+        let w: Option<i64> = r.get(3)?;
+        let h: Option<i64> = r.get(4)?;
+        let dims = match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+            _ => None,
+        };
+        Ok((rel, (sz.max(0) as u64, mt, dims)))
+    })?;
+    for row in rows {
+        let (rel, val) = row?;
+        map.insert(rel, val);
+    }
+    Ok(map)
+}
+
+pub fn upsert_media_dims(conn: &mut Connection, rows: &[MediaDimsRow]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
     {
-        let mut del = tx.prepare_cached("DELETE FROM entries_fts WHERE rowid = ?1")?;
-        del.execute(params![rowid])?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO local_media_meta (rel_path, size, mtime_ms, width, height)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(rel_path) DO UPDATE SET
+                 size = excluded.size,
+                 mtime_ms = excluded.mtime_ms,
+                 width = excluded.width,
+                 height = excluded.height",
+        )?;
+        for (rel, sz, mt, dims) in rows {
+            let (w, h) = match dims {
+                Some((w, h)) => (Some(*w as i64), Some(*h as i64)),
+                None => (None, None),
+            };
+            stmt.execute(params![rel, *sz as i64, *mt, w, h])?;
+        }
     }
-    let name = crate::path::rel_name(rel_path);
-    let mut ins = tx.prepare_cached(
-        "INSERT INTO entries_fts (rowid, entry_id, name, rel_path) VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    ins.execute(params![rowid, entry_id, name, rel_path])?;
+    tx.commit()?;
     Ok(())
 }
 
-/// Delete the FTS5 index row for an entry in O(log N) via `entries.rowid`.
-/// Must be called BEFORE deleting the row from `entries`.
-pub fn delete_fts_entry(tx: &Transaction<'_>, entry_id: &str) -> Result<()> {
-    let rowid: Option<i64> = {
-        let mut stmt = tx.prepare_cached("SELECT rowid FROM entries WHERE id = ?1")?;
-        match stmt.query_row(params![entry_id], |r| r.get(0)) {
-            Ok(id) => Some(id),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => return Err(e.into()),
-        }
-    };
-    if let Some(rid) = rowid {
-        let mut del = tx.prepare_cached("DELETE FROM entries_fts WHERE rowid = ?1")?;
-        del.execute(params![rid])?;
+pub fn rename_media_meta(conn: &Connection, old_rel: &str, new_rel: &str) -> Result<()> {
+    if old_rel == new_rel {
+        return Ok(());
     }
+    let lo = format!("{old_rel}/");
+    let hi = format!("{old_rel}0");
+    let existing: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT rel_path FROM local_media_meta
+             WHERE rel_path = ?1 OR (rel_path >= ?2 AND rel_path < ?3)",
+        )?;
+        let rows = stmt.query_map(params![old_rel, lo, hi], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if existing.is_empty() {
+        return Ok(());
+    }
+    for cur in existing {
+        let updated = if cur == old_rel {
+            new_rel.to_string()
+        } else if let Some(suffix) = cur.strip_prefix(&lo) {
+            format!("{new_rel}/{suffix}")
+        } else {
+            continue;
+        };
+        conn.execute(
+            "DELETE FROM local_media_meta WHERE rel_path = ?1",
+            params![updated],
+        )?;
+        conn.execute(
+            "UPDATE local_media_meta SET rel_path = ?1 WHERE rel_path = ?2",
+            params![updated, cur],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn delete_media_meta(conn: &Connection, rel_path: &str) -> Result<()> {
+    let lo = format!("{rel_path}/");
+    let hi = format!("{rel_path}0");
+    conn.execute(
+        "DELETE FROM local_media_meta WHERE rel_path = ?1 OR (rel_path >= ?2 AND rel_path < ?3)",
+        params![rel_path, lo, hi],
+    )?;
+    Ok(())
+}
+
+pub fn load_sync_cursors(conn: &Connection) -> Result<HashMap<String, u64>> {
+    let mut cursors = HashMap::new();
+    let mut stmt = conn.prepare("SELECT device_id, byte_offset FROM sync_cursors")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (dev, off) = row?;
+        cursors.insert(dev, off.max(0) as u64);
+    }
+    Ok(cursors)
+}
+
+pub fn max_sync_hlc(conn: &Connection) -> Result<Option<Hlc>> {
+    let max_hlc: Option<String> = conn
+        .query_row("SELECT MAX(last_hlc) FROM sync_cursors", [], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(max_hlc.and_then(|s| Hlc::from_str(&s).ok()))
+}
+
+pub fn upsert_sync_cursor(
+    conn: &Connection,
+    device_id: &str,
+    byte_offset: u64,
+    last_hlc: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sync_cursors (device_id, byte_offset, last_hlc)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(device_id) DO UPDATE SET byte_offset = excluded.byte_offset, last_hlc = excluded.last_hlc",
+        params![device_id, byte_offset as i64, last_hlc],
+    )?;
     Ok(())
 }
 
@@ -401,120 +261,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_unique_index_enforces_root_and_allows_cross_level_dupes() {
-        let conn = open_in_memory().unwrap();
-        conn.execute(
-            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t1', NULL, 'foo', '1')",
-            [],
+    fn user_version_mismatch_wipes_legacy_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT);
+             CREATE TABLE entries (id TEXT PRIMARY KEY, rel_path TEXT);
+             PRAGMA user_version = 1;",
         )
         .unwrap();
-        // Case-insensitive duplicate root MUST fail
-        assert!(
-            conn.execute(
-                "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t2', NULL, 'FOO', '2')",
-                []
-            )
-            .is_err()
-        );
-        // Deleted root does not block reuse
-        conn.execute("UPDATE tags SET deleted = 1 WHERE id = 't1'", [])
+        init_connection(&conn).unwrap();
+
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        conn.execute(
-            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t2', NULL, 'foo', '3')",
-            [],
-        )
-        .unwrap();
-        // Root `bar` + `foo/bar` + `bar/foo` MUST all succeed
-        conn.execute(
-            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t3', NULL, 'bar', '4')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t4', 't2', 'bar', '5')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t5', 't3', 'foo', '6')",
-            [],
-        )
-        .unwrap();
-        // Duplicate sibling MUST fail
-        assert!(
-            conn.execute(
-                "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t6', 't2', 'BAR', '7')",
-                []
+        assert_eq!(version, LOCAL_DB_VERSION);
+
+        let legacy_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tags')",
+                [],
+                |r| r.get(0),
             )
-            .is_err()
-        );
+            .unwrap();
+        assert!(!legacy_exists);
+        assert!(load_local_file_ids(&conn).unwrap().is_empty());
+        assert!(load_media_dims_cache(&conn).unwrap().is_empty());
+        assert!(load_sync_cursors(&conn).unwrap().is_empty());
     }
 
     #[test]
-    fn fts5_and_closure_work() {
+    fn local_file_ids_replaces_conflicting_entry_or_inode() {
+        let conn = open_in_memory().unwrap();
+        let e1 = EntryId::new_v7();
+        let e2 = EntryId::new_v7();
+        let fid_a = OsFileId {
+            volume_id: "dev:1".into(),
+            file_id: "ino:10".into(),
+        };
+        let fid_b = OsFileId {
+            volume_id: "dev:1".into(),
+            file_id: "ino:20".into(),
+        };
+
+        set_local_file_id(&conn, e1, &fid_a, 100).unwrap();
+        assert_eq!(load_local_file_ids(&conn).unwrap().get(&e1), Some(&fid_a));
+
+        // Same inode moves to e2 -> e1 mapping evicted
+        set_local_file_id(&conn, e2, &fid_a, 200).unwrap();
+        let loaded = load_local_file_ids(&conn).unwrap();
+        assert!(!loaded.contains_key(&e1));
+        assert_eq!(loaded.get(&e2), Some(&fid_a));
+
+        // e2 gets new inode -> old evicted
+        set_local_file_id(&conn, e2, &fid_b, 300).unwrap();
+        assert_eq!(load_local_file_ids(&conn).unwrap().get(&e2), Some(&fid_b));
+
+        delete_local_file_id(&conn, e2).unwrap();
+        assert!(load_local_file_ids(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn media_meta_upsert_rename_and_delete() {
         let mut conn = open_in_memory().unwrap();
-        let tx = conn.transaction().unwrap();
-        tx.execute(
-            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('a', NULL, 'drums', '1')",
-            [],
+        upsert_media_dims(
+            &mut conn,
+            &[
+                ("dir/a.png".into(), 100, 10, Some((800, 600))),
+                ("dir_other/b.png".into(), 200, 20, Some((100, 100))),
+            ],
         )
         .unwrap();
-        tx.execute(
-            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('b', 'a', 'kick', '2')",
-            [],
-        )
-        .unwrap();
-        rebuild_tag_closure(&tx).unwrap();
-        tx.execute(
-            "INSERT INTO entries (id, kind, rel_path, managed, status, created_hlc, updated_hlc)
-             VALUES ('e1', 'file', 'samples/kick_01.wav', 1, 'present', '1', '1')",
-            [],
-        )
-        .unwrap();
-        upsert_fts_entry(&tx, "e1", "samples/kick_01.wav").unwrap();
-        tx.commit().unwrap();
 
-        let depth: i64 = conn
-            .query_row(
-                "SELECT depth FROM tag_closure WHERE ancestor_id = 'a' AND descendant_id = 'b'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(depth, 1);
+        rename_media_meta(&conn, "dir", "renamed").unwrap();
+        let cache = load_media_dims_cache(&conn).unwrap();
+        assert!(!cache.contains_key("dir/a.png"));
+        assert_eq!(cache.get("renamed/a.png"), Some(&(100, 10, Some((800, 600)))));
+        assert_eq!(
+            cache.get("dir_other/b.png"),
+            Some(&(200, 20, Some((100, 100))))
+        );
 
-        let matched: String = conn
-            .query_row(
-                "SELECT entry_id FROM entries_fts WHERE entries_fts MATCH 'kick*'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(matched, "e1");
-
-        // Verify fast bulk upsert & delete via rowid (no O(N^2) scan).
-        let tx = conn.transaction().unwrap();
-        for i in 0..1_500 {
-            let id = format!("bulk-{i}");
-            let path = format!("dir/file_{i}.wav");
-            tx.execute(
-                "INSERT INTO entries (id, kind, rel_path, managed, status, created_hlc, updated_hlc)
-                 VALUES (?1, 'file', ?2, 1, 'present', '1', '1')",
-                params![id, path],
-            )
-            .unwrap();
-            upsert_fts_entry(&tx, &id, &path).unwrap();
-        }
-        delete_fts_entry(&tx, "bulk-42").unwrap();
-        tx.commit().unwrap();
-
-        let remaining: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'file_42'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining, 0);
+        delete_media_meta(&conn, "renamed").unwrap();
+        let cache = load_media_dims_cache(&conn).unwrap();
+        assert!(!cache.contains_key("renamed/a.png"));
+        assert!(cache.contains_key("dir_other/b.png"));
     }
 }

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::WorkspaceConfig;
 use crate::error::Result;
 use crate::oplog::EntryKind;
 
@@ -64,12 +65,12 @@ pub struct DirSignature {
 }
 
 impl DirSignature {
-    pub fn from_dir(dir: &Path) -> Result<Self> {
+    pub fn from_dir(dir: &Path, config: &WorkspaceConfig) -> Result<Self> {
         let mut children = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == crate::path::TAGGY_DIR {
+            if name == crate::path::TAGGY_DIR || config.should_ignore_name(&name) {
                 continue;
             }
             let meta = entry.metadata()?;
@@ -153,8 +154,10 @@ mod tests {
             std::fs::write(a.join(name), name.as_bytes()).unwrap();
             std::fs::write(b.join(name), name.as_bytes()).unwrap();
         }
-        let sa = DirSignature::from_dir(&a).unwrap();
-        let sb = DirSignature::from_dir(&b).unwrap();
+        let cfg = WorkspaceConfig::default();
+        std::fs::write(b.join(".DS_Store"), b"junk").unwrap();
+        let sa = DirSignature::from_dir(&a, &cfg).unwrap();
+        let sb = DirSignature::from_dir(&b, &cfg).unwrap();
         let (sim, inter) = sa.similarity(&sb);
         assert_eq!(inter, 5);
         assert!((sim - 1.0).abs() < f64::EPSILON);
