@@ -147,3 +147,152 @@ fn folder_tag_does_not_inherit_to_children_in_ui(cx: &mut TestAppContext) {
         assert_eq!(paths, vec!["vocals"]);
     });
 }
+
+#[gpui_kit::test]
+fn negated_and_untagged_filters_include_unmanaged_and_untagged_entries(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("tagged.wav"), b"t").unwrap();
+    std::fs::write(dir.path().join("plain.wav"), b"p").unwrap();
+    std::fs::write(dir.path().join("cleared.wav"), b"c").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    let (foo_id, cleared_id) = app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let t_key =
+            ItemKey::from_browse(app.items.iter().find(|e| e.rel_path == "tagged.wav").unwrap());
+        app.selected_keys.clear();
+        app.selected_keys.insert(t_key);
+        app.apply_quick_tag_text("foo", cx);
+
+        let c_key =
+            ItemKey::from_browse(app.items.iter().find(|e| e.rel_path == "cleared.wav").unwrap());
+        app.selected_keys.clear();
+        app.selected_keys.insert(c_key);
+        app.apply_quick_tag_text("foo", cx);
+
+        let ws = app.workspace.as_ref().unwrap();
+        let foo = ws.resolve_tag_path("foo").unwrap().unwrap();
+        let cleared = app
+            .items
+            .iter()
+            .find(|e| e.rel_path == "cleared.wav")
+            .unwrap()
+            .entry_id
+            .unwrap();
+        (foo, cleared)
+    });
+
+    // Remove the last tag from cleared.wav -> must become unmanaged & appear in -foo and untagged.
+    app.update(cx, |app, cx| {
+        app.untag_entry(cleared_id, foo_id, cx);
+        app.set_tag_filter(foo_id, false, true, cx); // negated -foo
+    });
+
+    app.read_with(cx, |app, _| {
+        let mut paths: Vec<&str> = app.items.iter().map(|e| e.rel_path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["cleared.wav", "plain.wav"]);
+    });
+
+    app.update(cx, |app, cx| {
+        app.remove_tag_chip(foo_id, cx);
+        app.toggle_special_term(taggy_core::Term::Untagged, cx);
+    });
+
+    app.read_with(cx, |app, _| {
+        let mut paths: Vec<&str> = app.items.iter().map(|e| e.rel_path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["cleared.wav", "plain.wav"]);
+    });
+}
+
+#[gpui_kit::test]
+fn quick_tag_candidates_prefer_existing_and_offer_create_new(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("kick.wav"), b"k").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        ws.ensure_tag_path("drums/kick").unwrap();
+        app.refresh_all(cx);
+
+        let cands = app.quick_tag_candidates("kic");
+        assert_eq!(
+            cands,
+            vec![
+                crate::state::QuickTagCandidate::Existing("drums/kick".into()),
+                crate::state::QuickTagCandidate::CreateNew("kic".into()),
+            ]
+        );
+        let exact = app.quick_tag_candidates("drums/kick");
+        assert_eq!(
+            exact,
+            vec![crate::state::QuickTagCandidate::Existing(
+                "drums/kick".into()
+            )]
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn go_parent_dir_navigates_without_deleting(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("vocals");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("lead.wav"), b"l").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        app.set_active_dir(Some("vocals".into()), cx);
+        assert_eq!(app.active_dir.as_deref(), Some("vocals"));
+        app.go_parent_dir(cx);
+        assert_eq!(app.active_dir, None);
+    });
+    assert!(sub.join("lead.wav").is_file());
+}
+
+#[gpui_kit::test]
+fn orphan_crdt_tag_renders_at_root_and_sort_order_applies(cx: &mut TestAppContext) {
+    use std::collections::{HashMap, HashSet};
+    use taggy_core::{SortOrder, TagId, TagRecord};
+
+    let missing_parent = TagId::new_v7();
+    let orphan_id = TagId::new_v7();
+    let tags = vec![TagRecord {
+        id: orphan_id,
+        parent_id: Some(missing_parent),
+        name: "orphan".into(),
+        color: None,
+        sort_order: 0,
+    }];
+    let paths = crate::model::build_tag_paths(&tags);
+    let rows = crate::model::build_tag_tree_rows(&tags, &paths, &HashMap::new(), &HashSet::new());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "orphan");
+    assert_eq!(rows[0].depth, 0);
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.wav"), b"1").unwrap();
+    std::fs::write(dir.path().join("zeta.wav"), b"123456").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        assert_eq!(app.sort_order, SortOrder::NameAsc);
+        let asc: Vec<_> = app.items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(asc, vec!["alpha.wav", "zeta.wav"]);
+
+        app.cycle_sort_order(cx);
+        assert_eq!(app.sort_order, SortOrder::NameDesc);
+        let desc: Vec<_> = app.items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(desc, vec!["zeta.wav", "alpha.wav"]);
+
+        app.cycle_sort_order(cx);
+        assert_eq!(app.sort_order, SortOrder::SizeDesc);
+        let by_sz: Vec<_> = app.items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(by_sz, vec!["zeta.wav", "alpha.wav"]);
+    });
+}
