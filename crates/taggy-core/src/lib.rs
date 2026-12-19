@@ -3,9 +3,11 @@
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod hash;
 pub mod hlc;
 pub mod id;
 pub mod oplog;
+pub mod os_id;
 pub mod path;
 pub mod query;
 pub mod workspace;
@@ -13,8 +15,10 @@ pub mod workspace_fs;
 
 pub use config::{DeviceConfig, WorkspaceConfig};
 pub use error::{Result, TaggyError};
+pub use hash::{DirSignature, compute_full_hash, compute_quick_hash};
 pub use hlc::{Hlc, HlcClock};
 pub use id::{DeviceId, EntryId, OpId, TagId};
 pub use oplog::{DeleteTagMode, EntryKind, EntryStatus, Op, OpKind};
+pub use os_id::OsFileId;
 pub use query::{DirScope, QuerySpec, SortOrder, Term};
 pub use workspace::{EntryRecord, TagCounts, TagRecord, Workspace};
