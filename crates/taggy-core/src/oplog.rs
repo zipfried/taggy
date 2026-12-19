@@ -91,6 +91,8 @@ pub enum OpKind {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
+        #[serde(default)]
+        sort_order: i64,
     },
     RenameTag {
         tag_id: TagId,
@@ -103,6 +105,10 @@ pub enum OpKind {
     RecolorTag {
         tag_id: TagId,
         color: Option<String>,
+    },
+    ReorderTag {
+        tag_id: TagId,
+        sort_order: i64,
     },
     DeleteTag {
         tag_id: TagId,
@@ -257,10 +263,12 @@ struct TagState {
     parent_id: Option<TagId>,
     name: String,
     color: Option<String>,
+    sort_order: i64,
     deleted: bool,
     name_hlc: Hlc,
     parent_hlc: Hlc,
     color_hlc: Hlc,
+    sort_order_hlc: Hlc,
     updated_hlc: Hlc,
 }
 
@@ -347,16 +355,19 @@ pub fn replay_ops_into_db(
                 parent_id,
                 name,
                 color,
+                sort_order,
             } => {
                 tags.entry(*tag_id).or_insert_with(|| TagState {
                     id: *tag_id,
                     parent_id: *parent_id,
                     name: name.clone(),
                     color: color.clone(),
+                    sort_order: *sort_order,
                     deleted: false,
                     name_hlc: op.hlc,
                     parent_hlc: op.hlc,
                     color_hlc: op.hlc,
+                    sort_order_hlc: op.hlc,
                     updated_hlc: op.hlc,
                 });
             }
@@ -389,6 +400,15 @@ pub fn replay_ops_into_db(
                 {
                     t.color = color.clone();
                     t.color_hlc = op.hlc;
+                    t.updated_hlc = t.updated_hlc.max(op.hlc);
+                }
+            }
+            OpKind::ReorderTag { tag_id, sort_order } => {
+                if let Some(t) = tags.get_mut(tag_id)
+                    && op.hlc >= t.sort_order_hlc
+                {
+                    t.sort_order = *sort_order;
+                    t.sort_order_hlc = op.hlc;
                     t.updated_hlc = t.updated_hlc.max(op.hlc);
                 }
             }
@@ -614,16 +634,18 @@ pub fn replay_ops_into_db(
     tag_list.sort_by_key(|t| (t.updated_hlc, t.id));
     for t in &tag_list {
         tx.execute(
-            "INSERT INTO tags (id, parent_id, name, color, deleted, name_hlc, parent_hlc, color_hlc, updated_hlc)
-             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO tags (id, parent_id, name, color, sort_order, deleted, name_hlc, parent_hlc, color_hlc, sort_order_hlc, updated_hlc)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 t.id.to_string(),
                 t.name,
                 t.color,
+                t.sort_order,
                 if t.deleted { 1_i64 } else { 0_i64 },
                 t.name_hlc.to_string(),
                 t.parent_hlc.to_string(),
                 t.color_hlc.to_string(),
+                t.sort_order_hlc.to_string(),
                 t.updated_hlc.to_string(),
             ],
         )?;
@@ -826,6 +848,7 @@ mod tests {
                     parent_id: None,
                     name: "a".into(),
                     color: None,
+                    sort_order: 0,
                 },
             },
             Op {
@@ -836,6 +859,7 @@ mod tests {
                     parent_id: None,
                     name: "b".into(),
                     color: None,
+                    sort_order: 0,
                 },
             },
             // Concurrent cycle: d1 moves a under b, d2 moves b under a
@@ -909,6 +933,7 @@ mod tests {
                     parent_id: None,
                     name: "sfx".into(),
                     color: None,
+                    sort_order: 0,
                 },
             },
             Op {
@@ -919,6 +944,7 @@ mod tests {
                     parent_id: None,
                     name: "SFX".into(),
                     color: None,
+                    sort_order: 0,
                 },
             },
         ];
@@ -958,6 +984,7 @@ mod tests {
                     parent_id: None,
                     name: "foo".into(),
                     color: None,
+                    sort_order: 0,
                 },
             },
             Op {
@@ -968,6 +995,7 @@ mod tests {
                     parent_id: None,
                     name: "bar".into(),
                     color: None,
+                    sort_order: 0,
                 },
             },
             Op {

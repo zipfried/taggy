@@ -12,12 +12,13 @@ CREATE TABLE IF NOT EXISTS tags (
     parent_id   TEXT REFERENCES tags(id),
     name        TEXT NOT NULL,
     color       TEXT,
-    sort_order  INTEGER NOT NULL DEFAULT 0,
-    deleted     INTEGER NOT NULL DEFAULT 0,
-    name_hlc    TEXT NOT NULL DEFAULT '',
-    parent_hlc  TEXT NOT NULL DEFAULT '',
-    color_hlc   TEXT NOT NULL DEFAULT '',
-    updated_hlc TEXT NOT NULL
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    deleted        INTEGER NOT NULL DEFAULT 0,
+    name_hlc       TEXT NOT NULL DEFAULT '',
+    parent_hlc     TEXT NOT NULL DEFAULT '',
+    color_hlc      TEXT NOT NULL DEFAULT '',
+    sort_order_hlc TEXT NOT NULL DEFAULT '',
+    updated_hlc    TEXT NOT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_root_name
@@ -118,6 +119,25 @@ fn init_connection(conn: &Connection) -> Result<()> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    let has_sort_order_hlc: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(tags)")?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "sort_order_hlc" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_sort_order_hlc {
+        conn.execute(
+            "ALTER TABLE tags ADD COLUMN sort_order_hlc TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
     Ok(())
 }
 

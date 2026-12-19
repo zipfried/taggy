@@ -204,27 +204,30 @@ impl Workspace {
             parent_id: Option<TagId>,
             name: String,
             color: Option<String>,
+            sort_order: i64,
             hlc: Hlc,
         }
         let tags: Vec<SnapTag> = {
             let mut stmt = self.conn.prepare(
-                "SELECT t.id, t.parent_id, t.name, t.color, t.updated_hlc,
+                "SELECT t.id, t.parent_id, t.name, t.color, t.sort_order, t.updated_hlc,
                         COALESCE((SELECT MAX(depth) FROM tag_closure tc WHERE tc.descendant_id = t.id), 0) AS lvl
                  FROM tags t
                  WHERE t.deleted = 0
-                 ORDER BY lvl ASC, t.id ASC",
+                 ORDER BY lvl ASC, t.sort_order ASC, t.id ASC",
             )?;
             let rows = stmt.query_map([], |r| {
                 let id_s: String = r.get(0)?;
                 let parent_s: Option<String> = r.get(1)?;
                 let name: String = r.get(2)?;
                 let color: Option<String> = r.get(3)?;
-                let hlc_s: String = r.get(4)?;
+                let sort_order: i64 = r.get(4)?;
+                let hlc_s: String = r.get(5)?;
                 Ok(SnapTag {
                     tag_id: TagId::from_str(&id_s).unwrap(),
                     parent_id: parent_s.map(|s| TagId::from_str(&s).unwrap()),
                     name,
                     color,
+                    sort_order,
                     hlc: Hlc::from_str(&hlc_s).unwrap_or(snap_hlc),
                 })
             })?;
@@ -239,6 +242,7 @@ impl Workspace {
                     parent_id: t.parent_id,
                     name: t.name,
                     color: t.color,
+                    sort_order: t.sort_order,
                 },
             };
             lines.push(serde_json::to_string(&op)?);
@@ -529,6 +533,24 @@ impl Workspace {
             .ok_or(TaggyError::TagNotFound(tag_id))
     }
 
+    fn next_sibling_sort_order(&self, parent_id: Option<TagId>) -> Result<i64> {
+        let max_order: Option<i64> = match parent_id {
+            None => self
+                .conn
+                .query_row(
+                    "SELECT MAX(sort_order) FROM tags WHERE parent_id IS NULL AND deleted = 0",
+                    [],
+                    |r| r.get(0),
+                )?,
+            Some(pid) => self.conn.query_row(
+                "SELECT MAX(sort_order) FROM tags WHERE parent_id = ?1 AND deleted = 0",
+                params![pid.to_string()],
+                |r| r.get(0),
+            )?,
+        };
+        Ok(max_order.unwrap_or(-1000).saturating_add(1000))
+    }
+
     pub fn create_tag(
         &mut self,
         parent_id: Option<TagId>,
@@ -541,24 +563,27 @@ impl Workspace {
         }
         self.ensure_no_sibling_collision(parent_id, &name, None)?;
 
+        let sort_order = self.next_sibling_sort_order(parent_id)?;
         let tag_id = TagId::new_v7();
         let op = self.make_op(OpKind::CreateTag {
             tag_id,
             parent_id,
             name: name.clone(),
             color: color.clone(),
+            sort_order,
         });
         let hlc_s = op.hlc.to_string();
 
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO tags (id, parent_id, name, color, deleted, name_hlc, parent_hlc, color_hlc, updated_hlc)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, ?5, ?5)",
+            "INSERT INTO tags (id, parent_id, name, color, sort_order, deleted, name_hlc, parent_hlc, color_hlc, sort_order_hlc, updated_hlc)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6, ?6, ?6, ?6)",
             params![
                 tag_id.to_string(),
                 parent_id.map(|p| p.to_string()),
                 name,
                 color,
+                sort_order,
                 hlc_s,
             ],
         )?;
@@ -696,37 +721,211 @@ impl Workspace {
 
     pub fn move_tag(&mut self, tag_id: TagId, new_parent_id: Option<TagId>) -> Result<()> {
         let current = self.get_tag(tag_id)?;
-        if let Some(pid) = new_parent_id {
-            self.get_tag(pid)?;
-            if is_ancestor_or_self(&self.conn, tag_id, pid)? {
-                return Err(TaggyError::CycleDetected);
-            }
-        }
         if current.parent_id == new_parent_id {
             return Ok(());
         }
-        self.ensure_no_sibling_collision(new_parent_id, &current.name, Some(tag_id))?;
+        self.reorder_tag(tag_id, new_parent_id, None, None)
+    }
 
-        let op = self.make_op(OpKind::MoveTag {
-            tag_id,
-            new_parent_id,
-        });
-        let hlc_s = op.hlc.to_string();
+    /// Reorder (and optionally reparent) `tag_id` relative to a sibling target under `new_parent_id`.
+    /// Uses midpoint `sort_order` spacing (`1000` step) and automatically rebalances siblings
+    /// when no integer gap remains (e.g., legacy equal `sort_order` values).
+    pub fn reorder_tag(
+        &mut self,
+        tag_id: TagId,
+        new_parent_id: Option<TagId>,
+        before_tag_id: Option<TagId>,
+        after_tag_id: Option<TagId>,
+    ) -> Result<()> {
+        let current = self.get_tag(tag_id)?;
+        let reparenting = current.parent_id != new_parent_id;
+        if reparenting {
+            if let Some(pid) = new_parent_id {
+                self.get_tag(pid)?;
+                if is_ancestor_or_self(&self.conn, tag_id, pid)? {
+                    return Err(TaggyError::CycleDetected);
+                }
+            }
+            self.ensure_no_sibling_collision(new_parent_id, &current.name, Some(tag_id))?;
+        }
+
+        let siblings: Vec<(TagId, i64)> = {
+            let mut stmt = match new_parent_id {
+                None => self.conn.prepare(
+                    "SELECT id, sort_order FROM tags
+                     WHERE parent_id IS NULL AND deleted = 0 AND id != ?1
+                     ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC",
+                )?,
+                Some(_) => self.conn.prepare(
+                    "SELECT id, sort_order FROM tags
+                     WHERE parent_id = ?2 AND deleted = 0 AND id != ?1
+                     ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC",
+                )?,
+            };
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(TagId, i64)> {
+                Ok((
+                    TagId::from_str(&r.get::<_, String>(0)?).unwrap(),
+                    r.get::<_, i64>(1)?,
+                ))
+            };
+            match new_parent_id {
+                None => stmt
+                    .query_map(params![tag_id.to_string()], map_row)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                Some(pid) => stmt
+                    .query_map(params![tag_id.to_string(), pid.to_string()], map_row)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            }
+        };
+
+        let insert_idx = if let Some(bid) = before_tag_id {
+            siblings
+                .iter()
+                .position(|(id, _)| *id == bid)
+                .unwrap_or(siblings.len())
+        } else if let Some(aid) = after_tag_id {
+            siblings
+                .iter()
+                .position(|(id, _)| *id == aid)
+                .map(|i| i + 1)
+                .unwrap_or(siblings.len())
+        } else {
+            siblings.len()
+        };
+
+        let mut reorders: Vec<(TagId, i64)> = Vec::new();
+        let computed: Option<i64> = if siblings.is_empty() {
+            Some(0)
+        } else if insert_idx == 0 {
+            Some(siblings[0].1.saturating_sub(1000))
+        } else if insert_idx == siblings.len() {
+            Some(siblings[siblings.len() - 1].1.saturating_add(1000))
+        } else {
+            let prev = siblings[insert_idx - 1].1;
+            let next = siblings[insert_idx].1;
+            if next.saturating_sub(prev) >= 2 {
+                Some(prev + (next - prev) / 2)
+            } else {
+                None
+            }
+        };
+
+        if let Some(new_order) = computed {
+            if reparenting || current.sort_order != new_order {
+                reorders.push((tag_id, new_order));
+            }
+        } else {
+            // Gap exhausted (or legacy equal sort_order): rebalance all siblings to 0, 1000, 2000...
+            let mut full: Vec<(TagId, i64)> = Vec::with_capacity(siblings.len() + 1);
+            full.extend_from_slice(&siblings[..insert_idx]);
+            full.push((tag_id, current.sort_order));
+            full.extend_from_slice(&siblings[insert_idx..]);
+            for (idx, (id, old_order)) in full.into_iter().enumerate() {
+                let target_order = (idx as i64) * 1000;
+                if id == tag_id || old_order != target_order {
+                    reorders.push((id, target_order));
+                }
+            }
+        }
+
+        if !reparenting && reorders.is_empty() {
+            return Ok(());
+        }
+
+        let mut ops: Vec<Op> = Vec::new();
+        let move_op = if reparenting {
+            let op = self.make_op(OpKind::MoveTag {
+                tag_id,
+                new_parent_id,
+            });
+            ops.push(op.clone());
+            Some(op)
+        } else {
+            None
+        };
+        let reorder_ops: Vec<(TagId, i64, Op)> = reorders
+            .into_iter()
+            .map(|(id, order)| {
+                let op = self.make_op(OpKind::ReorderTag {
+                    tag_id: id,
+                    sort_order: order,
+                });
+                ops.push(op.clone());
+                (id, order, op)
+            })
+            .collect();
 
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "UPDATE tags SET parent_id = ?1, parent_hlc = ?2, updated_hlc = ?2 WHERE id = ?3",
-            params![
-                new_parent_id.map(|p| p.to_string()),
-                hlc_s,
-                tag_id.to_string()
-            ],
-        )?;
-        rebuild_tag_closure(&tx)?;
-        canonicalize_all_entry_tags(&tx)?;
+        if let Some(mop) = move_op {
+            let hlc_s = mop.hlc.to_string();
+            tx.execute(
+                "UPDATE tags SET parent_id = ?1, parent_hlc = ?2, updated_hlc = ?2 WHERE id = ?3",
+                params![
+                    new_parent_id.map(|p| p.to_string()),
+                    hlc_s,
+                    tag_id.to_string()
+                ],
+            )?;
+        }
+        for (id, order, op) in reorder_ops {
+            let hlc_s = op.hlc.to_string();
+            tx.execute(
+                "UPDATE tags SET sort_order = ?1, sort_order_hlc = ?2, updated_hlc = ?2 WHERE id = ?3",
+                params![order, hlc_s, id.to_string()],
+            )?;
+        }
+        if reparenting {
+            rebuild_tag_closure(&tx)?;
+            canonicalize_all_entry_tags(&tx)?;
+        }
         tx.commit()?;
-        self.persist_ops_and_cursor(&[op])?;
+        self.persist_ops_and_cursor(&ops)?;
         Ok(())
+    }
+
+    /// Move `tag_id` up (`delta < 0`) or down (`delta > 0`) among its current siblings.
+    pub fn nudge_tag_order(&mut self, tag_id: TagId, delta: isize) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let current = self.get_tag(tag_id)?;
+        let siblings: Vec<TagId> = {
+            let mut stmt = match current.parent_id {
+                None => self.conn.prepare(
+                    "SELECT id FROM tags
+                     WHERE parent_id IS NULL AND deleted = 0
+                     ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC",
+                )?,
+                Some(_) => self.conn.prepare(
+                    "SELECT id FROM tags
+                     WHERE parent_id = ?1 AND deleted = 0
+                     ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC",
+                )?,
+            };
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<TagId> {
+                Ok(TagId::from_str(&r.get::<_, String>(0)?).unwrap())
+            };
+            match current.parent_id {
+                None => stmt
+                    .query_map([], map_row)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                Some(pid) => stmt
+                    .query_map(params![pid.to_string()], map_row)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            }
+        };
+        let Some(pos) = siblings.iter().position(|id| *id == tag_id) else {
+            return Ok(());
+        };
+        let target = (pos as isize + delta).clamp(0, siblings.len() as isize - 1) as usize;
+        if target == pos {
+            return Ok(());
+        }
+        if target < pos {
+            self.reorder_tag(tag_id, current.parent_id, Some(siblings[target]), None)
+        } else {
+            self.reorder_tag(tag_id, current.parent_id, None, Some(siblings[target]))
+        }
     }
 
     pub fn delete_tag(&mut self, tag_id: TagId, mode: DeleteTagMode) -> Result<()> {
@@ -2021,5 +2220,69 @@ mod tests {
         let ws2 = Workspace::open(dir.path()).unwrap();
         assert_eq!(ws2.missing_count().unwrap(), 1);
         assert_eq!(ws2.entry_explicit_tags(eg).unwrap(), vec![tag]);
+    }
+
+    #[test]
+    fn reorder_and_nudge_tags_persist_across_snapshot_rebuild() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let a = ws.create_tag(None, "alpha", None).unwrap();
+        let b = ws.create_tag(None, "beta", None).unwrap();
+        let c = ws.create_tag(None, "gamma", None).unwrap();
+        let names = |w: &Workspace| -> Vec<String> {
+            w.list_tags()
+                .unwrap()
+                .into_iter()
+                .filter(|t| t.parent_id.is_none())
+                .map(|t| t.name)
+                .collect()
+        };
+        assert_eq!(names(&ws), vec!["alpha", "beta", "gamma"]);
+
+        // Move gamma before alpha
+        ws.reorder_tag(c, None, Some(a), None).unwrap();
+        assert_eq!(names(&ws), vec!["gamma", "alpha", "beta"]);
+
+        // Force legacy equal sort_order=0 and ensure rebalance works
+        ws.conn.execute("UPDATE tags SET sort_order = 0", []).unwrap();
+        ws.reorder_tag(b, None, None, Some(c)).unwrap();
+        assert_eq!(names(&ws), vec!["alpha", "gamma", "beta"]);
+
+        // Nudge beta up once
+        ws.nudge_tag_order(b, -1).unwrap();
+        assert_eq!(names(&ws), vec!["alpha", "beta", "gamma"]);
+
+        // Cross-parent reorder + cycle rejection
+        let c_child = ws.create_tag(Some(c), "sub", None).unwrap();
+        assert!(matches!(
+            ws.reorder_tag(c, Some(c_child), None, None),
+            Err(TaggyError::CycleDetected)
+        ));
+        ws.reorder_tag(a, Some(c), Some(c_child), None).unwrap();
+        assert_eq!(ws.tag_full_path(a).unwrap(), "gamma/alpha");
+        let c_kids: Vec<String> = ws
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.parent_id == Some(c))
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(c_kids, vec!["alpha", "sub"]);
+
+        // Compact snapshot, wipe DB, reopen -> order preserved
+        ws.compact_snapshot().unwrap();
+        drop(ws);
+        let db_path = crate::workspace_fs::index_db_path(dir.path());
+        std::fs::remove_file(&db_path).unwrap();
+        let ws2 = Workspace::open(dir.path()).unwrap();
+        assert_eq!(names(&ws2), vec!["beta", "gamma"]);
+        let c_kids2: Vec<String> = ws2
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.parent_id == Some(c))
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(c_kids2, vec!["alpha", "sub"]);
     }
 }
