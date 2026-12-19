@@ -16,6 +16,7 @@
         pkgs.libxkbcommon
         pkgs.libxcb
         pkgs.vulkan-loader
+        pkgs.alsa-lib
       ];
     in
     {
