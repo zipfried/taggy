@@ -18,9 +18,14 @@ use crate::oplog::{
     has_pending_oplog_changes, read_all_ops, replay_ops_into_db,
 };
 use crate::os_id::OsFileId;
-use crate::path::{join_rel_path, normalize_rel_str, split_tag_path, validate_tag_name};
+use crate::path::{
+    TAGGY_DIR, join_rel_path, normalize_rel_path, normalize_rel_str, split_tag_path,
+    validate_tag_name,
+};
+use crate::query::SortOrder;
 use crate::workspace_fs::{
-    index_db_path, init_workspace, load_or_init_device_id, load_workspace_config,
+    index_db_path, init_workspace, is_nested_workspace_dir, load_or_init_device_id,
+    load_workspace_config,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +55,33 @@ pub struct EntryRecord {
     pub mtime_ms: Option<i64>,
     pub status: EntryStatus,
     pub explicit_tags: Vec<TagId>,
+}
+
+/// Unified item for lazy directory browsing, tag filtering, and search results.
+/// Plain disk files have `entry_id: None` and are never written to SQLite until tagged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseItem {
+    pub entry_id: Option<EntryId>,
+    pub kind: EntryKind,
+    pub rel_path: String,
+    pub size: Option<u64>,
+    pub mtime_ms: Option<i64>,
+    pub status: EntryStatus,
+    pub explicit_tags: Vec<TagId>,
+}
+
+impl From<EntryRecord> for BrowseItem {
+    fn from(r: EntryRecord) -> Self {
+        Self {
+            entry_id: Some(r.id),
+            kind: r.kind,
+            rel_path: r.rel_path,
+            size: r.size,
+            mtime_ms: r.mtime_ms,
+            status: r.status,
+            explicit_tags: r.explicit_tags,
+        }
+    }
 }
 
 pub struct Workspace {
@@ -1158,6 +1190,409 @@ impl Workspace {
             .map(|s| TagId::from_str(&s).unwrap())
             .collect())
     }
+
+    // -------------------------------------------------------------------------
+    // Lazy Directory Browsing & Path-Based Operations
+    // -------------------------------------------------------------------------
+
+    /// Single-level `read_dir` on `dir_rel` (or workspace root when `None`),
+    /// merged with tags for any managed entries directly inside that directory.
+    /// Does NOT touch SQLite for unmanaged files.
+    pub fn read_dir_merged(
+        &self,
+        dir_rel: Option<&str>,
+        sort: SortOrder,
+    ) -> Result<Vec<BrowseItem>> {
+        let norm_dir = match dir_rel.filter(|d| !d.trim().is_empty()) {
+            Some(d) => Some(normalize_rel_str(d)?),
+            None => None,
+        };
+        let abs_dir = match &norm_dir {
+            Some(d) => join_rel_path(&self.root, d),
+            None => self.root.clone(),
+        };
+
+        // Load only managed entries whose parent directory equals `norm_dir`.
+        let mut managed_here: HashMap<String, EntryRecord> = HashMap::new();
+        {
+            let mut stmt = match &norm_dir {
+                None => self.conn.prepare(
+                    "SELECT id, kind, rel_path, managed, size, mtime_ms, status
+                     FROM entries
+                     WHERE managed = 1 AND rel_path NOT LIKE '%/%'",
+                )?,
+                Some(_) => self.conn.prepare(
+                    "SELECT id, kind, rel_path, managed, size, mtime_ms, status
+                     FROM entries
+                     WHERE managed = 1 AND rel_path LIKE ?1 AND rel_path NOT LIKE ?2",
+                )?,
+            };
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EntryRecord> {
+                Ok(EntryRecord {
+                    id: EntryId::from_str(&r.get::<_, String>(0)?).unwrap(),
+                    kind: EntryKind::parse(&r.get::<_, String>(1)?),
+                    rel_path: r.get(2)?,
+                    managed: r.get::<_, i64>(3)? != 0,
+                    size: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                    mtime_ms: r.get(5)?,
+                    status: EntryStatus::parse(&r.get::<_, String>(6)?),
+                    explicit_tags: Vec::new(),
+                })
+            };
+            let rows: Vec<EntryRecord> = match &norm_dir {
+                None => stmt
+                    .query_map([], map_row)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                Some(d) => stmt
+                    .query_map(params![format!("{d}/%"), format!("{d}/%/%")], map_row)?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            };
+            for rec in rows {
+                managed_here.insert(rec.rel_path.clone(), rec);
+            }
+        }
+
+        if !managed_here.is_empty() {
+            let mut tstmt = self.conn.prepare(
+                "SELECT et.entry_id, et.tag_id
+                 FROM entry_tags et
+                 JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
+                 ORDER BY t.name COLLATE NOCASE ASC",
+            )?;
+            let mut by_id: HashMap<EntryId, Vec<TagId>> = HashMap::new();
+            let rows = tstmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (es, ts) = row?;
+                if let (Ok(eid), Ok(tid)) = (EntryId::from_str(&es), TagId::from_str(&ts)) {
+                    by_id.entry(eid).or_default().push(tid);
+                }
+            }
+            for rec in managed_here.values_mut() {
+                if let Some(tags) = by_id.remove(&rec.id) {
+                    rec.explicit_tags = tags;
+                }
+            }
+        }
+
+        let mut items = Vec::new();
+        if abs_dir.is_dir() {
+            for entry in std::fs::read_dir(&abs_dir)? {
+                let Ok(entry) = entry else { continue };
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == TAGGY_DIR || self.config.should_ignore_name(&name) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let kind = if meta.is_dir() {
+                    if is_nested_workspace_dir(&self.root, &path) {
+                        continue;
+                    }
+                    EntryKind::Dir
+                } else if meta.is_file() {
+                    EntryKind::File
+                } else {
+                    continue;
+                };
+                let Ok(rel_path) = normalize_rel_path(&self.root, &path) else {
+                    continue;
+                };
+                let size = if kind == EntryKind::File {
+                    Some(meta.len())
+                } else {
+                    None
+                };
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64);
+
+                if let Some(rec) = managed_here.remove(&rel_path) {
+                    items.push(BrowseItem {
+                        entry_id: Some(rec.id),
+                        kind,
+                        rel_path,
+                        size,
+                        mtime_ms,
+                        status: EntryStatus::Present,
+                        explicit_tags: rec.explicit_tags,
+                    });
+                } else {
+                    items.push(BrowseItem {
+                        entry_id: None,
+                        kind,
+                        rel_path,
+                        size,
+                        mtime_ms,
+                        status: EntryStatus::Present,
+                        explicit_tags: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // Append any missing managed entries that belong to this directory.
+        for rec in managed_here.into_values() {
+            if rec.status == EntryStatus::Missing {
+                items.push(BrowseItem::from(rec));
+            }
+        }
+
+        sort_browse_items(&mut items, sort);
+        Ok(items)
+    }
+
+    /// Return sorted immediate child subdirectory relative paths (single-level `read_dir`).
+    pub fn list_child_dirs(&self, parent_rel: Option<&str>) -> Result<Vec<String>> {
+        let norm_parent = match parent_rel.filter(|d| !d.trim().is_empty()) {
+            Some(d) => Some(normalize_rel_str(d)?),
+            None => None,
+        };
+        let abs = match &norm_parent {
+            Some(d) => join_rel_path(&self.root, d),
+            None => self.root.clone(),
+        };
+        let mut out = Vec::new();
+        if !abs.is_dir() {
+            return Ok(out);
+        }
+        for entry in std::fs::read_dir(&abs)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == TAGGY_DIR || self.config.should_ignore_name(&name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() || is_nested_workspace_dir(&self.root, &path) {
+                continue;
+            }
+            if let Ok(rel) = normalize_rel_path(&self.root, &path) {
+                out.push(rel);
+            }
+        }
+        out.sort_by_key(|a| a.to_lowercase());
+        Ok(out)
+    }
+
+    /// Tag a path on disk directly, promoting it into SQLite/oplog only when tagged.
+    pub fn tag_path(&mut self, rel_path: &str, kind: EntryKind, tag_id: TagId) -> Result<EntryId> {
+        let norm = normalize_rel_str(rel_path)?;
+        let abs = join_rel_path(&self.root, &norm);
+        let (size, mtime_ms) = if let Ok(meta) = std::fs::metadata(&abs) {
+            let sz = if kind == EntryKind::File {
+                Some(meta.len())
+            } else {
+                None
+            };
+            let mt = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64);
+            (sz, mt)
+        } else {
+            (None, None)
+        };
+        let id = self.ensure_entry_for_path(&norm, kind, size, mtime_ms)?;
+        self.tag_entry(id, tag_id)?;
+        Ok(id)
+    }
+
+    /// Rename a file or directory on disk, updating any managed entry/descendants in SQLite.
+    pub fn rename_path(&mut self, rel_path: &str, new_name: &str) -> Result<String> {
+        let old_rel = normalize_rel_str(rel_path)?;
+        let seg = new_name.trim();
+        if seg.is_empty() || seg.contains('/') || seg.contains('\\') || seg == "." || seg == ".." {
+            return Err(TaggyError::InvalidPath(format!("invalid name: {new_name}")));
+        }
+        let new_rel = match crate::path::rel_parent(&old_rel) {
+            Some(parent) => normalize_rel_str(&format!("{parent}/{seg}"))?,
+            None => normalize_rel_str(seg)?,
+        };
+        self.move_path_internal(&old_rel, &new_rel)?;
+        Ok(new_rel)
+    }
+
+    /// Move a file or directory on disk into `dest_dir_rel`, updating managed entries if any.
+    pub fn move_path(&mut self, rel_path: &str, dest_dir_rel: Option<&str>) -> Result<String> {
+        let old_rel = normalize_rel_str(rel_path)?;
+        let name = crate::path::rel_name(&old_rel);
+        let new_rel = match dest_dir_rel.filter(|p| !p.trim().is_empty()) {
+            Some(dest) => normalize_rel_str(&format!("{dest}/{name}"))?,
+            None => normalize_rel_str(name)?,
+        };
+        self.move_path_internal(&old_rel, &new_rel)?;
+        Ok(new_rel)
+    }
+
+    fn move_path_internal(&mut self, old_rel: &str, new_rel: &str) -> Result<()> {
+        if old_rel == new_rel {
+            return Ok(());
+        }
+        let old_abs = join_rel_path(&self.root, old_rel);
+        let new_abs = join_rel_path(&self.root, new_rel);
+        if let Some(parent) = new_abs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&old_abs, &new_abs)?;
+
+        let prefix = format!("{old_rel}/%");
+        let to_update: Vec<(EntryId, String, bool)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, rel_path, managed FROM entries
+                 WHERE status = 'present' AND (rel_path = ?1 OR rel_path LIKE ?2)",
+            )?;
+            let rows = stmt.query_map(params![old_rel, prefix], |r| {
+                Ok((
+                    EntryId::from_str(&r.get::<_, String>(0)?).unwrap(),
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if to_update.is_empty() {
+            return Ok(());
+        }
+
+        let mut ops = Vec::new();
+        let tx = self.conn.transaction()?;
+        for (eid, cur_rel, managed) in to_update {
+            let updated_rel = if cur_rel == old_rel {
+                new_rel.to_string()
+            } else {
+                let suffix = cur_rel.strip_prefix(&format!("{old_rel}/")).unwrap();
+                format!("{new_rel}/{suffix}")
+            };
+            let hlc = self.clock.now();
+            tx.execute(
+                "UPDATE entries SET rel_path = ?1, updated_hlc = ?2 WHERE id = ?3",
+                params![updated_rel, hlc.to_string(), eid.to_string()],
+            )?;
+            upsert_fts_entry(&tx, &eid.to_string(), &updated_rel)?;
+            if managed {
+                ops.push(Op {
+                    hlc,
+                    op_id: OpId::new_v7(),
+                    kind: OpKind::MoveEntry {
+                        entry_id: eid,
+                        rel_path: updated_rel,
+                    },
+                });
+            }
+        }
+        tx.commit()?;
+        self.persist_ops_and_cursor(&ops)?;
+        Ok(())
+    }
+
+    /// Return deduplicated parent directories of all present managed entries.
+    pub fn managed_parent_dirs(&self) -> Result<Vec<PathBuf>> {
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path FROM entries WHERE managed = 1 AND status = 'present'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let rel = row?;
+            let parent_abs = match crate::path::rel_parent(&rel) {
+                Some(p) => join_rel_path(&self.root, p),
+                None => self.root.clone(),
+            };
+            if parent_abs.is_dir() {
+                dirs.insert(parent_abs);
+            }
+        }
+        Ok(dirs.into_iter().collect())
+    }
+
+    /// Lookup map of `rel_path -> (EntryId, explicit_tags)` for all managed present entries.
+    pub fn explicit_tags_by_path(&self) -> Result<HashMap<String, (EntryId, Vec<TagId>)>> {
+        let mut map: HashMap<String, (EntryId, Vec<TagId>)> = HashMap::new();
+        let mut by_id: HashMap<EntryId, String> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, rel_path FROM entries WHERE managed = 1 AND status = 'present'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    EntryId::from_str(&r.get::<_, String>(0)?).unwrap(),
+                    r.get::<_, String>(1)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, rel) = row?;
+                by_id.insert(id, rel.clone());
+                map.insert(rel, (id, Vec::new()));
+            }
+        }
+        if !by_id.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT et.entry_id, et.tag_id
+                 FROM entry_tags et
+                 JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
+                 ORDER BY t.name COLLATE NOCASE ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (es, ts) = row?;
+                if let (Ok(eid), Ok(tid)) = (EntryId::from_str(&es), TagId::from_str(&ts))
+                    && let Some(rel) = by_id.get(&eid)
+                    && let Some((_, tags)) = map.get_mut(rel)
+                {
+                    tags.push(tid);
+                }
+            }
+        }
+        Ok(map)
+    }
+}
+
+pub fn sort_browse_items(items: &mut [BrowseItem], sort: SortOrder) {
+    match sort {
+        SortOrder::NameAsc => items.sort_by(|a, b| {
+            (a.kind == EntryKind::File, a.rel_path.to_lowercase())
+                .cmp(&(b.kind == EntryKind::File, b.rel_path.to_lowercase()))
+        }),
+        SortOrder::NameDesc => items.sort_by(|a, b| {
+            (
+                a.kind == EntryKind::File,
+                std::cmp::Reverse(a.rel_path.to_lowercase()),
+            )
+                .cmp(&(
+                    b.kind == EntryKind::File,
+                    std::cmp::Reverse(b.rel_path.to_lowercase()),
+                ))
+        }),
+        SortOrder::SizeDesc => items.sort_by(|a, b| {
+            (
+                std::cmp::Reverse(a.size.unwrap_or(0)),
+                a.rel_path.to_lowercase(),
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.size.unwrap_or(0)),
+                    b.rel_path.to_lowercase(),
+                ))
+        }),
+        SortOrder::ModifiedDesc => items.sort_by(|a, b| {
+            (
+                std::cmp::Reverse(a.mtime_ms.unwrap_or(0)),
+                a.rel_path.to_lowercase(),
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.mtime_ms.unwrap_or(0)),
+                    b.rel_path.to_lowercase(),
+                ))
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1321,5 +1756,41 @@ mod tests {
         assert_eq!(ws.tag_full_path(boom).unwrap(), "sfx/boom");
         assert_eq!(ws.entry_explicit_tags(e1).unwrap(), vec![sfx]);
         assert_eq!(ws.entry_explicit_tags(e2).unwrap(), vec![sfx]);
+    }
+
+    #[test]
+    fn lazy_browse_and_tag_path_keep_unmanaged_out_of_sqlite() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("plain.wav"), b"plain").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/child.wav"), b"child").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let root_items = ws.read_dir_merged(None, SortOrder::NameAsc).unwrap();
+        assert_eq!(root_items.len(), 2);
+        let db_count: i64 = ws
+            .conn()
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(db_count, 0);
+
+        let tag = ws.ensure_tag_path("drums/kick").unwrap();
+        let id = ws.tag_path("plain.wav", EntryKind::File, tag).unwrap();
+        let db_count: i64 = ws
+            .conn()
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(db_count, 1);
+
+        let root_items = ws.read_dir_merged(None, SortOrder::NameAsc).unwrap();
+        let plain = root_items.iter().find(|i| i.rel_path == "plain.wav").unwrap();
+        assert_eq!(plain.entry_id, Some(id));
+        assert_eq!(plain.explicit_tags, vec![tag]);
+
+        // rename_path updates managed entry and also works for unmanaged files
+        ws.rename_path("plain.wav", "kick_01.wav").unwrap();
+        assert_eq!(ws.entry_explicit_tags(id).unwrap(), vec![tag]);
+        ws.rename_path("sub/child.wav", "child_2.wav").unwrap();
+        assert!(dir.path().join("sub/child_2.wav").is_file());
     }
 }

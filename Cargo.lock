@@ -7236,6 +7236,7 @@ dependencies = [
  "blake3",
  "file-id",
  "notify",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",
