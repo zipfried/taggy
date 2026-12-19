@@ -23,7 +23,9 @@ use crate::model::{
     DirTreeRow, ItemKey, ModalKind, SidebarMode, TagFilterChip, TagTreeRow, ViewMode,
     build_dir_tree_rows, build_tag_paths, build_tag_tree_rows, shortest_display_tag_path,
 };
-use crate::preview::{AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, load_preview};
+use crate::preview::{
+    AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, load_preview_in_workspace,
+};
 use crate::theme::{SIDEBAR_DEFAULT_W, TAG_PALETTE, c, parse_hex_color};
 
 pub struct TaggyApp {
@@ -76,6 +78,8 @@ pub struct TaggyApp {
     pub preview_data: Option<PreviewData>,
     pub thumb_paths: HashMap<String, PathBuf>,
     pub pending_thumbs: HashSet<String>,
+    thumb_cancel: Arc<AtomicBool>,
+    thumb_epoch: usize,
     pub audio_player: AudioPlayer,
     pub auto_audition: bool,
     pub modal: ModalKind,
@@ -193,6 +197,8 @@ impl TaggyApp {
             preview_data: None,
             thumb_paths: HashMap::new(),
             pending_thumbs: HashSet::new(),
+            thumb_cancel: Arc::new(AtomicBool::new(false)),
+            thumb_epoch: 0,
             audio_player: AudioPlayer::default(),
             auto_audition: false,
             modal: ModalKind::None,
@@ -265,6 +271,9 @@ impl TaggyApp {
         self.preview_data = None;
         self.thumb_paths.clear();
         self.pending_thumbs.clear();
+        self.thumb_cancel.store(true, Ordering::Relaxed);
+        self.thumb_cancel = Arc::new(AtomicBool::new(false));
+        self.thumb_epoch += 1;
         self.play_epoch += 1;
         self.audio_player.stop();
     }
@@ -1117,6 +1126,7 @@ impl TaggyApp {
         } else {
             self.active_dir = dir;
         }
+        self.cancel_pending_thumbs();
         self.refresh_items_cx(cx);
         self.sync_watcher_dirs();
         cx.notify();
@@ -1129,6 +1139,7 @@ impl TaggyApp {
             .and_then(taggy_core::path::rel_parent)
             .map(ToString::to_string);
         self.active_dir = next;
+        self.cancel_pending_thumbs();
         self.refresh_items_cx(cx);
         self.sync_watcher_dirs();
         cx.notify();
@@ -1242,7 +1253,8 @@ impl TaggyApp {
         let Some(ws) = &self.workspace else {
             return;
         };
-        let abs = join_rel_path(ws.root(), &item.rel_path);
+        let root = ws.root().to_path_buf();
+        let abs = join_rel_path(&root, &item.rel_path);
         let is_dir = item.kind == EntryKind::Dir;
         let kind = PreviewKind::classify(&item.rel_path, is_dir);
 
@@ -1274,7 +1286,7 @@ impl TaggyApp {
         cx.spawn(async move |this, cx| {
             let data = cx
                 .background_executor()
-                .spawn(async move { load_preview(&abs, &rel, is_dir) })
+                .spawn(async move { load_preview_in_workspace(Some(&root), &abs, &rel, is_dir) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.preview_rel_path.as_deref() == Some(rel_check.as_str()) {
@@ -1286,6 +1298,13 @@ impl TaggyApp {
         .detach();
     }
 
+    pub fn cancel_pending_thumbs(&mut self) {
+        self.thumb_cancel.store(true, Ordering::Relaxed);
+        self.thumb_cancel = Arc::new(AtomicBool::new(false));
+        self.thumb_epoch += 1;
+        self.pending_thumbs.clear();
+    }
+
     pub fn request_thumbnails_for_slice(
         &mut self,
         indices: std::ops::Range<usize>,
@@ -1294,8 +1313,9 @@ impl TaggyApp {
         let Some(ws) = &self.workspace else {
             return;
         };
+        const MAX_THUMB_CACHE: usize = 1_500;
         let root = ws.root().to_path_buf();
-        let mut jobs: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut jobs: Vec<(String, PathBuf, Option<u64>, Option<i64>)> = Vec::new();
         for idx in indices {
             let Some(item) = self.items.get(idx) else {
                 continue;
@@ -1309,26 +1329,42 @@ impl TaggyApp {
                 continue;
             }
             let abs = join_rel_path(&root, &item.rel_path);
-            let hash = blake3_short(&item.rel_path);
-            let key = format!(
-                "{hash}_{}_{}",
-                item.size.unwrap_or(0),
-                item.mtime_ms.unwrap_or(0)
-            );
-            jobs.push((item.rel_path.clone(), abs, key));
+            jobs.push((item.rel_path.clone(), abs, item.size, item.mtime_ms));
         }
         if jobs.is_empty() {
             return;
         }
-        for (rel, _, _) in &jobs {
+        for (rel, _, _, _) in &jobs {
             self.pending_thumbs.insert(rel.clone());
         }
+        let cancel = self.thumb_cancel.clone();
+        let epoch = self.thumb_epoch;
         cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move {
                     let mut out = Vec::with_capacity(jobs.len());
-                    for (rel, abs, key) in jobs {
+                    for (rel, abs, size_opt, mtime_opt) in jobs {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let (sz, mt) = match (size_opt, mtime_opt) {
+                            (Some(s), Some(m)) => (s, m),
+                            _ => match std::fs::symlink_metadata(&abs) {
+                                Ok(meta) => {
+                                    let m = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    (size_opt.unwrap_or(meta.len()), mtime_opt.unwrap_or(m))
+                                }
+                                Err(_) => (size_opt.unwrap_or(0), mtime_opt.unwrap_or(0)),
+                            },
+                        };
+                        let hash = blake3_short(&rel);
+                        let key = format!("{hash}_{sz}_{mt}");
                         let thumb = ensure_thumbnail(&root, &abs, &key);
                         out.push((rel, thumb));
                     }
@@ -1336,6 +1372,12 @@ impl TaggyApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.thumb_epoch != epoch {
+                    return;
+                }
+                if app.thumb_paths.len() > MAX_THUMB_CACHE {
+                    app.thumb_paths.clear();
+                }
                 let mut changed = false;
                 for (rel, thumb) in results {
                     app.pending_thumbs.remove(&rel);

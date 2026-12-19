@@ -17,6 +17,8 @@ use taggy_core::workspace_fs::thumbs_dir;
 const MAX_TEXT_PREVIEW_BYTES: usize = 16 * 1024;
 const WAVEFORM_BARS: usize = 48;
 const THUMB_MAX_DIM: u32 = 256;
+const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const PREVIEW_IMAGE_MAX_DIM: u32 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewKind {
@@ -68,12 +70,34 @@ pub enum PreviewData {
     MetaOnly,
 }
 
-pub fn load_preview(abs_path: &Path, rel_path: &str, is_dir: bool) -> PreviewData {
+pub fn load_preview_in_workspace(
+    workspace_root: Option<&Path>,
+    abs_path: &Path,
+    rel_path: &str,
+    is_dir: bool,
+) -> PreviewData {
     match PreviewKind::classify(rel_path, is_dir) {
         PreviewKind::Image => {
             let dimensions = image::image_dimensions(abs_path).ok();
+            let display_path = if let Some(root) = workspace_root
+                && let Ok(meta) = std::fs::symlink_metadata(abs_path)
+                && meta.len() > PREVIEW_IMAGE_MAX_BYTES
+            {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let hash = fnv1a_64(rel_path);
+                let key = format!("pv_{hash}_{}_{mtime}", meta.len());
+                ensure_scaled_image(root, abs_path, &key, PREVIEW_IMAGE_MAX_DIM, image::ImageFormat::Jpeg, "jpg")
+                    .unwrap_or_else(|| abs_path.to_path_buf())
+            } else {
+                abs_path.to_path_buf()
+            };
             PreviewData::Image {
-                path: abs_path.to_path_buf(),
+                path: display_path,
                 dimensions,
             }
         }
@@ -81,6 +105,15 @@ pub fn load_preview(abs_path: &Path, rel_path: &str, is_dir: bool) -> PreviewDat
         PreviewKind::Audio => load_audio_preview(abs_path).unwrap_or(PreviewData::MetaOnly),
         PreviewKind::Dir | PreviewKind::Other => PreviewData::MetaOnly,
     }
+}
+
+fn fnv1a_64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 pub fn load_text_preview(abs_path: &Path) -> Option<PreviewData> {
@@ -295,21 +328,39 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
 
 /// Generate (or reuse cached) 256×256 PNG thumbnail under `.taggy/local/thumbs/<cache_key>.png`.
 pub fn ensure_thumbnail(workspace_root: &Path, abs_path: &Path, cache_key: &str) -> Option<PathBuf> {
+    ensure_scaled_image(
+        workspace_root,
+        abs_path,
+        cache_key,
+        THUMB_MAX_DIM,
+        image::ImageFormat::Png,
+        "png",
+    )
+}
+
+fn ensure_scaled_image(
+    workspace_root: &Path,
+    abs_path: &Path,
+    cache_key: &str,
+    max_dim: u32,
+    format: image::ImageFormat,
+    ext: &str,
+) -> Option<PathBuf> {
     let dir = thumbs_dir(workspace_root);
-    let out = dir.join(format!("{cache_key}.png"));
+    let out = dir.join(format!("{cache_key}.{ext}"));
     if out.is_file() {
         return Some(out);
     }
     std::fs::create_dir_all(&dir).ok()?;
     let img = image::open(abs_path).ok()?;
     let (w, h) = img.dimensions();
-    let thumb = if w > THUMB_MAX_DIM || h > THUMB_MAX_DIM {
-        img.thumbnail(THUMB_MAX_DIM, THUMB_MAX_DIM)
+    let scaled = if w > max_dim || h > max_dim {
+        img.thumbnail(max_dim, max_dim)
     } else {
         img
     };
-    let tmp = dir.join(format!("{cache_key}.tmp.png"));
-    thumb.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
+    let tmp = dir.join(format!("{cache_key}.tmp.{ext}"));
+    scaled.save_with_format(&tmp, format).ok()?;
     std::fs::rename(&tmp, &out).ok()?;
     Some(out)
 }
