@@ -6,7 +6,7 @@ use rusqlite::types::Value;
 use crate::error::Result;
 use crate::id::{EntryId, TagId};
 use crate::oplog::{EntryKind, EntryStatus};
-use crate::workspace::{EntryRecord, Workspace};
+use crate::workspace::{EntryRecord, Workspace, path_prefix_bounds};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirScope {
@@ -225,23 +225,20 @@ impl Workspace {
         if let Some(scope) = &spec.dir_scope {
             let dir = scope.rel_path.trim_matches('/');
             if !dir.is_empty() {
+                let (lo, hi) = path_prefix_bounds(dir);
+                bind.push(Value::Text(lo));
+                let p1 = bind.len();
+                bind.push(Value::Text(hi));
+                let p2 = bind.len();
                 if scope.recursive {
-                    let prefix = format!("{dir}/%");
-                    bind.push(Value::Text(prefix));
-                    where_clauses.push(format!("e.rel_path LIKE ?{}", bind.len()));
+                    where_clauses.push(format!("(e.rel_path >= ?{p1} AND e.rel_path < ?{p2})"));
                 } else {
-                    let prefix = format!("{dir}/%");
-                    let nested = format!("{dir}/%/%");
-                    bind.push(Value::Text(prefix));
-                    let p1 = bind.len();
-                    bind.push(Value::Text(nested));
-                    let p2 = bind.len();
                     where_clauses.push(format!(
-                        "(e.rel_path LIKE ?{p1} AND e.rel_path NOT LIKE ?{p2})"
+                        "(e.rel_path >= ?{p1} AND e.rel_path < ?{p2} AND instr(substr(e.rel_path, length(?{p1}) + 1), '/') = 0)"
                     ));
                 }
             } else if !scope.recursive {
-                where_clauses.push("e.rel_path NOT LIKE '%/%'".into());
+                where_clauses.push("instr(e.rel_path, '/') = 0".into());
             }
         }
 
@@ -306,7 +303,8 @@ impl Workspace {
                         format!("e.status = ?{}", bind.len())
                     }
                     Term::Text(t) => {
-                        let pat = format!("%{t}%");
+                        let escaped = escape_like_pattern(t);
+                        let pat = format!("%{escaped}%");
                         let fts = escape_fts_prefix(t);
                         bind.push(Value::Text(fts));
                         let p_fts = bind.len();
@@ -314,7 +312,7 @@ impl Workspace {
                         let p_like = bind.len();
                         format!(
                             "(e.id IN (SELECT entry_id FROM entries_fts WHERE entries_fts MATCH ?{p_fts})
-                              OR e.rel_path LIKE ?{p_like} COLLATE NOCASE)"
+                              OR e.rel_path LIKE ?{p_like} ESCAPE '\\' COLLATE NOCASE)"
                         )
                     }
                 };
@@ -401,6 +399,17 @@ impl Workspace {
 fn escape_fts_prefix(raw: &str) -> String {
     let cleaned = raw.replace('"', "\"\"");
     format!("\"{cleaned}\"*")
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

@@ -1219,12 +1219,15 @@ impl Workspace {
                 None => self.conn.prepare(
                     "SELECT id, kind, rel_path, managed, size, mtime_ms, status
                      FROM entries
-                     WHERE managed = 1 AND rel_path NOT LIKE '%/%'",
+                     WHERE managed = 1 AND instr(rel_path, '/') = 0",
                 )?,
                 Some(_) => self.conn.prepare(
                     "SELECT id, kind, rel_path, managed, size, mtime_ms, status
                      FROM entries
-                     WHERE managed = 1 AND rel_path LIKE ?1 AND rel_path NOT LIKE ?2",
+                     WHERE managed = 1
+                       AND rel_path >= ?1
+                       AND rel_path < ?2
+                       AND instr(substr(rel_path, length(?1) + 1), '/') = 0",
                 )?,
             };
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EntryRecord> {
@@ -1243,9 +1246,11 @@ impl Workspace {
                 None => stmt
                     .query_map([], map_row)?
                     .collect::<std::result::Result<Vec<_>, _>>()?,
-                Some(d) => stmt
-                    .query_map(params![format!("{d}/%"), format!("{d}/%/%")], map_row)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                Some(d) => {
+                    let (lo, hi) = path_prefix_bounds(d);
+                    stmt.query_map(params![lo, hi], map_row)?
+                        .collect::<std::result::Result<Vec<_>, _>>()?
+                }
             };
             for rec in rows {
                 managed_here.insert(rec.rel_path.clone(), rec);
@@ -1437,18 +1442,22 @@ impl Workspace {
         }
         let old_abs = join_rel_path(&self.root, old_rel);
         let new_abs = join_rel_path(&self.root, new_rel);
+        let is_case_only_rename = old_rel.eq_ignore_ascii_case(new_rel);
+        if !is_case_only_rename && std::fs::symlink_metadata(&new_abs).is_ok() {
+            return Err(TaggyError::InvalidPath(format!("target exists: {new_rel}")));
+        }
         if let Some(parent) = new_abs.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::rename(&old_abs, &new_abs)?;
 
-        let prefix = format!("{old_rel}/%");
+        let (lo, hi) = path_prefix_bounds(old_rel);
         let to_update: Vec<(EntryId, String, bool)> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id, rel_path, managed FROM entries
-                 WHERE status = 'present' AND (rel_path = ?1 OR rel_path LIKE ?2)",
+                 WHERE status = 'present' AND (rel_path = ?1 OR (rel_path >= ?2 AND rel_path < ?3))",
             )?;
-            let rows = stmt.query_map(params![old_rel, prefix], |r| {
+            let rows = stmt.query_map(params![old_rel, lo, hi], |r| {
                 Ok((
                     EntryId::from_str(&r.get::<_, String>(0)?).unwrap(),
                     r.get::<_, String>(1)?,
@@ -1466,9 +1475,10 @@ impl Workspace {
         for (eid, cur_rel, managed) in to_update {
             let updated_rel = if cur_rel == old_rel {
                 new_rel.to_string()
-            } else {
-                let suffix = cur_rel.strip_prefix(&format!("{old_rel}/")).unwrap();
+            } else if let Some(suffix) = cur_rel.strip_prefix(&lo) {
                 format!("{new_rel}/{suffix}")
+            } else {
+                continue;
             };
             let hlc = self.clock.now();
             tx.execute(
@@ -1554,6 +1564,10 @@ impl Workspace {
         }
         Ok(map)
     }
+}
+
+pub(crate) fn path_prefix_bounds(dir: &str) -> (String, String) {
+    (format!("{dir}/"), format!("{dir}0"))
 }
 
 pub fn sort_browse_items(items: &mut [BrowseItem], sort: SortOrder) {
@@ -1792,5 +1806,65 @@ mod tests {
         assert_eq!(ws.entry_explicit_tags(id).unwrap(), vec![tag]);
         ws.rename_path("sub/child.wav", "child_2.wav").unwrap();
         assert!(dir.path().join("sub/child_2.wav").is_file());
+    }
+
+    #[test]
+    fn wildcard_dirs_do_not_cross_match_and_overwrite_rejected() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("my_dir")).unwrap();
+        std::fs::create_dir_all(dir.path().join("myXdir")).unwrap();
+        std::fs::create_dir_all(dir.path().join("100%")).unwrap();
+        std::fs::write(dir.path().join("my_dir/a.wav"), b"a").unwrap();
+        std::fs::write(dir.path().join("myXdir/b.wav"), b"b").unwrap();
+        std::fs::write(dir.path().join("100%/c.wav"), b"c").unwrap();
+        std::fs::write(dir.path().join("existing.wav"), b"keep").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t = ws.ensure_tag_path("sfx").unwrap();
+        let ea = ws.tag_path("my_dir/a.wav", EntryKind::File, t).unwrap();
+        let eb = ws.tag_path("myXdir/b.wav", EntryKind::File, t).unwrap();
+        let ec = ws.tag_path("100%/c.wav", EntryKind::File, t).unwrap();
+
+        // read_dir_merged must return only direct children of my_dir / 100%
+        let items_my = ws.read_dir_merged(Some("my_dir"), SortOrder::NameAsc).unwrap();
+        assert_eq!(items_my.len(), 1);
+        assert_eq!(items_my[0].rel_path, "my_dir/a.wav");
+        assert_eq!(items_my[0].entry_id, Some(ea));
+
+        let items_pct = ws.read_dir_merged(Some("100%"), SortOrder::NameAsc).unwrap();
+        assert_eq!(items_pct.len(), 1);
+        assert_eq!(items_pct[0].rel_path, "100%/c.wav");
+        assert_eq!(items_pct[0].entry_id, Some(ec));
+
+        // Renaming my_dir must NOT touch myXdir/b.wav or panic
+        ws.rename_path("my_dir", "my_renamed").unwrap();
+        let b_rel: String = ws
+            .conn()
+            .query_row(
+                "SELECT rel_path FROM entries WHERE id = ?1",
+                params![eb.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_rel, "myXdir/b.wav");
+        let a_rel: String = ws
+            .conn()
+            .query_row(
+                "SELECT rel_path FROM entries WHERE id = ?1",
+                params![ea.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_rel, "my_renamed/a.wav");
+
+        // Renaming onto an existing file must fail without overwriting
+        let err = ws.rename_path("my_renamed/a.wav", "../existing.wav");
+        assert!(err.is_err());
+        assert!(ws.move_path("my_renamed/a.wav", None).is_ok());
+        assert!(ws.rename_path("a.wav", "existing.wav").is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join("existing.wav")).unwrap(),
+            b"keep"
+        );
     }
 }
