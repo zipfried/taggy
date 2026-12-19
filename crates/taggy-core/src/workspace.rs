@@ -19,7 +19,7 @@ use crate::oplog::{
 use crate::os_id::OsFileId;
 use crate::path::{
     TAGGY_DIR, join_rel_path, normalize_rel_path, normalize_rel_str, rel_name, rel_parent,
-    split_tag_path, validate_tag_group_name, validate_tag_name,
+    split_tag_path, validate_divider_name, validate_tag_name,
 };
 use crate::query::SortOrder;
 use crate::workspace_fs::{
@@ -34,7 +34,7 @@ pub type MediaDimsRow = (String, u64, i64, Option<(u32, u32)>);
 pub struct TagRecord {
     pub id: TagId,
     pub parent_id: Option<TagId>,
-    pub is_group: bool,
+    pub is_divider: bool,
     pub name: String,
     pub color: Option<String>,
     pub sort_order: i64,
@@ -217,7 +217,7 @@ impl Workspace {
             .map(|t| TagRecord {
                 id: t.id,
                 parent_id: self.state.effective_parent.get(&t.id).copied().flatten(),
-                is_group: t.is_group,
+                is_divider: t.is_divider,
                 name: self
                     .state
                     .resolved_names
@@ -247,7 +247,7 @@ impl Workspace {
         Ok(TagRecord {
             id: t.id,
             parent_id: self.state.effective_parent.get(&t.id).copied().flatten(),
-            is_group: t.is_group,
+            is_divider: t.is_divider,
             name: self
                 .state
                 .resolved_names
@@ -259,44 +259,7 @@ impl Workspace {
         })
     }
 
-    pub fn semantic_parent_tag(&self, tag_id: TagId) -> Option<TagId> {
-        let t = self.state.tags.get(&tag_id).filter(|t| !t.deleted)?;
-        if t.is_group {
-            let eff = self.state.effective_parent.get(&tag_id).copied().flatten();
-            self.state.semantic_parent_for_parent(eff)
-        } else {
-            self.state.semantic_parent.get(&tag_id).copied().flatten()
-        }
-    }
-
     fn ensure_no_tag_collision(
-        &self,
-        semantic_parent: Option<TagId>,
-        name: &str,
-        exclude: &HashSet<TagId>,
-    ) -> Result<()> {
-        let lower = name.to_lowercase();
-        let conflict = self.state.tags.values().any(|t| {
-            !t.deleted
-                && !t.is_group
-                && !exclude.contains(&t.id)
-                && self.state.semantic_parent.get(&t.id).copied().flatten() == semantic_parent
-                && self
-                    .state
-                    .resolved_names
-                    .get(&t.id)
-                    .unwrap_or(&t.name)
-                    .to_lowercase()
-                    == lower
-        });
-        if conflict {
-            Err(TaggyError::DuplicateTagName(name.to_string()))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn ensure_no_group_collision(
         &self,
         parent_id: Option<TagId>,
         name: &str,
@@ -305,7 +268,7 @@ impl Workspace {
         let lower = name.to_lowercase();
         let conflict = self.state.tags.values().any(|t| {
             !t.deleted
-                && t.is_group
+                && !t.is_divider
                 && !exclude.contains(&t.id)
                 && self.state.effective_parent.get(&t.id).copied().flatten() == parent_id
                 && self
@@ -321,32 +284,6 @@ impl Workspace {
         } else {
             Ok(())
         }
-    }
-
-    /// Collect active non-group tags whose semantic parent is immediately determined by
-    /// `root_group_id` (descends only through child groups, stops at non-group tags).
-    fn direct_semantic_tags_in_group(&self, root_group_id: TagId) -> Vec<TagId> {
-        let mut out = Vec::new();
-        let mut stack = vec![root_group_id];
-        let mut seen = HashSet::new();
-        while let Some(gid) = stack.pop() {
-            if !seen.insert(gid) {
-                continue;
-            }
-            for t in self.state.tags.values() {
-                if t.deleted {
-                    continue;
-                }
-                if self.state.effective_parent.get(&t.id).copied().flatten() == Some(gid) {
-                    if t.is_group {
-                        stack.push(t.id);
-                    } else {
-                        out.push(t.id);
-                    }
-                }
-            }
-        }
-        out
     }
 
     fn siblings_of(&self, parent_id: Option<TagId>, exclude: Option<TagId>) -> Vec<(TagId, i64)> {
@@ -448,18 +385,19 @@ impl Workspace {
         color: Option<String>,
     ) -> Result<TagId> {
         let name = validate_tag_name(name)?;
-        if let Some(pid) = parent_id {
-            self.get_tag(pid)?;
+        if let Some(pid) = parent_id
+            && self.get_tag(pid)?.is_divider
+        {
+            return Err(TaggyError::CannotTagDivider(pid));
         }
-        let sem_parent = self.state.semantic_parent_for_parent(parent_id);
-        self.ensure_no_tag_collision(sem_parent, &name, &HashSet::new())?;
+        self.ensure_no_tag_collision(parent_id, &name, &HashSet::new())?;
 
         let sort_order = self.next_sort_order(parent_id);
         let tag_id = TagId::new_v7();
         let op = self.make_op(OpKind::CreateTag {
             tag_id,
             parent_id,
-            is_group: false,
+            is_divider: false,
             name,
             color,
             sort_order,
@@ -468,19 +406,22 @@ impl Workspace {
         Ok(tag_id)
     }
 
-    pub fn create_group(&mut self, parent_id: Option<TagId>, name: &str) -> Result<TagId> {
-        let name = validate_tag_group_name(name)?;
-        if let Some(pid) = parent_id {
-            self.get_tag(pid)?;
+    /// Create a flat sibling divider (unnamed `""` or optionally labeled).
+    /// Dividers cannot have children, cannot be applied to entries, and allow duplicate labels.
+    pub fn create_divider(&mut self, parent_id: Option<TagId>, name: &str) -> Result<TagId> {
+        let name = validate_divider_name(name)?;
+        if let Some(pid) = parent_id
+            && self.get_tag(pid)?.is_divider
+        {
+            return Err(TaggyError::CannotTagDivider(pid));
         }
-        self.ensure_no_group_collision(parent_id, &name, &HashSet::new())?;
 
         let sort_order = self.next_sort_order(parent_id);
         let tag_id = TagId::new_v7();
         let op = self.make_op(OpKind::CreateTag {
             tag_id,
             parent_id,
-            is_group: true,
+            is_divider: true,
             name,
             color: None,
             sort_order,
@@ -491,13 +432,13 @@ impl Workspace {
 
     pub fn resolve_tag_path(&self, path: &str) -> Result<Option<TagId>> {
         let segments = split_tag_path(path)?;
-        let mut sem_parent: Option<TagId> = None;
+        let mut parent: Option<TagId> = None;
         for seg in segments {
             let lower = seg.to_lowercase();
             let found = self.state.tags.values().find(|t| {
                 !t.deleted
-                    && !t.is_group
-                    && self.state.semantic_parent.get(&t.id).copied().flatten() == sem_parent
+                    && !t.is_divider
+                    && self.state.effective_parent.get(&t.id).copied().flatten() == parent
                     && self
                         .state
                         .resolved_names
@@ -509,9 +450,9 @@ impl Workspace {
             let Some(tag) = found else {
                 return Ok(None);
             };
-            sem_parent = Some(tag.id);
+            parent = Some(tag.id);
         }
-        Ok(sem_parent)
+        Ok(parent)
     }
 
     pub fn find_tags_by_leaf_name(&self, name: &str) -> Vec<TagId> {
@@ -522,7 +463,7 @@ impl Workspace {
             .values()
             .filter(|t| {
                 !t.deleted
-                    && !t.is_group
+                    && !t.is_divider
                     && self
                         .state
                         .resolved_names
@@ -541,23 +482,22 @@ impl Workspace {
         self.ensure_tag_path_under(None, path)
     }
 
-    /// Ensure a tag path relative to `parent_id` (which may be a tag or a group).
-    /// Missing first segment is created directly under `parent_id`; subsequent segments
-    /// are created under the preceding tag.
+    /// Ensure a tag path relative to `parent_id`, creating any missing segments.
     pub fn ensure_tag_path_under(&mut self, parent_id: Option<TagId>, path: &str) -> Result<TagId> {
-        if let Some(pid) = parent_id {
-            self.get_tag(pid)?;
+        if let Some(pid) = parent_id
+            && self.get_tag(pid)?.is_divider
+        {
+            return Err(TaggyError::CannotTagDivider(pid));
         }
         let segments = split_tag_path(path)?;
-        let mut sem_parent = self.state.semantic_parent_for_parent(parent_id);
-        let mut create_parent = parent_id;
+        let mut cur_parent = parent_id;
 
         for seg in segments {
             let lower = seg.to_lowercase();
             let existing = self.state.tags.values().find(|t| {
                 !t.deleted
-                    && !t.is_group
-                    && self.state.semantic_parent.get(&t.id).copied().flatten() == sem_parent
+                    && !t.is_divider
+                    && self.state.effective_parent.get(&t.id).copied().flatten() == cur_parent
                     && self
                         .state
                         .resolved_names
@@ -568,12 +508,11 @@ impl Workspace {
             });
             let id = match existing {
                 Some(t) => t.id,
-                None => self.create_tag(create_parent, &seg, None)?,
+                None => self.create_tag(cur_parent, &seg, None)?,
             };
-            sem_parent = Some(id);
-            create_parent = Some(id);
+            cur_parent = Some(id);
         }
-        Ok(sem_parent.unwrap())
+        Ok(cur_parent.unwrap())
     }
 
     pub fn tag_full_path(&self, tag_id: TagId) -> Result<String> {
@@ -586,19 +525,15 @@ impl Workspace {
 
     pub fn rename_tag(&mut self, tag_id: TagId, new_name: &str) -> Result<()> {
         let current = self.get_tag(tag_id)?;
-        let name = if current.is_group {
-            validate_tag_group_name(new_name)?
+        let name = if current.is_divider {
+            validate_divider_name(new_name)?
         } else {
-            validate_tag_name(new_name)?
+            let validated = validate_tag_name(new_name)?;
+            let mut excl = HashSet::new();
+            excl.insert(tag_id);
+            self.ensure_no_tag_collision(current.parent_id, &validated, &excl)?;
+            validated
         };
-        let mut excl = HashSet::new();
-        excl.insert(tag_id);
-        if current.is_group {
-            self.ensure_no_group_collision(current.parent_id, &name, &excl)?;
-        } else {
-            let sem_parent = self.state.semantic_parent.get(&tag_id).copied().flatten();
-            self.ensure_no_tag_collision(sem_parent, &name, &excl)?;
-        }
         let op = self.make_op(OpKind::RenameTag { tag_id, name });
         self.commit_ops(&[op])
     }
@@ -617,7 +552,7 @@ impl Workspace {
         self.reorder_tag(tag_id, new_parent_id, None, None)
     }
 
-    /// Reorder (and optionally reparent) any tag or group within the unified tree.
+    /// Reorder (and optionally reparent) any tag or divider within the tree.
     pub fn reorder_tag(
         &mut self,
         tag_id: TagId,
@@ -629,36 +564,17 @@ impl Workspace {
         let reparenting = current.parent_id != new_parent_id;
         if reparenting {
             if let Some(pid) = new_parent_id {
-                self.get_tag(pid)?;
+                if self.get_tag(pid)?.is_divider {
+                    return Err(TaggyError::CannotTagDivider(pid));
+                }
                 if self.state.is_tree_ancestor_or_self(tag_id, pid) {
                     return Err(TaggyError::CycleDetected);
                 }
             }
-            if current.is_group {
+            if !current.is_divider {
                 let mut excl = HashSet::new();
                 excl.insert(tag_id);
-                self.ensure_no_group_collision(new_parent_id, &current.name, &excl)?;
-
-                let old_sem = self.state.semantic_parent_for_parent(current.parent_id);
-                let new_sem = self.state.semantic_parent_for_parent(new_parent_id);
-                if old_sem != new_sem {
-                    let moved_tags = self.direct_semantic_tags_in_group(tag_id);
-                    let moved_set: HashSet<TagId> = moved_tags.iter().copied().collect();
-                    for mt in moved_tags {
-                        let mt_name = self
-                            .state
-                            .resolved_names
-                            .get(&mt)
-                            .cloned()
-                            .unwrap_or_default();
-                        self.ensure_no_tag_collision(new_sem, &mt_name, &moved_set)?;
-                    }
-                }
-            } else {
-                let new_sem = self.state.semantic_parent_for_parent(new_parent_id);
-                let mut excl = HashSet::new();
-                excl.insert(tag_id);
-                self.ensure_no_tag_collision(new_sem, &current.name, &excl)?;
+                self.ensure_no_tag_collision(new_parent_id, &current.name, &excl)?;
             }
         }
 
@@ -731,21 +647,18 @@ impl Workspace {
                     .map(|t| t.id)
                     .collect();
                 let child_set: HashSet<TagId> = children.iter().copied().collect();
-                let promoted_sem = self.state.semantic_parent_for_parent(current.parent_id);
 
                 for &cid in &children {
                     let ct = &self.state.tags[&cid];
-                    let cname = self.state.resolved_names.get(&cid).unwrap_or(&ct.name);
-                    if ct.is_group {
-                        self.ensure_no_group_collision(current.parent_id, cname, &child_set)?;
-                    } else {
-                        self.ensure_no_tag_collision(promoted_sem, cname, &child_set)?;
+                    if !ct.is_divider {
+                        let cname = self.state.resolved_names.get(&cid).unwrap_or(&ct.name);
+                        self.ensure_no_tag_collision(current.parent_id, cname, &child_set)?;
                     }
                 }
 
                 ops.push(self.make_op(OpKind::DeleteTag { tag_id, mode }));
 
-                if !current.is_group {
+                if !current.is_divider {
                     deleted_entries.extend(
                         self.state
                             .explicit_tags
@@ -766,7 +679,7 @@ impl Workspace {
                     }
                     if let Some(t) = self.state.tags.get(&cur)
                         && !t.deleted
-                        && !t.is_group
+                        && !t.is_divider
                     {
                         desc_tags.insert(cur);
                     }
@@ -809,11 +722,11 @@ impl Workspace {
         }
         let src = self.get_tag(source)?;
         let tgt = self.get_tag(target)?;
-        if src.is_group {
-            return Err(TaggyError::CannotTagGroup(source));
+        if src.is_divider {
+            return Err(TaggyError::CannotTagDivider(source));
         }
-        if tgt.is_group {
-            return Err(TaggyError::CannotTagGroup(target));
+        if tgt.is_divider {
+            return Err(TaggyError::CannotTagDivider(target));
         }
         if self.state.is_tree_ancestor_or_self(source, target) {
             return Err(TaggyError::CycleDetected);
@@ -832,21 +745,8 @@ impl Workspace {
         let child_set: HashSet<TagId> = children.iter().copied().collect();
         for &cid in &children {
             let ct = &self.state.tags[&cid];
-            let cname = self.state.resolved_names.get(&cid).unwrap_or(&ct.name);
-            if ct.is_group {
-                self.ensure_no_group_collision(Some(target), cname, &child_set)?;
-                let moved_tags = self.direct_semantic_tags_in_group(cid);
-                let moved_set: HashSet<TagId> = moved_tags.iter().copied().collect();
-                for mt in moved_tags {
-                    let mt_name = self
-                        .state
-                        .resolved_names
-                        .get(&mt)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.ensure_no_tag_collision(Some(target), &mt_name, &moved_set)?;
-                }
-            } else {
+            if !ct.is_divider {
+                let cname = self.state.resolved_names.get(&cid).unwrap_or(&ct.name);
                 self.ensure_no_tag_collision(Some(target), cname, &child_set)?;
             }
         }
@@ -913,8 +813,8 @@ impl Workspace {
     /// Tag an entry using Canonical Antichain semantics.
     pub fn tag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
         let tag = self.get_tag(tag_id)?;
-        if tag.is_group {
-            return Err(TaggyError::CannotTagGroup(tag_id));
+        if tag.is_divider {
+            return Err(TaggyError::CannotTagDivider(tag_id));
         }
         if !self
             .state
@@ -959,8 +859,8 @@ impl Workspace {
     /// Tag a path on disk directly, creating an entry in oplog only when tagged.
     pub fn tag_path(&mut self, rel_path: &str, kind: EntryKind, tag_id: TagId) -> Result<EntryId> {
         let tag = self.get_tag(tag_id)?;
-        if tag.is_group {
-            return Err(TaggyError::CannotTagGroup(tag_id));
+        if tag.is_divider {
+            return Err(TaggyError::CannotTagDivider(tag_id));
         }
         let norm = normalize_rel_str(rel_path)?;
         let abs = join_rel_path(&self.root, &norm);
@@ -1051,11 +951,11 @@ impl Workspace {
         self.commit_ops(&ops)
     }
 
-    /// Replace an explicit child tag on an entry with its semantic parent tag (skipping groups).
-    /// If there is no semantic parent tag and no other tags remain, deletes the entry.
+    /// Replace an explicit child tag on an entry with its parent tag.
+    /// If there is no parent tag and no other tags remain, deletes the entry.
     pub fn promote_entry_tag_to_parent(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
         self.get_tag(tag_id)?;
-        let parent_id = self.state.semantic_parent.get(&tag_id).copied().flatten();
+        let parent_id = self.state.effective_parent.get(&tag_id).copied().flatten();
         let mut ops = vec![self.make_op(OpKind::UntagEntry { entry_id, tag_id })];
 
         if let Some(pid) = parent_id {
@@ -1471,70 +1371,83 @@ mod tests {
     }
 
     #[test]
-    fn unified_groups_nested_reparent_and_delete_preserves_children() {
+    fn dividers_unnamed_named_reordering_and_parent_constraints() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("track.wav"), b"audio").unwrap();
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
 
-        // Validation and duplicate rejection
+        // Unnamed and duplicate-named dividers are both valid.
+        let d1 = ws.create_divider(None, "").unwrap();
+        let d2 = ws.create_divider(None, "   ").unwrap();
+        let d3 = ws.create_divider(None, "Misc").unwrap();
+        let d4 = ws.create_divider(None, "Misc").unwrap();
+        assert_eq!(ws.get_tag(d1).unwrap().name, "");
+        assert_eq!(ws.get_tag(d2).unwrap().name, "");
+        assert_eq!(ws.get_tag(d3).unwrap().name, "Misc");
+        assert_eq!(ws.get_tag(d4).unwrap().name, "Misc");
+
+        // Divider can be renamed to a label and cleared back to unnamed.
+        ws.rename_tag(d1, "Mood").unwrap();
+        assert_eq!(ws.get_tag(d1).unwrap().name, "Mood");
+        ws.rename_tag(d1, "").unwrap();
+        assert_eq!(ws.get_tag(d1).unwrap().name, "");
+
+        // Cannot tag entry with a divider or nest tags/dividers under a divider.
         assert!(matches!(
-            ws.create_group(None, "   "),
-            Err(TaggyError::InvalidTagName(_))
+            ws.tag_path("track.wav", EntryKind::File, d3),
+            Err(TaggyError::CannotTagDivider(_))
         ));
-        let g1 = ws.create_group(None, "Mood").unwrap();
         assert!(matches!(
-            ws.create_group(None, "mood"),
-            Err(TaggyError::DuplicateTagName(_))
+            ws.create_tag(Some(d3), "warm", None),
+            Err(TaggyError::CannotTagDivider(_))
         ));
-        let g2 = ws.create_group(None, "Era").unwrap();
-        ws.rename_tag(g2, "Decade").unwrap();
-
-        let t_warm = ws.create_tag(Some(g1), "warm", None).unwrap();
-        let t_sub = ws.ensure_tag_path_under(Some(g1), "dark/heavy").unwrap();
-        let t_dark = ws.get_tag(t_sub).unwrap().parent_id.unwrap();
-        assert_eq!(ws.get_tag(t_dark).unwrap().parent_id, Some(g1));
-        assert_eq!(ws.tag_full_path(t_sub).unwrap(), "dark/heavy");
-
-        // Cannot tag entry with a group
         assert!(matches!(
-            ws.tag_path("track.wav", EntryKind::File, g1),
-            Err(TaggyError::CannotTagGroup(_))
+            ws.create_divider(Some(d3), "inner"),
+            Err(TaggyError::CannotTagDivider(_))
         ));
 
-        let eid = ws.tag_path("track.wav", EntryKind::File, t_warm).unwrap();
-
-        // Move group g1 UNDER a parent tag `music` -> updates semantic tag paths & antichains!
         let music = ws.create_tag(None, "music", None).unwrap();
-        ws.tag_entry(eid, music).unwrap();
-        assert_eq!(ws.entry_explicit_tags(eid).len(), 2);
+        let warm = ws.create_tag(Some(music), "warm", None).unwrap();
+        assert!(matches!(
+            ws.move_tag(warm, Some(d3)),
+            Err(TaggyError::CannotTagDivider(_))
+        ));
+        let eid = ws.tag_path("track.wav", EntryKind::File, warm).unwrap();
 
-        ws.move_tag(g1, Some(music)).unwrap();
-        assert_eq!(ws.tag_full_path(t_warm).unwrap(), "music/warm");
-        assert_eq!(ws.tag_full_path(t_sub).unwrap(), "music/dark/heavy");
-        assert_eq!(ws.entry_explicit_tags(eid), vec![t_warm]);
-
-        // Reorder and nudge within shared sibling list
-        let root_names = |w: &Workspace| -> Vec<String> {
+        // Reorder and nudge dividers among sibling tags.
+        let d_child = ws.create_divider(Some(music), "Vibe").unwrap();
+        ws.reorder_tag(d_child, Some(music), Some(warm), None)
+            .unwrap();
+        let child_order = |w: &Workspace| -> Vec<(bool, String)> {
             w.list_tags()
                 .into_iter()
-                .filter(|t| t.parent_id.is_none())
-                .map(|t| t.name)
+                .filter(|t| t.parent_id == Some(music))
+                .map(|t| (t.is_divider, t.name))
                 .collect()
         };
-        assert_eq!(root_names(&ws), vec!["Decade", "music"]);
-        ws.nudge_tag_order(music, -1).unwrap();
-        assert_eq!(root_names(&ws), vec!["music", "Decade"]);
+        assert_eq!(
+            child_order(&ws),
+            vec![(true, "Vibe".into()), (false, "warm".into())]
+        );
+        ws.nudge_tag_order(d_child, 1).unwrap();
+        assert_eq!(
+            child_order(&ws),
+            vec![(false, "warm".into()), (true, "Vibe".into())]
+        );
 
-        // Delete group g1 with PromoteChildren -> warm & dark remain under music
-        ws.delete_tag(g1, DeleteTagMode::PromoteChildren).unwrap();
-        assert_eq!(ws.get_tag(t_warm).unwrap().parent_id, Some(music));
-        assert_eq!(ws.tag_full_path(t_warm).unwrap(), "music/warm");
-        assert_eq!(ws.entry_explicit_tags(eid), vec![t_warm]);
+        // Deleting parent tag with PromoteChildren preserves child dividers at root.
+        ws.delete_tag(music, DeleteTagMode::PromoteChildren)
+            .unwrap();
+        assert!(ws.get_tag(d_child).unwrap().is_divider);
+        assert_eq!(ws.get_tag(d_child).unwrap().parent_id, None);
+        assert_eq!(ws.get_tag(warm).unwrap().parent_id, None);
+        assert_eq!(ws.entry_explicit_tags(eid), vec![warm]);
 
-        // Delete music with Cascade -> removes warm, dark, heavy, and entry (no zombie!)
-        ws.delete_tag(music, DeleteTagMode::Cascade).unwrap();
-        assert!(ws.state().present_path_to_entry.is_empty());
-        assert!(ws.state().entries.values().all(|en| en.deleted));
+        // Deleting a divider never deletes any tags or entry associations.
+        ws.delete_tag(d_child, DeleteTagMode::PromoteChildren)
+            .unwrap();
+        assert!(ws.get_tag(d_child).is_err());
+        assert_eq!(ws.entry_explicit_tags(eid), vec![warm]);
     }
 
     #[test]
@@ -1564,15 +1477,15 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("a.wav"), b"audio").unwrap();
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
-        let grp = ws.create_group(None, "Mood").unwrap();
-        let warm = ws.create_tag(Some(grp), "warm", None).unwrap();
+        let div = ws.create_divider(None, "Mood").unwrap();
+        let warm = ws.create_tag(None, "warm", None).unwrap();
         let eid = ws.tag_path("a.wav", EntryKind::File, warm).unwrap();
         drop(ws);
 
         std::fs::remove_file(index_db_path(dir.path())).unwrap();
         let ws2 = Workspace::open(dir.path()).unwrap();
-        assert!(ws2.get_tag(grp).unwrap().is_group);
-        assert_eq!(ws2.get_tag(warm).unwrap().parent_id, Some(grp));
+        assert!(ws2.get_tag(div).unwrap().is_divider);
+        assert_eq!(ws2.get_tag(div).unwrap().name, "Mood");
         assert_eq!(ws2.entry_explicit_tags(eid), vec![warm]);
     }
 }

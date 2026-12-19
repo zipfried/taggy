@@ -98,14 +98,9 @@ pub fn validate_tag_name(name: &str) -> Result<String> {
     Ok(trimmed.nfc().collect())
 }
 
-/// Validate and normalize a tag group name.
-pub fn validate_tag_group_name(name: &str) -> Result<String> {
+/// Validate and normalize an optional divider label (empty allowed).
+pub fn validate_divider_name(name: &str) -> Result<String> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(TaggyError::InvalidTagName(
-            "tag group name cannot be empty".into(),
-        ));
-    }
     if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
         return Err(TaggyError::InvalidTagName(trimmed.to_string()));
     }

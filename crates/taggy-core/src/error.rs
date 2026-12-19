@@ -21,8 +21,8 @@ pub enum TaggyError {
     #[error("tag path not found: {0}")]
     TagPathNotFound(String),
 
-    #[error("cannot tag entry with group: {0}")]
-    CannotTagGroup(TagId),
+    #[error("cannot use divider as tag or parent: {0}")]
+    CannotTagDivider(TagId),
 
     #[error("entry not found: {0}")]
     EntryNotFound(EntryId),

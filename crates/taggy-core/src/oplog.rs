@@ -78,7 +78,7 @@ pub enum OpKind {
         tag_id: TagId,
         parent_id: Option<TagId>,
         #[serde(default, skip_serializing_if = "is_false")]
-        is_group: bool,
+        is_divider: bool,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
@@ -230,7 +230,7 @@ pub fn has_pending_oplog_changes(root: &Path, conn: &Connection) -> Result<bool>
 pub struct TagState {
     pub id: TagId,
     pub parent_id: Option<TagId>,
-    pub is_group: bool,
+    pub is_divider: bool,
     pub name: String,
     pub color: Option<String>,
     pub sort_order: i64,
@@ -271,7 +271,6 @@ pub struct DomainState {
 
     // Derived materialized views (recomputed by `finalize`)
     pub effective_parent: HashMap<TagId, Option<TagId>>,
-    pub semantic_parent: HashMap<TagId, Option<TagId>>,
     pub resolved_names: HashMap<TagId, String>,
     pub ancestors: HashMap<TagId, HashSet<TagId>>,
     pub descendants: HashMap<TagId, HashSet<TagId>>,
@@ -353,7 +352,7 @@ impl DomainState {
             OpKind::CreateTag {
                 tag_id,
                 parent_id,
-                is_group,
+                is_divider,
                 name,
                 color,
                 sort_order,
@@ -361,7 +360,7 @@ impl DomainState {
                 self.tags.entry(*tag_id).or_insert_with(|| TagState {
                     id: *tag_id,
                     parent_id: *parent_id,
-                    is_group: *is_group,
+                    is_divider: *is_divider,
                     name: name.clone(),
                     color: color.clone(),
                     sort_order: *sort_order,
@@ -386,7 +385,10 @@ impl DomainState {
                 tag_id,
                 new_parent_id,
             } => {
-                if let Some(t) = self.tags.get(tag_id)
+                let parent_ok = new_parent_id
+                    .is_none_or(|pid| self.tags.get(&pid).is_none_or(|p| !p.is_divider));
+                if parent_ok
+                    && let Some(t) = self.tags.get(tag_id)
                     && op.hlc >= t.parent_hlc
                     && !would_create_cycle(&self.tags, *tag_id, *new_parent_id)
                     && let Some(t) = self.tags.get_mut(tag_id)
@@ -562,7 +564,6 @@ impl DomainState {
     /// Recompute all derived indexes deterministically from raw CRDT state.
     pub fn finalize(&mut self) {
         self.effective_parent.clear();
-        self.semantic_parent.clear();
         self.resolved_names.clear();
         self.ancestors.clear();
         self.descendants.clear();
@@ -572,7 +573,7 @@ impl DomainState {
         self.explicit_tags.clear();
         self.tag_counts.clear();
 
-        // 1. Effective parent for every active tag/group: skip deleted/missing/cyclic ancestors.
+        // 1. Effective parent for every active tag/divider: skip deleted, missing, cyclic, or divider ancestors.
         let mut active_ids: Vec<TagId> = self
             .tags
             .values()
@@ -593,7 +594,7 @@ impl DomainState {
                 let Some(parent) = self.tags.get(&pid) else {
                     break;
                 };
-                if !parent.deleted {
+                if !parent.deleted && !parent.is_divider {
                     found = Some(pid);
                     break;
                 }
@@ -602,44 +603,22 @@ impl DomainState {
             self.effective_parent.insert(id, found);
         }
 
-        // 2. Semantic parent for every active non-group tag: skip group nodes.
-        for &id in &active_ids {
-            if self.tags[&id].is_group {
-                continue;
-            }
-            let mut cur = self.effective_parent.get(&id).copied().flatten();
-            let mut seen = HashSet::new();
-            seen.insert(id);
-            let mut sem = None;
-            while let Some(pid) = cur {
-                if !seen.insert(pid) {
-                    break;
-                }
-                let parent = &self.tags[&pid];
-                if !parent.is_group {
-                    sem = Some(pid);
-                    break;
-                }
-                cur = self.effective_parent.get(&pid).copied().flatten();
-            }
-            self.semantic_parent.insert(id, sem);
-        }
-
-        // 3. Deterministic sibling name collision resolution.
+        // 2. Deterministic sibling name collision resolution for non-divider tags.
+        // Dividers may be unnamed ("") or share duplicate labels freely.
         let mut by_hlc = active_ids.clone();
         by_hlc.sort_by_key(|id| {
             let t = &self.tags[id];
             (t.name_hlc, t.id)
         });
-        let mut used_names: HashSet<(bool, Option<TagId>, String)> = HashSet::new();
+        let mut used_names: HashSet<(Option<TagId>, String)> = HashSet::new();
         for id in by_hlc {
             let t = &self.tags[&id];
-            let scope_parent = if t.is_group {
-                self.effective_parent.get(&id).copied().flatten()
-            } else {
-                self.semantic_parent.get(&id).copied().flatten()
-            };
-            let key = (t.is_group, scope_parent, t.name.to_lowercase());
+            if t.is_divider {
+                self.resolved_names.insert(id, t.name.clone());
+                continue;
+            }
+            let scope_parent = self.effective_parent.get(&id).copied().flatten();
+            let key = (scope_parent, t.name.to_lowercase());
             if used_names.insert(key) {
                 self.resolved_names.insert(id, t.name.clone());
                 continue;
@@ -647,7 +626,7 @@ impl DomainState {
             let mut n = 2_u32;
             loop {
                 let candidate = format!("{} ({n})", t.name);
-                let cand_key = (t.is_group, scope_parent, candidate.to_lowercase());
+                let cand_key = (scope_parent, candidate.to_lowercase());
                 if used_names.insert(cand_key) {
                     self.resolved_names.insert(id, candidate);
                     break;
@@ -656,9 +635,9 @@ impl DomainState {
             }
         }
 
-        // 4. Semantic ancestors, descendants, and canonical tag paths for active non-group tags.
+        // 3. Ancestors, descendants, and canonical tag paths for active non-divider tags.
         for &id in &active_ids {
-            if self.tags[&id].is_group {
+            if self.tags[&id].is_divider {
                 continue;
             }
             let mut ancs = HashSet::new();
@@ -672,7 +651,7 @@ impl DomainState {
                 if let Some(name) = self.resolved_names.get(&tid) {
                     parts.push(name.as_str());
                 }
-                cur = self.semantic_parent.get(&tid).copied().flatten();
+                cur = self.effective_parent.get(&tid).copied().flatten();
             }
             parts.reverse();
             self.tag_paths.insert(id, parts.join("/"));
@@ -724,7 +703,7 @@ impl DomainState {
             let tag_ok = self
                 .tags
                 .get(&tid)
-                .is_some_and(|t| !t.deleted && !t.is_group);
+                .is_some_and(|t| !t.deleted && !t.is_divider);
             if entry_ok && tag_ok {
                 raw_entry_tags.entry(eid).or_default().push(tid);
             }
@@ -784,26 +763,6 @@ impl DomainState {
         self.tags.get(&tag_id).is_some_and(|t| !t.deleted)
     }
 
-    pub fn semantic_parent_for_parent(&self, parent_id: Option<TagId>) -> Option<TagId> {
-        let mut cur = parent_id;
-        let mut seen = HashSet::new();
-        while let Some(pid) = cur {
-            if !seen.insert(pid) {
-                return None;
-            }
-            let t = self.tags.get(&pid)?;
-            if t.deleted {
-                cur = self.effective_parent.get(&pid).copied().flatten();
-                continue;
-            }
-            if !t.is_group {
-                return Some(pid);
-            }
-            cur = self.effective_parent.get(&pid).copied().flatten();
-        }
-        None
-    }
-
     pub fn is_tree_ancestor_or_self(&self, candidate_ancestor: TagId, node: TagId) -> bool {
         let mut cur = Some(node);
         let mut seen = HashSet::new();
@@ -849,7 +808,7 @@ mod tests {
                 OpKind::CreateTag {
                     tag_id: a,
                     parent_id: None,
-                    is_group: false,
+                    is_divider: false,
                     name: "a".into(),
                     color: None,
                     sort_order: 0,
@@ -860,7 +819,7 @@ mod tests {
                 OpKind::CreateTag {
                     tag_id: b,
                     parent_id: None,
-                    is_group: false,
+                    is_divider: false,
                     name: "b".into(),
                     color: None,
                     sort_order: 0,
@@ -893,22 +852,24 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_duplicate_sibling_names_resolve_deterministically() {
+    fn concurrent_duplicate_sibling_names_and_unnamed_dividers() {
         let d1 = DeviceId::new_v4();
         let d2 = DeviceId::new_v4();
-        let g = TagId::new_v7();
+        let div1 = TagId::new_v7();
+        let div2 = TagId::new_v7();
+        let div3 = TagId::new_v7();
+        let div4 = TagId::new_v7();
         let t1 = TagId::new_v7();
         let t2 = TagId::new_v7();
-        let g2 = TagId::new_v7();
 
         let ops = vec![
             mk_op(
                 Hlc::new(90, 0, d1),
                 OpKind::CreateTag {
-                    tag_id: g,
+                    tag_id: div1,
                     parent_id: None,
-                    is_group: true,
-                    name: "Mood".into(),
+                    is_divider: true,
+                    name: "".into(),
                     color: None,
                     sort_order: 0,
                 },
@@ -916,12 +877,34 @@ mod tests {
             mk_op(
                 Hlc::new(91, 0, d2),
                 OpKind::CreateTag {
-                    tag_id: g2,
+                    tag_id: div2,
                     parent_id: None,
-                    is_group: true,
-                    name: "mood".into(),
+                    is_divider: true,
+                    name: "".into(),
                     color: None,
                     sort_order: 1,
+                },
+            ),
+            mk_op(
+                Hlc::new(92, 0, d1),
+                OpKind::CreateTag {
+                    tag_id: div3,
+                    parent_id: None,
+                    is_divider: true,
+                    name: "Misc".into(),
+                    color: None,
+                    sort_order: 2,
+                },
+            ),
+            mk_op(
+                Hlc::new(93, 0, d2),
+                OpKind::CreateTag {
+                    tag_id: div4,
+                    parent_id: None,
+                    is_divider: true,
+                    name: "Misc".into(),
+                    color: None,
+                    sort_order: 3,
                 },
             ),
             mk_op(
@@ -929,22 +912,21 @@ mod tests {
                 OpKind::CreateTag {
                     tag_id: t1,
                     parent_id: None,
-                    is_group: false,
+                    is_divider: false,
                     name: "sfx".into(),
                     color: None,
-                    sort_order: 0,
+                    sort_order: 4,
                 },
             ),
-            // Same semantic parent (root) despite being placed inside a group!
             mk_op(
                 Hlc::new(101, 0, d2),
                 OpKind::CreateTag {
                     tag_id: t2,
-                    parent_id: Some(g),
-                    is_group: false,
+                    parent_id: None,
+                    is_divider: false,
                     name: "SFX".into(),
                     color: None,
-                    sort_order: 0,
+                    sort_order: 5,
                 },
             ),
         ];
@@ -954,18 +936,101 @@ mod tests {
         let (s1, _) = DomainState::from_ops(&ops, &mut HlcClock::new(d1));
         let (s2, _) = DomainState::from_ops(&rev, &mut HlcClock::new(d2));
         assert_eq!(s1.resolved_names, s2.resolved_names);
-        assert_eq!(s1.resolved_names.get(&g).map(String::as_str), Some("Mood"));
+        // Dividers keep exact empty/duplicate labels without (2) suffix.
+        assert_eq!(s1.resolved_names.get(&div1).map(String::as_str), Some(""));
+        assert_eq!(s1.resolved_names.get(&div2).map(String::as_str), Some(""));
         assert_eq!(
-            s1.resolved_names.get(&g2).map(String::as_str),
-            Some("mood (2)")
+            s1.resolved_names.get(&div3).map(String::as_str),
+            Some("Misc")
         );
+        assert_eq!(
+            s1.resolved_names.get(&div4).map(String::as_str),
+            Some("Misc")
+        );
+        // Non-divider tags still resolve sibling collisions deterministically.
         assert_eq!(s1.resolved_names.get(&t1).map(String::as_str), Some("sfx"));
         assert_eq!(
             s1.resolved_names.get(&t2).map(String::as_str),
             Some("SFX (2)")
         );
-        // Group name never prefixes semantic tag path.
-        assert_eq!(s1.tag_paths.get(&t2).map(String::as_str), Some("SFX (2)"));
+        assert!(!s1.tag_paths.contains_key(&div1));
+    }
+
+    #[test]
+    fn divider_can_never_act_as_parent_and_delete_promotes_dividers() {
+        let d1 = DeviceId::new_v4();
+        let parent = TagId::new_v7();
+        let div = TagId::new_v7();
+        let rogue_child = TagId::new_v7();
+
+        let ops = vec![
+            mk_op(
+                Hlc::new(10, 0, d1),
+                OpKind::CreateTag {
+                    tag_id: parent,
+                    parent_id: None,
+                    is_divider: false,
+                    name: "drums".into(),
+                    color: None,
+                    sort_order: 0,
+                },
+            ),
+            mk_op(
+                Hlc::new(11, 0, d1),
+                OpKind::CreateTag {
+                    tag_id: div,
+                    parent_id: Some(parent),
+                    is_divider: true,
+                    name: "Acoustic".into(),
+                    color: None,
+                    sort_order: 0,
+                },
+            ),
+            // Rogue CreateTag pointing parent_id at a divider skips past divider to `drums`.
+            mk_op(
+                Hlc::new(12, 0, d1),
+                OpKind::CreateTag {
+                    tag_id: rogue_child,
+                    parent_id: Some(div),
+                    is_divider: false,
+                    name: "kick".into(),
+                    color: None,
+                    sort_order: 1,
+                },
+            ),
+            // Attempted MoveTag under divider is ignored.
+            mk_op(
+                Hlc::new(13, 0, d1),
+                OpKind::MoveTag {
+                    tag_id: rogue_child,
+                    new_parent_id: Some(div),
+                },
+            ),
+        ];
+
+        let (s, _) = DomainState::from_ops(&ops, &mut HlcClock::new(d1));
+        assert_eq!(s.effective_parent.get(&rogue_child), Some(&Some(parent)));
+        assert_eq!(
+            s.tag_paths.get(&rogue_child).map(String::as_str),
+            Some("drums/kick")
+        );
+
+        let mut s2 = s;
+        s2.apply_ops(&[mk_op(
+            Hlc::new(20, 0, d1),
+            OpKind::DeleteTag {
+                tag_id: parent,
+                mode: DeleteTagMode::PromoteChildren,
+            },
+        )]);
+        assert!(!s2.is_active_tag(parent));
+        assert!(s2.is_active_tag(div));
+        assert_eq!(s2.effective_parent.get(&div), Some(&None));
+        assert_eq!(s2.effective_parent.get(&rogue_child), Some(&None));
+        assert_eq!(
+            s2.tag_paths.get(&rogue_child).map(String::as_str),
+            Some("kick")
+        );
     }
 
     #[test]
@@ -982,7 +1047,7 @@ mod tests {
                 OpKind::CreateTag {
                     tag_id: parent,
                     parent_id: None,
-                    is_group: false,
+                    is_divider: false,
                     name: "drums".into(),
                     color: None,
                     sort_order: 0,
@@ -993,13 +1058,12 @@ mod tests {
                 OpKind::CreateTag {
                     tag_id: existing_root,
                     parent_id: None,
-                    is_group: false,
+                    is_divider: false,
                     name: "kick".into(),
                     color: None,
                     sort_order: 1,
                 },
             ),
-            // d1 deletes parent, while d2 concurrently creates a child under parent named "kick"
             mk_op(
                 Hlc::new(20, 0, d1),
                 OpKind::DeleteTag {
@@ -1012,7 +1076,7 @@ mod tests {
                 OpKind::CreateTag {
                     tag_id: orphan_child,
                     parent_id: Some(parent),
-                    is_group: false,
+                    is_divider: false,
                     name: "kick".into(),
                     color: None,
                     sort_order: 0,
@@ -1022,7 +1086,6 @@ mod tests {
 
         let (s, _) = DomainState::from_ops(&ops, &mut HlcClock::new(d1));
         assert_eq!(s.effective_parent.get(&orphan_child), Some(&None));
-        assert_eq!(s.semantic_parent.get(&orphan_child), Some(&None));
         assert_eq!(
             s.resolved_names.get(&orphan_child).map(String::as_str),
             Some("kick (2)")
@@ -1034,14 +1097,11 @@ mod tests {
     }
 
     #[test]
-    fn replay_enforces_antichain_after_move_tag_and_group() {
+    fn replay_enforces_antichain_after_move_tag() {
         let d1 = DeviceId::new_v4();
         let foo = TagId::new_v7();
         let bar = TagId::new_v7();
-        let grp = TagId::new_v7();
-        let baz = TagId::new_v7();
         let e1 = EntryId::new_v7();
-        let e2 = EntryId::new_v7();
 
         let ops = vec![
             mk_op(
@@ -1049,7 +1109,7 @@ mod tests {
                 OpKind::CreateTag {
                     tag_id: foo,
                     parent_id: None,
-                    is_group: false,
+                    is_divider: false,
                     name: "foo".into(),
                     color: None,
                     sort_order: 0,
@@ -1060,32 +1120,10 @@ mod tests {
                 OpKind::CreateTag {
                     tag_id: bar,
                     parent_id: None,
-                    is_group: false,
+                    is_divider: false,
                     name: "bar".into(),
                     color: None,
                     sort_order: 1,
-                },
-            ),
-            mk_op(
-                Hlc::new(12, 0, d1),
-                OpKind::CreateTag {
-                    tag_id: grp,
-                    parent_id: None,
-                    is_group: true,
-                    name: "G".into(),
-                    color: None,
-                    sort_order: 2,
-                },
-            ),
-            mk_op(
-                Hlc::new(13, 0, d1),
-                OpKind::CreateTag {
-                    tag_id: baz,
-                    parent_id: Some(grp),
-                    is_group: false,
-                    name: "baz".into(),
-                    color: None,
-                    sort_order: 0,
                 },
             ),
             mk_op(
@@ -1094,19 +1132,6 @@ mod tests {
                     entry_id: e1,
                     entry_kind: EntryKind::File,
                     rel_path: "a.wav".into(),
-                    size: Some(10),
-                    mtime_ms: None,
-                    quick_hash: None,
-                    content_hash: None,
-                    dir_sig: None,
-                },
-            ),
-            mk_op(
-                Hlc::new(15, 0, d1),
-                OpKind::UpsertEntry {
-                    entry_id: e2,
-                    entry_kind: EntryKind::File,
-                    rel_path: "b.wav".into(),
                     size: Some(10),
                     mtime_ms: None,
                     quick_hash: None,
@@ -1129,32 +1154,9 @@ mod tests {
                 },
             ),
             mk_op(
-                Hlc::new(18, 0, d1),
-                OpKind::TagEntry {
-                    entry_id: e2,
-                    tag_id: foo,
-                },
-            ),
-            mk_op(
-                Hlc::new(19, 0, d1),
-                OpKind::TagEntry {
-                    entry_id: e2,
-                    tag_id: baz,
-                },
-            ),
-            // Move bar under foo -> e1 drops foo
-            mk_op(
                 Hlc::new(20, 0, d1),
                 OpKind::MoveTag {
                     tag_id: bar,
-                    new_parent_id: Some(foo),
-                },
-            ),
-            // Move group G (containing baz) under foo -> e2 drops foo!
-            mk_op(
-                Hlc::new(21, 0, d1),
-                OpKind::MoveTag {
-                    tag_id: grp,
                     new_parent_id: Some(foo),
                 },
             ),
@@ -1162,66 +1164,5 @@ mod tests {
 
         let (s, _) = DomainState::from_ops(&ops, &mut HlcClock::new(d1));
         assert_eq!(s.active_entry_tags(e1), &[bar]);
-        assert_eq!(s.active_entry_tags(e2), &[baz]);
-        assert_eq!(s.tag_paths.get(&baz).map(String::as_str), Some("foo/baz"));
-    }
-
-    #[test]
-    fn delete_tag_promote_children_preserves_child_groups() {
-        let d1 = DeviceId::new_v4();
-        let parent = TagId::new_v7();
-        let grp = TagId::new_v7();
-        let leaf = TagId::new_v7();
-
-        let ops = vec![
-            mk_op(
-                Hlc::new(10, 0, d1),
-                OpKind::CreateTag {
-                    tag_id: parent,
-                    parent_id: None,
-                    is_group: false,
-                    name: "drums".into(),
-                    color: None,
-                    sort_order: 0,
-                },
-            ),
-            mk_op(
-                Hlc::new(11, 0, d1),
-                OpKind::CreateTag {
-                    tag_id: grp,
-                    parent_id: Some(parent),
-                    is_group: true,
-                    name: "Acoustic".into(),
-                    color: None,
-                    sort_order: 0,
-                },
-            ),
-            mk_op(
-                Hlc::new(12, 0, d1),
-                OpKind::CreateTag {
-                    tag_id: leaf,
-                    parent_id: Some(grp),
-                    is_group: false,
-                    name: "kick".into(),
-                    color: None,
-                    sort_order: 0,
-                },
-            ),
-            mk_op(
-                Hlc::new(20, 0, d1),
-                OpKind::DeleteTag {
-                    tag_id: parent,
-                    mode: DeleteTagMode::PromoteChildren,
-                },
-            ),
-        ];
-
-        let (s, _) = DomainState::from_ops(&ops, &mut HlcClock::new(d1));
-        assert!(!s.is_active_tag(parent));
-        assert!(s.is_active_tag(grp));
-        assert_eq!(s.effective_parent.get(&grp), Some(&None));
-        assert_eq!(s.effective_parent.get(&leaf), Some(&Some(grp)));
-        assert_eq!(s.semantic_parent.get(&leaf), Some(&None));
-        assert_eq!(s.tag_paths.get(&leaf).map(String::as_str), Some("kick"));
     }
 }
