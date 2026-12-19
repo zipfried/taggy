@@ -260,19 +260,39 @@ pub fn canonicalize_all_entry_tags(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Refresh the FTS5 index row for an entry.
+/// Refresh the FTS5 index row for an entry in O(log N) via `entries.rowid`.
 pub fn upsert_fts_entry(tx: &Transaction<'_>, entry_id: &str, rel_path: &str) -> Result<()> {
-    tx.execute("DELETE FROM entries_fts WHERE entry_id = ?1", params![entry_id])?;
+    let rowid: i64 = {
+        let mut stmt = tx.prepare_cached("SELECT rowid FROM entries WHERE id = ?1")?;
+        stmt.query_row(params![entry_id], |r| r.get(0))?
+    };
+    {
+        let mut del = tx.prepare_cached("DELETE FROM entries_fts WHERE rowid = ?1")?;
+        del.execute(params![rowid])?;
+    }
     let name = crate::path::rel_name(rel_path);
-    tx.execute(
-        "INSERT INTO entries_fts (entry_id, name, rel_path) VALUES (?1, ?2, ?3)",
-        params![entry_id, name, rel_path],
+    let mut ins = tx.prepare_cached(
+        "INSERT INTO entries_fts (rowid, entry_id, name, rel_path) VALUES (?1, ?2, ?3, ?4)",
     )?;
+    ins.execute(params![rowid, entry_id, name, rel_path])?;
     Ok(())
 }
 
+/// Delete the FTS5 index row for an entry in O(log N) via `entries.rowid`.
+/// Must be called BEFORE deleting the row from `entries`.
 pub fn delete_fts_entry(tx: &Transaction<'_>, entry_id: &str) -> Result<()> {
-    tx.execute("DELETE FROM entries_fts WHERE entry_id = ?1", params![entry_id])?;
+    let rowid: Option<i64> = {
+        let mut stmt = tx.prepare_cached("SELECT rowid FROM entries WHERE id = ?1")?;
+        match stmt.query_row(params![entry_id], |r| r.get(0)) {
+            Ok(id) => Some(id),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if let Some(rid) = rowid {
+        let mut del = tx.prepare_cached("DELETE FROM entries_fts WHERE rowid = ?1")?;
+        del.execute(params![rid])?;
+    }
     Ok(())
 }
 
@@ -345,6 +365,12 @@ mod tests {
         )
         .unwrap();
         rebuild_tag_closure(&tx).unwrap();
+        tx.execute(
+            "INSERT INTO entries (id, kind, rel_path, managed, status, created_hlc, updated_hlc)
+             VALUES ('e1', 'file', 'samples/kick_01.wav', 1, 'present', '1', '1')",
+            [],
+        )
+        .unwrap();
         upsert_fts_entry(&tx, "e1", "samples/kick_01.wav").unwrap();
         tx.commit().unwrap();
 
@@ -365,5 +391,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(matched, "e1");
+
+        // Verify fast bulk upsert & delete via rowid (no O(N^2) scan).
+        let tx = conn.transaction().unwrap();
+        for i in 0..1_500 {
+            let id = format!("bulk-{i}");
+            let path = format!("dir/file_{i}.wav");
+            tx.execute(
+                "INSERT INTO entries (id, kind, rel_path, managed, status, created_hlc, updated_hlc)
+                 VALUES (?1, 'file', ?2, 1, 'present', '1', '1')",
+                params![id, path],
+            )
+            .unwrap();
+            upsert_fts_entry(&tx, &id, &path).unwrap();
+        }
+        delete_fts_entry(&tx, "bulk-42").unwrap();
+        tx.commit().unwrap();
+
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH 'file_42'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

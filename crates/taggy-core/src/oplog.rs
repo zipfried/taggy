@@ -641,17 +641,9 @@ pub fn replay_ops_into_db(
 
     rebuild_tag_closure(&tx)?;
 
-    // Remove previous managed entries and re-insert converged managed entries.
-    {
-        let mut stmt = tx.prepare("SELECT id FROM entries WHERE managed = 1")?;
-        let old_managed: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for id in old_managed {
-            delete_fts_entry(&tx, &id)?;
-            tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
-        }
-    }
+    // Remove previous entries and reset FTS cleanly before inserting converged managed entries.
+    tx.execute("DELETE FROM entries_fts", [])?;
+    tx.execute("DELETE FROM entries", [])?;
 
     for e in entries.values() {
         if e.deleted {

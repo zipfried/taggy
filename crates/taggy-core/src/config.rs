@@ -73,6 +73,14 @@ fn default_eager_hash_max_bytes() -> u64 {
 
 pub fn default_ignore_patterns() -> Vec<String> {
     vec![
+        ".git".into(),
+        "node_modules".into(),
+        "target".into(),
+        ".venv".into(),
+        "venv".into(),
+        "__pycache__".into(),
+        ".direnv".into(),
+        ".cache".into(),
         ".DS_Store".into(),
         "Thumbs.db".into(),
         "desktop.ini".into(),
@@ -116,6 +124,9 @@ mod tests {
     #[test]
     fn simple_glob_matches_expected_ignore_files() {
         let cfg = WorkspaceConfig::default();
+        assert!(cfg.should_ignore_name(".git"));
+        assert!(cfg.should_ignore_name("node_modules"));
+        assert!(cfg.should_ignore_name("target"));
         assert!(cfg.should_ignore_name(".DS_Store"));
         assert!(cfg.should_ignore_name(".syncthing.foo.wav.tmp"));
         assert!(cfg.should_ignore_name("~$doc.docx"));
