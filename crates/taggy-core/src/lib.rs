@@ -20,7 +20,7 @@ pub use config::{DeviceConfig, WorkspaceConfig};
 pub use error::{Result, TaggyError};
 pub use hash::{DirSignature, compute_full_hash, compute_quick_hash};
 pub use hlc::{Hlc, HlcClock};
-pub use id::{DeviceId, EntryId, OpId, TagId};
+pub use id::{DeviceId, EntryId, OpId, TagGroupId, TagId};
 pub use oplog::{DeleteTagMode, EntryKind, EntryStatus, Op, OpKind};
 pub use os_id::OsFileId;
 pub use query::{DirScope, ImageOrientation, QuerySpec, RangeFilter, SortOrder, Term};
@@ -30,4 +30,6 @@ pub use reconciler::{
 };
 pub use scanner::{ScannedItem, scan_workspace_parallel};
 pub use watcher::{WatchEvent, WorkspaceWatcher};
-pub use workspace::{BrowseItem, EntryRecord, TagCounts, TagRecord, Workspace};
+pub use workspace::{
+    BrowseItem, EntryRecord, SidebarItemId, TagCounts, TagGroupRecord, TagRecord, Workspace,
+};

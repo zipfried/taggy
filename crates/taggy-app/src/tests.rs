@@ -264,6 +264,7 @@ fn orphan_crdt_tag_renders_at_root_and_sort_order_applies(cx: &mut TestAppContex
     let tags = vec![TagRecord {
         id: orphan_id,
         parent_id: Some(missing_parent),
+        group_id: None,
         name: "orphan".into(),
         color: None,
         sort_order: 0,
