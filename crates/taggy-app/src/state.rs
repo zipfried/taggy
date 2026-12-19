@@ -106,8 +106,8 @@ pub struct TaggyApp {
     pub active_dir: Option<String>,
     pub dir_recursive: bool,
 
-    pub path_index: Arc<Vec<ScannedItem>>,
-    pub path_index_lower: Arc<Vec<String>>,
+    pub path_index: Vec<ScannedItem>,
+    path_index_pos: HashMap<String, usize>,
     pub scanning: bool,
     pub probing_media: bool,
     probe_epoch: usize,
@@ -227,8 +227,8 @@ impl TaggyApp {
             active_dir: None,
             dir_recursive: true,
 
-            path_index: Arc::new(Vec::new()),
-            path_index_lower: Arc::new(Vec::new()),
+            path_index: Vec::new(),
+            path_index_pos: HashMap::new(),
             scanning: false,
             probing_media: false,
             probe_epoch: 0,
@@ -317,8 +317,8 @@ impl TaggyApp {
         self.pending_reconcile_missing = false;
         self.reconcile_include_known = false;
         self.rescan_requested = false;
-        self.path_index = Arc::new(Vec::new());
-        self.path_index_lower = Arc::new(Vec::new());
+        self.path_index.clear();
+        self.path_index_pos.clear();
         self.search_epoch += 1;
         self.pending_clear_search = true;
 
@@ -597,20 +597,24 @@ impl TaggyApp {
                 .background_executor()
                 .spawn(async move { scan_workspace_parallel(&root, &cfg, &cancel) })
                 .await;
-            let lower: Vec<String> = scanned.iter().map(|s| s.rel_path.to_lowercase()).collect();
+            let pos: HashMap<String, usize> = scanned
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.rel_path.clone(), i))
+                .collect();
             let _ = this.update(cx, |app, cx| {
                 if app.scan_epoch != epoch {
                     return;
                 }
                 app.scanning = false;
-                let scanned_arc = Arc::new(scanned);
-                app.path_index = scanned_arc.clone();
-                app.path_index_lower = Arc::new(lower);
+                app.path_index = scanned;
+                app.path_index_pos = pos;
 
                 if app.pending_reconcile_missing {
                     let include_known = app.reconcile_include_known;
                     app.pending_reconcile_missing = false;
                     app.reconcile_include_known = false;
+                    let scanned_arc = Arc::new(app.path_index.clone());
                     app.spawn_background_reconcile(scanned_arc, include_known, cx);
                 } else if !app.is_browse_mode(cx) {
                     app.refresh_items(cx);
@@ -699,15 +703,8 @@ impl TaggyApp {
         };
         let root = ws.root();
         let cfg = ws.config();
-        let mut items = (*self.path_index).clone();
-        let mut lowers = (*self.path_index_lower).clone();
-        let mut pos_by_rel: HashMap<String, usize> = items
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.rel_path.clone(), i))
-            .collect();
-        let mut changed = false;
 
+        let mut to_remove = Vec::new();
         for abs in abs_paths {
             let Ok(rel) = normalize_rel_path(root, abs) else {
                 continue;
@@ -737,7 +734,7 @@ impl TaggyApp {
                     None
                 }
             });
-            match (valid_kind, pos_by_rel.get(&rel).copied()) {
+            match (valid_kind, self.path_index_pos.get(&rel).copied()) {
                 (Some(kind), None) => {
                     #[cfg(unix)]
                     let ino = meta.as_ref().map(|m| {
@@ -746,51 +743,46 @@ impl TaggyApp {
                     });
                     #[cfg(not(unix))]
                     let ino = None;
-                    pos_by_rel.insert(rel.clone(), items.len());
-                    lowers.push(rel.to_lowercase());
-                    items.push(ScannedItem {
+                    let idx = self.path_index.len();
+                    self.path_index_pos.insert(rel.clone(), idx);
+                    self.path_index.push(ScannedItem {
                         rel_path: rel,
                         kind,
                         ino,
                     });
-                    changed = true;
                 }
                 (None, Some(idx)) => {
-                    items[idx].rel_path.clear();
-                    changed = true;
+                    to_remove.push(idx);
                 }
                 _ => {}
             }
         }
+        to_remove.sort_unstable_by(|a, b| b.cmp(a));
+        to_remove.dedup();
+        for idx in to_remove {
+            self.swap_remove_path_index(idx);
+        }
+    }
 
-        if changed {
-            let mut new_items = Vec::with_capacity(items.len());
-            let mut new_lowers = Vec::with_capacity(lowers.len());
-            for (it, lw) in items.into_iter().zip(lowers) {
-                if !it.rel_path.is_empty() {
-                    new_items.push(it);
-                    new_lowers.push(lw);
-                }
-            }
-            self.path_index = Arc::new(new_items);
-            self.path_index_lower = Arc::new(new_lowers);
+    fn swap_remove_path_index(&mut self, idx: usize) {
+        let removed = self.path_index.swap_remove(idx);
+        self.path_index_pos.remove(&removed.rel_path);
+        if let Some(moved) = self.path_index.get(idx) {
+            self.path_index_pos.insert(moved.rel_path.clone(), idx);
         }
     }
 
     pub fn patch_path_index_add(&mut self, rel: String, kind: EntryKind) {
-        if self.path_index.is_empty() || self.path_index.iter().any(|s| s.rel_path == rel) {
+        if self.path_index.is_empty() || self.path_index_pos.contains_key(&rel) {
             return;
         }
-        let mut items = (*self.path_index).clone();
-        let mut lowers = (*self.path_index_lower).clone();
-        lowers.push(rel.to_lowercase());
-        items.push(ScannedItem {
+        let idx = self.path_index.len();
+        self.path_index_pos.insert(rel.clone(), idx);
+        self.path_index.push(ScannedItem {
             rel_path: rel,
             kind,
             ino: None,
         });
-        self.path_index = Arc::new(items);
-        self.path_index_lower = Arc::new(lowers);
     }
 
     pub fn patch_path_index_rename(&mut self, old_rel: &str, new_rel: &str) {
@@ -798,23 +790,18 @@ impl TaggyApp {
             return;
         }
         let old_prefix = format!("{old_rel}/");
-        let mut items = (*self.path_index).clone();
-        let mut lowers = (*self.path_index_lower).clone();
-        let mut changed = false;
-        for (it, lw) in items.iter_mut().zip(lowers.iter_mut()) {
+        let mut updates: Vec<(usize, String, String)> = Vec::new();
+        for (idx, it) in self.path_index.iter().enumerate() {
             if it.rel_path == old_rel {
-                it.rel_path = new_rel.to_string();
-                *lw = it.rel_path.to_lowercase();
-                changed = true;
+                updates.push((idx, it.rel_path.clone(), new_rel.to_string()));
             } else if let Some(suffix) = it.rel_path.strip_prefix(&old_prefix) {
-                it.rel_path = format!("{new_rel}/{suffix}");
-                *lw = it.rel_path.to_lowercase();
-                changed = true;
+                updates.push((idx, it.rel_path.clone(), format!("{new_rel}/{suffix}")));
             }
         }
-        if changed {
-            self.path_index = Arc::new(items);
-            self.path_index_lower = Arc::new(lowers);
+        for (idx, prev, next) in updates {
+            self.path_index_pos.remove(&prev);
+            self.path_index[idx].rel_path = next.clone();
+            self.path_index_pos.insert(next, idx);
         }
     }
 
@@ -823,16 +810,18 @@ impl TaggyApp {
             return;
         }
         let prefix = format!("{rel}/");
-        let mut new_items = Vec::with_capacity(self.path_index.len());
-        let mut new_lowers = Vec::with_capacity(self.path_index_lower.len());
-        for (it, lw) in self.path_index.iter().zip(self.path_index_lower.iter()) {
-            if it.rel_path != rel && !it.rel_path.starts_with(&prefix) {
-                new_items.push(it.clone());
-                new_lowers.push(lw.clone());
-            }
+        let mut to_remove: Vec<usize> = self
+            .path_index
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| {
+                (it.rel_path == rel || it.rel_path.starts_with(&prefix)).then_some(i)
+            })
+            .collect();
+        to_remove.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in to_remove {
+            self.swap_remove_path_index(idx);
         }
-        self.path_index = Arc::new(new_items);
-        self.path_index_lower = Arc::new(new_lowers);
     }
 
     pub fn reload_root_dirs(&mut self) {

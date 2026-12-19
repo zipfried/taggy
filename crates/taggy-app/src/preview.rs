@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Once, mpsc};
+use std::sync::{Mutex, Once, OnceLock, mpsc};
 use std::time::Duration;
 
 use image::GenericImageView;
@@ -32,6 +33,33 @@ pub enum PreviewKind {
 }
 
 static INIT_DECODERS: Once = Once::new();
+static TOOL_CACHE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+
+fn tool_available(name: &'static str) -> bool {
+    let cache = TOOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&ok) = guard.get(name)
+    {
+        return ok;
+    }
+    let found = std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(name);
+            #[cfg(windows)]
+            {
+                candidate.is_file() || dir.join(format!("{name}.exe")).is_file()
+            }
+            #[cfg(not(windows))]
+            {
+                candidate.is_file()
+            }
+        })
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(name, found);
+    }
+    found
+}
 
 /// Register extra pure-Rust image format decoders (JPEG XL via `jxl-oxide`) once.
 pub fn init_decoders() {
@@ -218,7 +246,8 @@ pub fn probe_image_dimensions(abs_path: &Path) -> Option<(u32, u32)> {
         if let Some(dims) = probe_video_meta(abs_path).1 {
             return Some(dims);
         }
-        if let Ok(out) = Command::new("magick")
+        if tool_available("magick")
+            && let Ok(out) = Command::new("magick")
             .args(["identify", "-format", "%w %h"])
             .arg(abs_path)
             .stderr(Stdio::null())
@@ -493,6 +522,7 @@ fn decode_image_with_fallback(
 
 fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
     if ext == "jxl"
+        && tool_available("djxl")
         && Command::new("djxl")
             .arg(abs_path)
             .arg(out_png)
@@ -503,39 +533,42 @@ fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
     {
         return true;
     }
-    if Command::new("magick")
-        .arg(abs_path)
-        .arg(out_png)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return true;
-    }
-    if Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(abs_path)
-        .args(["-frames:v", "1"])
-        .arg(out_png)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if Command::new("sips")
-            .args(["-s", "format", "png"])
+    if tool_available("magick")
+        && Command::new("magick")
             .arg(abs_path)
-            .args(["--out"])
             .arg(out_png)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    if tool_available("ffmpeg")
+        && Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(abs_path)
+            .args(["-frames:v", "1"])
+            .arg(out_png)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if tool_available("sips")
+            && Command::new("sips")
+                .args(["-s", "format", "png"])
+                .arg(abs_path)
+                .args(["--out"])
+                .arg(out_png)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
         {
             return true;
         }
@@ -605,38 +638,18 @@ pub fn ensure_video_thumbnail(
     let _ = std::fs::remove_file(&tmp_jpg);
 
     // Tier 1: ffmpegthumbnailer (fastest, smart seek)
-    let ok_t1 = Command::new("ffmpegthumbnailer")
-        .arg("-i")
-        .arg(abs_path)
-        .arg("-o")
-        .arg(&tmp_jpg)
-        .args(["-s", &max_dim.to_string(), "-q", "8"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok_t1
-        && tmp_jpg
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > 0)
-    {
-        return std::fs::rename(&tmp_jpg, &out_jpg).ok().map(|_| out_jpg);
-    }
-    let _ = std::fs::remove_file(&tmp_jpg);
-
-    // Tier 2: ffmpeg (try -ss 1 first, fall back to -ss 0 for short clips)
-    let vf = format!("scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease");
-    for seek in ["1", "0"] {
-        let ok = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-ss", seek, "-i"])
+    if tool_available("ffmpegthumbnailer") {
+        let ok_t1 = Command::new("ffmpegthumbnailer")
+            .arg("-i")
             .arg(abs_path)
-            .args(["-frames:v", "1", "-vf", &vf, "-q:v", "4", "-y"])
+            .arg("-o")
             .arg(&tmp_jpg)
+            .args(["-s", &max_dim.to_string(), "-q", "8"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        if ok
+        if ok_t1
             && tmp_jpg
                 .metadata()
                 .is_ok_and(|m| m.is_file() && m.len() > 0)
@@ -646,9 +659,35 @@ pub fn ensure_video_thumbnail(
         let _ = std::fs::remove_file(&tmp_jpg);
     }
 
+    // Tier 2: ffmpeg (try -ss 1 first, fall back to -ss 0 for short clips)
+    if tool_available("ffmpeg") {
+        let vf = format!(
+            "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+        );
+        for seek in ["1", "0"] {
+            let ok = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-ss", seek, "-i"])
+                .arg(abs_path)
+                .args(["-frames:v", "1", "-vf", &vf, "-q:v", "4", "-y"])
+                .arg(&tmp_jpg)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok
+                && tmp_jpg
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                return std::fs::rename(&tmp_jpg, &out_jpg).ok().map(|_| out_jpg);
+            }
+            let _ = std::fs::remove_file(&tmp_jpg);
+        }
+    }
+
     // Tier 3: macOS QuickLook
     #[cfg(target_os = "macos")]
-    {
+    if tool_available("qlmanage") {
         let tmp_dir = dir.join(format!("{cache_key}.ql_tmp"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if std::fs::create_dir_all(&tmp_dir).is_ok() {
@@ -680,6 +719,9 @@ pub fn ensure_video_thumbnail(
 }
 
 fn probe_video_meta(abs_path: &Path) -> (Option<f32>, Option<(u32, u32)>) {
+    if !tool_available("ffprobe") {
+        return (None, None);
+    }
     let Ok(out) = Command::new("ffprobe")
         .args([
             "-v",
@@ -792,6 +834,9 @@ impl Drop for AudioPlayer {
 fn spawn_player(path: &Path) -> Option<Child> {
     #[cfg(target_os = "macos")]
     {
+        if !tool_available("afplay") {
+            return None;
+        }
         return Command::new("afplay")
             .arg(path)
             .stdout(Stdio::null())
@@ -811,15 +856,19 @@ fn spawn_player(path: &Path) -> Option<Child> {
         } else {
             &["pw-play", "paplay"]
         };
-        for bin in tools {
-            if let Ok(c) = Command::new(bin)
-                .arg(path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+        for &bin in tools {
+            if tool_available(bin)
+                && let Ok(c) = Command::new(bin)
+                    .arg(path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
             {
                 return Some(c);
             }
+        }
+        if !tool_available("ffplay") {
+            return None;
         }
         Command::new("ffplay")
             .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
@@ -831,12 +880,13 @@ fn spawn_player(path: &Path) -> Option<Child> {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(c) = Command::new("ffplay")
-            .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        if tool_available("ffplay")
+            && let Ok(c) = Command::new("ffplay")
+                .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+                .arg(path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
         {
             return Some(c);
         }
