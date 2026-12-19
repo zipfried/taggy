@@ -19,10 +19,12 @@ const WAVEFORM_BARS: usize = 48;
 const THUMB_MAX_DIM: u32 = 256;
 const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const PREVIEW_IMAGE_MAX_DIM: u32 = 1024;
+const PREVIEW_VIDEO_MAX_DIM: u32 = 640;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewKind {
     Image,
+    Video,
     Audio,
     Text,
     Dir,
@@ -61,6 +63,8 @@ impl PreviewKind {
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "jxl" | "avif" | "heic" | "heif" | "bmp"
             | "ico" | "tif" | "tiff" | "tga" | "qoi" | "pnm" | "ppm" | "pgm" | "pbm" | "hdr"
             | "exr" => Self::Image,
+            "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "wmv" | "flv" | "mts"
+            | "m2ts" | "mpg" | "mpeg" | "ogv" | "3gp" => Self::Video,
             "wav" | "flac" | "mp3" | "ogg" | "m4a" | "aac" => Self::Audio,
             "md" | "txt" | "rs" | "toml" | "json" | "jsonl" | "yaml" | "yml" | "csv" | "log"
             | "nix" | "sh" | "py" | "js" | "ts" | "html" | "css" | "xml" | "ini" | "cfg" => {
@@ -75,6 +79,12 @@ impl PreviewKind {
 pub enum PreviewData {
     Image {
         path: PathBuf,
+        dimensions: Option<(u32, u32)>,
+    },
+    Video {
+        path: PathBuf,
+        poster: Option<PathBuf>,
+        duration_secs: Option<f32>,
         dimensions: Option<(u32, u32)>,
     },
     Text {
@@ -149,6 +159,33 @@ pub fn load_preview_in_workspace(
             };
             PreviewData::Image {
                 path: display_path,
+                dimensions,
+            }
+        }
+        PreviewKind::Video => {
+            let meta = std::fs::symlink_metadata(abs_path).ok();
+            let (len, mtime) = meta
+                .as_ref()
+                .map(|m| {
+                    let mt = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    (m.len(), mt)
+                })
+                .unwrap_or((0, 0));
+            let poster = workspace_root.and_then(|root| {
+                let hash = fnv1a_64(rel_path);
+                let key = format!("vpv_{hash}_{len}_{mtime}");
+                ensure_video_thumbnail(root, abs_path, &key, PREVIEW_VIDEO_MAX_DIM)
+            });
+            let (duration_secs, dimensions) = probe_video_meta(abs_path);
+            PreviewData::Video {
+                path: abs_path.to_path_buf(),
+                poster,
+                duration_secs,
                 dimensions,
             }
         }
@@ -520,6 +557,140 @@ fn ensure_scaled_image(
     Some(out)
 }
 
+/// Generate (or reuse cached) video poster thumbnail under `.taggy/local/thumbs/<cache_key>.jpg|png`.
+pub fn ensure_video_thumbnail(
+    workspace_root: &Path,
+    abs_path: &Path,
+    cache_key: &str,
+    max_dim: u32,
+) -> Option<PathBuf> {
+    let dir = thumbs_dir(workspace_root);
+    let out_jpg = dir.join(format!("{cache_key}.jpg"));
+    if out_jpg.is_file() {
+        return Some(out_jpg);
+    }
+    let out_png = dir.join(format!("{cache_key}.png"));
+    if out_png.is_file() {
+        return Some(out_png);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+
+    let tmp_jpg = dir.join(format!("{cache_key}.tmp.jpg"));
+    let _ = std::fs::remove_file(&tmp_jpg);
+
+    // Tier 1: ffmpegthumbnailer (fastest, smart seek)
+    let ok_t1 = Command::new("ffmpegthumbnailer")
+        .arg("-i")
+        .arg(abs_path)
+        .arg("-o")
+        .arg(&tmp_jpg)
+        .args(["-s", &max_dim.to_string(), "-q", "8"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok_t1
+        && tmp_jpg
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return std::fs::rename(&tmp_jpg, &out_jpg).ok().map(|_| out_jpg);
+    }
+    let _ = std::fs::remove_file(&tmp_jpg);
+
+    // Tier 2: ffmpeg (try -ss 1 first, fall back to -ss 0 for short clips)
+    let vf = format!("scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease");
+    for seek in ["1", "0"] {
+        let ok = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-ss", seek, "-i"])
+            .arg(abs_path)
+            .args(["-frames:v", "1", "-vf", &vf, "-q:v", "4", "-y"])
+            .arg(&tmp_jpg)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok
+            && tmp_jpg
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            return std::fs::rename(&tmp_jpg, &out_jpg).ok().map(|_| out_jpg);
+        }
+        let _ = std::fs::remove_file(&tmp_jpg);
+    }
+
+    // Tier 3: macOS QuickLook
+    #[cfg(target_os = "macos")]
+    {
+        let tmp_dir = dir.join(format!("{cache_key}.ql_tmp"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if std::fs::create_dir_all(&tmp_dir).is_ok() {
+            let ok = Command::new("qlmanage")
+                .args(["-t", "-s", &max_dim.to_string(), "-o"])
+                .arg(&tmp_dir)
+                .arg(abs_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok
+                && let Ok(rd) = std::fs::read_dir(&tmp_dir)
+                && let Some(generated) = rd
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .find(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            {
+                let res = std::fs::rename(&generated, &out_png).ok().map(|_| out_png);
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                if res.is_some() {
+                    return res;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    None
+}
+
+fn probe_video_meta(abs_path: &Path) -> (Option<f32>, Option<(u32, u32)>) {
+    let Ok(out) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height:format=duration",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(abs_path)
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut duration: Option<f32> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("width=") {
+            width = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("height=") {
+            height = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("duration=") {
+            duration = v.trim().parse().ok();
+        }
+    }
+    let dims = width.zip(height);
+    (duration, dims)
+}
+
 pub fn format_duration(secs: f32) -> String {
     let s = secs.max(0.0).round() as u32;
     let m = s / 60;
@@ -742,6 +913,21 @@ mod tests {
                 _ => panic!("expected image preview for jxl"),
             }
         }
+    }
+
+    #[test]
+    fn classifies_video_and_reuses_cached_poster() {
+        for name in ["a.mp4", "b.MKV", "c.mov", "d.webm", "e.avi"] {
+            assert_eq!(PreviewKind::classify(name, false), PreviewKind::Video, "{name}");
+        }
+        let dir = tempdir().unwrap();
+        let td = thumbs_dir(dir.path());
+        std::fs::create_dir_all(&td).unwrap();
+        let cached = td.join("vid_key.jpg");
+        std::fs::write(&cached, b"cached-jpg").unwrap();
+        let fake_vid = dir.path().join("clip.mp4");
+        let hit = ensure_video_thumbnail(dir.path(), &fake_vid, "vid_key", 256).unwrap();
+        assert_eq!(hit, cached);
     }
 
     #[test]

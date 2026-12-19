@@ -123,6 +123,80 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .child(format!("{w}×{h}")),
                                     )
                                 }),
+                            PreviewData::Video {
+                                path,
+                                poster,
+                                duration_secs,
+                                dimensions,
+                            } => {
+                                let open_path = path.clone();
+                                let has_poster = poster.is_some();
+                                let meta_text = match (duration_secs, dimensions) {
+                                    (Some(d), Some((w, h))) => {
+                                        Some(format!("{} · {w}×{h}", format_duration(d)))
+                                    }
+                                    (Some(d), None) => Some(format_duration(d)),
+                                    (None, Some((w, h))) => Some(format!("{w}×{h}")),
+                                    (None, None) => None,
+                                };
+                                body.child(
+                                    div()
+                                        .id("btn-video-open")
+                                        .relative()
+                                        .w_full()
+                                        .h(px(160.0))
+                                        .rounded(px(3.0))
+                                        .bg(c(BG_BASE))
+                                        .border_1()
+                                        .border_color(c(BORDER))
+                                        .overflow_hidden()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when_some(poster, |el, p| {
+                                            el.child(
+                                                img(p).size_full().object_fit(ObjectFit::Contain),
+                                            )
+                                        })
+                                        .when(!has_poster, |el| {
+                                            el.child(
+                                                Icon::new(IconName::Play)
+                                                    .with_size(Size::Large)
+                                                    .text_color(c(TEXT_MUTED)),
+                                            )
+                                        })
+                                        .when(has_poster, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .right(px(6.0))
+                                                    .bottom(px(6.0))
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(11.0))
+                                                    .bg(gpui_kit::rgba(0x000000aa))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        Icon::new(IconName::Play)
+                                                            .with_size(Size::XSmall)
+                                                            .text_color(c(TEXT_PRIMARY)),
+                                                    ),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(err) = open::that(&open_path) {
+                                                this.status_flash = Some(err.to_string());
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .when_some(meta_text, |el, m| {
+                                    el.child(div().text_xs().text_color(c(TEXT_MUTED)).child(m))
+                                })
+                            }
                             PreviewData::Text { snippet, truncated } => body.child(
                                 div()
                                     .w_full()
