@@ -23,7 +23,7 @@ pub use hlc::{Hlc, HlcClock};
 pub use id::{DeviceId, EntryId, OpId, TagId};
 pub use oplog::{DeleteTagMode, EntryKind, EntryStatus, Op, OpKind};
 pub use os_id::OsFileId;
-pub use query::{DirScope, QuerySpec, SortOrder, Term};
+pub use query::{DirScope, ImageOrientation, QuerySpec, RangeFilter, SortOrder, Term};
 pub use reconciler::{
     ComputedFingerprint, MissingReconcileInput, ReconcilePlan, ReconcileReport, VerifyReport,
     compute_entry_fingerprints, plan_reconcile_missing,

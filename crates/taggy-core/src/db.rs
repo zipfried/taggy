@@ -97,6 +97,14 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
     byte_offset INTEGER NOT NULL DEFAULT 0,
     last_hlc    TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS local_media_meta (
+    rel_path TEXT PRIMARY KEY,
+    size     INTEGER NOT NULL,
+    mtime_ms INTEGER NOT NULL,
+    width    INTEGER,
+    height   INTEGER
+);
 "#;
 
 pub fn open_db(path: &Path) -> Result<Connection> {

@@ -1876,7 +1876,63 @@ impl Workspace {
         }
         Ok(map)
     }
+
+    /// Load cached local image dimensions (`rel_path -> (size, mtime_ms, dims)`).
+    pub fn load_media_dims_cache(&self) -> Result<MediaDimsCache> {
+        let mut map = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path, size, mtime_ms, width, height FROM local_media_meta")?;
+        let rows = stmt.query_map([], |r| {
+            let rel: String = r.get(0)?;
+            let sz: i64 = r.get(1)?;
+            let mt: i64 = r.get(2)?;
+            let w: Option<i64> = r.get(3)?;
+            let h: Option<i64> = r.get(4)?;
+            let dims = match (w, h) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+                _ => None,
+            };
+            Ok((rel, (sz.max(0) as u64, mt, dims)))
+        })?;
+        for row in rows {
+            let (rel, val) = row?;
+            map.insert(rel, val);
+        }
+        Ok(map)
+    }
+
+    /// Batch upsert probed image dimensions into the local-only cache table.
+    pub fn upsert_media_dims(&mut self, rows: &[MediaDimsRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO local_media_meta (rel_path, size, mtime_ms, width, height)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(rel_path) DO UPDATE SET
+                     size = excluded.size,
+                     mtime_ms = excluded.mtime_ms,
+                     width = excluded.width,
+                     height = excluded.height",
+            )?;
+            for (rel, sz, mt, dims) in rows {
+                let (w, h) = match dims {
+                    Some((w, h)) => (Some(*w as i64), Some(*h as i64)),
+                    None => (None, None),
+                };
+                stmt.execute(params![rel, *sz as i64, *mt, w, h])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
+
+pub type MediaDimsCache = HashMap<String, (u64, i64, Option<(u32, u32)>)>;
+pub type MediaDimsRow = (String, u64, i64, Option<(u32, u32)>);
 
 pub(crate) fn path_prefix_bounds(dir: &str) -> (String, String) {
     (format!("{dir}/"), format!("{dir}0"))
