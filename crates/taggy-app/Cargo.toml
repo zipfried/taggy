@@ -4,5 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+directories = "6"
 gpui-kit = "1.0.0"
+open = "5"
+serde = { version = "1", features = ["derive"] }
 taggy-core = { path = "../taggy-core" }
+toml = "0.8"
+trash = "5"
+
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
+tempfile = "3"
