@@ -219,12 +219,13 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                                     .audio_player
                                                                     .is_playing(&play_path)
                                                                 {
-                                                                    this.audio_player.stop();
+                                                                    this.stop_audio(cx);
                                                                 } else {
-                                                                    this.audio_player
-                                                                        .play(&play_path);
+                                                                    this.play_audio(
+                                                                        play_path.clone(),
+                                                                        cx,
+                                                                    );
                                                                 }
-                                                                cx.notify();
                                                             },
                                                         )),
                                                 )

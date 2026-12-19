@@ -88,6 +88,7 @@ pub struct TaggyApp {
     watcher_epoch: usize,
     scan_epoch: usize,
     search_epoch: usize,
+    play_epoch: usize,
 }
 
 impl TaggyApp {
@@ -204,6 +205,7 @@ impl TaggyApp {
             watcher_epoch: 0,
             scan_epoch: 0,
             search_epoch: 0,
+            play_epoch: 0,
         };
 
         if let Some(path) = initial_path {
@@ -263,6 +265,7 @@ impl TaggyApp {
         self.preview_data = None;
         self.thumb_paths.clear();
         self.pending_thumbs.clear();
+        self.play_epoch += 1;
         self.audio_player.stop();
     }
 
@@ -1192,21 +1195,47 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub fn play_audio(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.play_epoch += 1;
+        let epoch = self.play_epoch;
+        if let Some(done_rx) = self.audio_player.play(&path) {
+            cx.spawn(async move |this, cx| {
+                let _ = done_rx.recv().await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.play_epoch == epoch {
+                        app.audio_player.clear_finished(&path);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn stop_audio(&mut self, cx: &mut Context<Self>) {
+        self.play_epoch += 1;
+        self.audio_player.stop();
+        cx.notify();
+    }
+
     pub fn toggle_auto_audition(&mut self, cx: &mut Context<Self>) {
         self.auto_audition = !self.auto_audition;
         if !self.auto_audition {
-            self.audio_player.stop();
+            self.stop_audio(cx);
         } else if let Some(PreviewData::Audio { ref path, .. }) = self.preview_data {
             let p = path.clone();
-            self.audio_player.play(&p);
+            self.play_audio(p, cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.focused_item().cloned() else {
             self.preview_rel_path = None;
             self.preview_data = None;
+            self.play_epoch += 1;
             self.audio_player.stop();
             return;
         };
@@ -1219,8 +1248,9 @@ impl TaggyApp {
 
         if self.auto_audition {
             if kind == PreviewKind::Audio && item.status == EntryStatus::Present {
-                self.audio_player.play(&abs);
+                self.play_audio(abs.clone(), cx);
             } else {
+                self.play_epoch += 1;
                 self.audio_player.stop();
             }
         }

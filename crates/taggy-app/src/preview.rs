@@ -2,11 +2,13 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use image::GenericImageView;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -130,60 +132,152 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
 
     let mut bar_peaks = vec![0.0_f32; WAVEFORM_BARS];
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
-    let mut raw_samples: Vec<f32> = Vec::new();
     let mut total_frames: u64 = 0;
-    const MAX_COLLECTED: usize = 480_000;
 
-    while let Ok(packet) = format.next_packet() {
-        if packet.track_id() != track_id {
-            continue;
+    const SEEK_THRESHOLD_FRAMES: u64 = 1_500_000; // ~30s at 48kHz
+    const MAX_PACKETS: usize = 4_096;
+
+    if let Some(expected_frames) = n_frames_hint
+        && expected_frames > SEEK_THRESHOLD_FRAMES
+    {
+        // Fast seek-sampling for long audio files: probe 48 evenly spaced positions.
+        for (b, bar) in bar_peaks.iter_mut().enumerate() {
+            let ts = ((expected_frames as f64) * (b as f64 + 0.5) / (WAVEFORM_BARS as f64)) as u64;
+            if format
+                .seek(SeekMode::Coarse, SeekTo::TimeStamp { ts, track_id })
+                .is_err()
+            {
+                continue;
+            }
+            decoder.reset();
+            let mut local_peak = 0.0_f32;
+            for _ in 0..2 {
+                let Ok(packet) = format.next_packet() else {
+                    break;
+                };
+                if packet.track_id() != track_id {
+                    continue;
+                }
+                let Ok(decoded) = decoder.decode(&packet) else {
+                    continue;
+                };
+                let spec = *decoded.spec();
+                let ch = spec.channels.count().max(1);
+                let sb = sample_buf.get_or_insert_with(|| {
+                    SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+                });
+                if sb.capacity() < decoded.frames() * ch {
+                    *sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                }
+                sb.copy_interleaved_ref(decoded);
+                let data = sb.samples();
+                let mut i = 0;
+                while i < data.len() {
+                    let v = data[i].abs();
+                    if v > local_peak {
+                        local_peak = v;
+                    }
+                    i += ch;
+                }
+            }
+            *bar = local_peak;
         }
-        let Ok(decoded) = decoder.decode(&packet) else {
-            continue;
-        };
-        let frames = decoded.frames() as u64;
-        total_frames += frames;
-        let spec = *decoded.spec();
-        let ch = spec.channels.count().max(1);
-        let sb = sample_buf
-            .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
-        if sb.capacity() < decoded.frames() * ch {
-            *sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        }
-        sb.copy_interleaved_ref(decoded);
-        let data = sb.samples();
-        if raw_samples.len() < MAX_COLLECTED {
-            let step = (data.len() / ch).max(1);
-            let stride = if raw_samples.len() + step > MAX_COLLECTED {
-                ((step / 4).max(1)) * ch
-            } else {
-                ch
+        total_frames = expected_frames;
+    } else if let Some(expected_frames) = n_frames_hint.filter(|&f| f > 0) {
+        // Streaming bucketed decode directly into the 48 waveform bars.
+        let mut packets = 0usize;
+        while packets < MAX_PACKETS {
+            let Ok(packet) = format.next_packet() else {
+                break;
             };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            packets += 1;
+            let Ok(decoded) = decoder.decode(&packet) else {
+                continue;
+            };
+            let frames = decoded.frames() as u64;
+            let bar_idx = (((total_frames + frames / 2) as f64 / expected_frames as f64)
+                * WAVEFORM_BARS as f64) as usize;
+            let bar_idx = bar_idx.min(WAVEFORM_BARS - 1);
+            total_frames += frames;
+
+            let spec = *decoded.spec();
+            let ch = spec.channels.count().max(1);
+            let sb = sample_buf
+                .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+            if sb.capacity() < decoded.frames() * ch {
+                *sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            }
+            sb.copy_interleaved_ref(decoded);
+            let data = sb.samples();
+            let mut local_peak = 0.0_f32;
             let mut i = 0;
-            while i < data.len() && raw_samples.len() < MAX_COLLECTED {
-                raw_samples.push(data[i].abs());
-                i += stride;
+            while i < data.len() {
+                let v = data[i].abs();
+                if v > local_peak {
+                    local_peak = v;
+                }
+                i += ch;
+            }
+            if local_peak > bar_peaks[bar_idx] {
+                bar_peaks[bar_idx] = local_peak;
+            }
+        }
+    } else {
+        // Unknown total length: collect per-packet peaks up to MAX_PACKETS and resample.
+        let mut packet_peaks: Vec<f32> = Vec::new();
+        while packet_peaks.len() < MAX_PACKETS {
+            let Ok(packet) = format.next_packet() else {
+                break;
+            };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            let Ok(decoded) = decoder.decode(&packet) else {
+                continue;
+            };
+            total_frames += decoded.frames() as u64;
+            let spec = *decoded.spec();
+            let ch = spec.channels.count().max(1);
+            let sb = sample_buf
+                .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+            if sb.capacity() < decoded.frames() * ch {
+                *sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            }
+            sb.copy_interleaved_ref(decoded);
+            let data = sb.samples();
+            let mut local_peak = 0.0_f32;
+            let mut i = 0;
+            while i < data.len() {
+                let v = data[i].abs();
+                if v > local_peak {
+                    local_peak = v;
+                }
+                i += ch;
+            }
+            packet_peaks.push(local_peak);
+        }
+        if !packet_peaks.is_empty() {
+            let bucket = (packet_peaks.len() as f32 / WAVEFORM_BARS as f32).max(1.0);
+            for (b, peak) in bar_peaks.iter_mut().enumerate() {
+                let start = (b as f32 * bucket) as usize;
+                let end = (((b + 1) as f32 * bucket) as usize).min(packet_peaks.len());
+                if start < end {
+                    *peak = packet_peaks[start..end]
+                        .iter()
+                        .copied()
+                        .fold(0.0_f32, f32::max);
+                }
             }
         }
     }
 
-    if !raw_samples.is_empty() {
-        let bucket = (raw_samples.len() as f32 / WAVEFORM_BARS as f32).max(1.0);
-        for (b, peak) in bar_peaks.iter_mut().enumerate() {
-            let start = (b as f32 * bucket) as usize;
-            let end = (((b + 1) as f32 * bucket) as usize).min(raw_samples.len());
-            if start < end {
-                *peak = raw_samples[start..end]
-                    .iter()
-                    .copied()
-                    .fold(0.0_f32, f32::max);
-            }
-        }
-        let max_peak = bar_peaks.iter().copied().fold(0.0_f32, f32::max);
-        if max_peak > 0.0001 {
-            for p in &mut bar_peaks {
-                *p = (*p / max_peak).clamp(0.05, 1.0);
-            }
+    let max_peak = bar_peaks.iter().copied().fold(0.0_f32, f32::max);
+    if max_peak > 0.0001 {
+        for p in &mut bar_peaks {
+            *p = (*p / max_peak).clamp(0.05, 1.0);
         }
     }
 
@@ -229,44 +323,60 @@ pub fn format_duration(secs: f32) -> String {
 
 /// Lightweight cross-platform non-blocking audio audition player using system playback tools
 /// (avoids native C audio library build requirements like ALSA/pkg-config).
+/// Spawns a waiter thread only while audio is actively playing, emitting completion on an
+/// `async_channel::Receiver<()>` so the UI resets Play/Pause automatically with zero idle polling.
 #[derive(Default)]
 pub struct AudioPlayer {
-    child: Option<Child>,
+    stop_tx: Option<mpsc::Sender<()>>,
     playing_path: Option<PathBuf>,
 }
 
 impl AudioPlayer {
-    pub fn play(&mut self, path: &Path) -> bool {
+    pub fn play(&mut self, path: &Path) -> Option<async_channel::Receiver<()>> {
         self.stop();
-        let child = spawn_player(path);
-        if let Some(c) = child {
-            self.child = Some(c);
-            self.playing_path = Some(path.to_path_buf());
-            true
-        } else {
-            false
-        }
+        let mut child = spawn_player(path)?;
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+        self.stop_tx = Some(stop_tx);
+        self.playing_path = Some(path.to_path_buf());
+
+        std::thread::spawn(move || {
+            loop {
+                match stop_rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !matches!(child.try_wait(), Ok(None)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = done_tx.send_blocking(());
+        });
+
+        Some(done_rx)
     }
 
     pub fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
         }
         self.playing_path = None;
     }
 
-    pub fn is_playing(&mut self, path: &Path) -> bool {
-        if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
-                Ok(None) => return self.playing_path.as_deref() == Some(path),
-                _ => {
-                    self.child = None;
-                    self.playing_path = None;
-                }
-            }
+    pub fn clear_finished(&mut self, path: &Path) {
+        if self.playing_path.as_deref() == Some(path) {
+            self.stop_tx = None;
+            self.playing_path = None;
         }
-        false
+    }
+
+    pub fn is_playing(&self, path: &Path) -> bool {
+        self.stop_tx.is_some() && self.playing_path.as_deref() == Some(path)
     }
 }
 
@@ -288,7 +398,17 @@ fn spawn_player(path: &Path) -> Option<Child> {
     }
     #[cfg(target_os = "linux")]
     {
-        for bin in ["pw-play", "paplay", "aplay"] {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_lowercase)
+            .unwrap_or_default();
+        let tools: &[&str] = if ext == "wav" {
+            &["pw-play", "paplay", "aplay"]
+        } else {
+            &["pw-play", "paplay"]
+        };
+        for bin in tools {
             if let Ok(c) = Command::new(bin)
                 .arg(path)
                 .stdout(Stdio::null())
@@ -306,7 +426,38 @@ fn spawn_player(path: &Path) -> Option<Child> {
             .spawn()
             .ok()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(c) = Command::new("ffplay")
+            .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            return Some(c);
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_lowercase)
+            .unwrap_or_default();
+        if ext == "wav" {
+            let escaped = path.display().to_string().replace('\'', "''");
+            return Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()"),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok();
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = path;
         None
