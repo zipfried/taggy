@@ -608,3 +608,130 @@ fn tag_groups_organize_collapse_reorder_and_delete_safely(cx: &mut TestAppContex
         assert!(app.tags.iter().any(|t| t.id == t_a && t.parent_id.is_none()));
     });
 }
+
+#[gpui_kit::test]
+fn quick_jump_matches_collapsed_child_tags_and_skips_groups(cx: &mut TestAppContext) {
+    use crate::state::QuickJumpItem;
+
+    let dir = tempdir().unwrap();
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+
+    let kick_id = app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let grp = app.create_group(None, "Acoustic", cx).unwrap();
+        let ws = app.workspace.as_mut().unwrap();
+        let drums = ws.create_tag(Some(grp), "drums", None).unwrap();
+        let kick = ws.create_tag(Some(drums), "kick", None).unwrap();
+        app.expanded_tags.remove(&drums);
+        app.refresh_all(cx);
+        kick
+    });
+
+    app.read_with(cx, |app, _| {
+        let hits = app.filtered_quick_jump("kick");
+        assert!(hits.iter().any(|it| matches!(it, QuickJumpItem::Tag(id) if *id == kick_id)));
+        let group_hits = app.filtered_quick_jump("acoustic");
+        assert!(group_hits.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn media_cache_invalidates_when_image_file_changes(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let img_path = dir.path().join("photo.png");
+    image::RgbImage::new(64, 32).save(&img_path).unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    let query_paths = |vcx: &mut gpui_kit::VisualTestContext, q: &str| -> Vec<String> {
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.search_input
+                    .update(cx, |s, cx| s.set_value(q, window, cx));
+                app.refresh_items(cx);
+            });
+        });
+        vcx.read(|cx| {
+            app.read(cx)
+                .items
+                .iter()
+                .map(|i| i.rel_path.clone())
+                .collect()
+        })
+    };
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| app.init_current_dir(cx));
+    });
+
+    assert_eq!(query_paths(vcx, "orientation:landscape"), vec!["photo.png"]);
+    assert_eq!(query_paths(vcx, "res:>=64x32"), vec!["photo.png"]);
+
+    // Overwrite file with a different-sized portrait image (different byte size + dimensions).
+    let mut portrait = image::RgbImage::new(16, 48);
+    for (x, y, px) in portrait.enumerate_pixels_mut() {
+        *px = image::Rgb([(x * 13) as u8, (y * 5) as u8, ((x + y) * 7) as u8]);
+    }
+    portrait.save(&img_path).unwrap();
+
+    assert!(query_paths(vcx, "orientation:landscape").is_empty());
+    assert!(query_paths(vcx, "res:>=64x32").is_empty());
+    assert_eq!(query_paths(vcx, "orientation:portrait"), vec!["photo.png"]);
+}
+
+#[gpui_kit::test]
+fn moving_group_across_parents_and_promoting_parent_preserves_child_group(cx: &mut TestAppContext) {
+    use crate::model::SidebarTagNode;
+
+    let dir = tempdir().unwrap();
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+
+    let (drums, grp, kick, synth) = app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        let drums = ws.create_tag(None, "drums", None).unwrap();
+        let grp = ws.create_group(Some(drums), "Acoustic").unwrap();
+        let kick = ws.create_tag(Some(grp), "kick", None).unwrap();
+        let synth = ws.create_tag(None, "synth", None).unwrap();
+        app.expanded_tags.insert(drums);
+        app.expanded_tags.insert(synth);
+        app.refresh_all(cx);
+        (drums, grp, kick, synth)
+    });
+
+    // Move group Acoustic from drums -> synth
+    app.update(cx, |app, cx| {
+        app.move_tag(grp, Some(synth), cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.tag_paths.get(&kick).map(String::as_str), Some("synth/kick"));
+        let drums_has_children = app.tag_tree.iter().find_map(|n| match n {
+            SidebarTagNode::Tag { row, .. } if row.tag_id == drums => Some(row.has_children),
+            _ => None,
+        });
+        assert_eq!(drums_has_children, Some(false));
+        let synth_has_grp = app.tag_tree.iter().find_map(|n| match n {
+            SidebarTagNode::Tag { row, children } if row.tag_id == synth => Some(
+                children
+                    .iter()
+                    .any(|c| matches!(c, SidebarTagNode::Group { group_id, .. } if *group_id == grp)),
+            ),
+            _ => None,
+        });
+        assert_eq!(synth_has_grp, Some(true));
+    });
+
+    // Deleting synth with PromoteChildren preserves group Acoustic and its member kick at root
+    app.update(cx, |app, cx| {
+        app.delete_tag(synth, taggy_core::DeleteTagMode::PromoteChildren, cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert!(app.tags.iter().any(|t| t.id == grp && t.is_group && t.parent_id.is_none()));
+        assert_eq!(app.tag_paths.get(&kick).map(String::as_str), Some("kick"));
+    });
+}
