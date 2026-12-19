@@ -143,6 +143,11 @@ impl Workspace {
             _ => {}
         }
 
+        if let Some(r) = tok.strip_prefix("-=").or_else(|| tok.strip_prefix("=-")) {
+            if !r.is_empty() {
+                return self.resolve_tag_term(r, true, true);
+            }
+        }
         let (negated, rest) = if let Some(r) = tok.strip_prefix('-') {
             (true, r)
         } else {
@@ -150,8 +155,6 @@ impl Workspace {
         };
         let (direct, rest) = if let Some(r) = rest.strip_prefix('=') {
             (true, r)
-        } else if negated && let Some(r) = tok.strip_prefix("=-") {
-            return self.resolve_tag_term(r, true, true);
         } else {
             (false, rest)
         };
@@ -456,10 +459,18 @@ mod tests {
         let direct = paths("=drums");
         assert_eq!(direct, vec!["drums", "drums/misc.wav"]);
 
-        // Exclusion
+        // Exclusion (subtree and direct-only both -= and =-)
         assert_eq!(
             paths("drums -wip"),
             vec!["drums", "drums/misc.wav", "drums/snare_01.wav"]
+        );
+        assert_eq!(
+            paths("drums -=drums"),
+            vec!["drums/kick_01.wav", "drums/snare_01.wav"]
+        );
+        assert_eq!(
+            paths("drums =-drums"),
+            vec!["drums/kick_01.wav", "drums/snare_01.wav"]
         );
 
         // OR

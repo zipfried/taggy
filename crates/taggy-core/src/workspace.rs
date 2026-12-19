@@ -10,13 +10,15 @@ use crate::db::{
     is_ancestor_or_self, open_db, rebuild_tag_closure, upsert_fts_entry,
 };
 use crate::error::{Result, TaggyError};
+use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
 use crate::hlc::{Hlc, HlcClock};
 use crate::id::{DeviceId, EntryId, OpId, TagId};
 use crate::oplog::{
     DeleteTagMode, EntryKind, EntryStatus, Op, OpKind, append_ops, has_pending_oplog_changes,
     read_all_ops, replay_ops_into_db,
 };
-use crate::path::{normalize_rel_str, split_tag_path, validate_tag_name};
+use crate::os_id::OsFileId;
+use crate::path::{join_rel_path, normalize_rel_str, split_tag_path, validate_tag_name};
 use crate::workspace_fs::{
     index_db_path, init_workspace, load_or_init_device_id, load_workspace_config,
 };
@@ -605,7 +607,7 @@ impl Workspace {
     /// - Promotes an unmanaged entry to managed and emits `UpsertEntry` before `TagEntry`.
     pub fn tag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
         self.get_tag(tag_id)?;
-        let (kind, rel_path, managed, size, mtime_ms, quick_hash, content_hash, dir_sig): (
+        let (kind, rel_path, managed, size, mtime_ms, mut quick_hash, mut content_hash, mut dir_sig): (
             String,
             String,
             i64,
@@ -651,17 +653,45 @@ impl Workspace {
             return Ok(());
         }
 
+        let entry_kind = EntryKind::parse(&kind);
+        let mut os_file_id: Option<OsFileId> = None;
         let mut ops = Vec::new();
         if managed == 0 {
+            let abs = join_rel_path(&self.root, &rel_path);
+            if abs.exists() {
+                os_file_id = OsFileId::from_path(&abs).ok();
+                match entry_kind {
+                    EntryKind::File => {
+                        let actual_size = size.map(|v| v as u64).or_else(|| {
+                            std::fs::metadata(&abs).ok().map(|m| m.len())
+                        });
+                        if quick_hash.is_none() {
+                            quick_hash = compute_quick_hash(&abs).ok();
+                        }
+                        if content_hash.is_none()
+                            && actual_size.is_some_and(|s| s <= self.config.eager_hash_max_bytes)
+                        {
+                            content_hash = compute_full_hash(&abs).ok();
+                        }
+                    }
+                    EntryKind::Dir => {
+                        if dir_sig.is_none() {
+                            dir_sig = DirSignature::from_dir(&abs)
+                                .ok()
+                                .and_then(|s| s.to_json().ok());
+                        }
+                    }
+                }
+            }
             ops.push(self.make_op(OpKind::UpsertEntry {
                 entry_id,
-                entry_kind: EntryKind::parse(&kind),
+                entry_kind,
                 rel_path,
                 size: size.map(|v| v as u64),
                 mtime_ms,
-                quick_hash,
-                content_hash,
-                dir_sig,
+                quick_hash: quick_hash.clone(),
+                content_hash: content_hash.clone(),
+                dir_sig: dir_sig.clone(),
             }));
         }
 
@@ -694,9 +724,33 @@ impl Workspace {
         let tx = self.conn.transaction()?;
         if managed == 0 {
             tx.execute(
-                "UPDATE entries SET managed = 1, updated_hlc = ?1 WHERE id = ?2",
-                params![tag_hlc, entry_id.to_string()],
+                "UPDATE entries
+                 SET managed = 1,
+                     quick_hash = COALESCE(?1, quick_hash),
+                     content_hash = COALESCE(?2, content_hash),
+                     dir_sig = COALESCE(?3, dir_sig),
+                     updated_hlc = ?4
+                 WHERE id = ?5",
+                params![
+                    quick_hash,
+                    content_hash,
+                    dir_sig,
+                    tag_hlc,
+                    entry_id.to_string()
+                ],
             )?;
+            if let Some(fid) = os_file_id {
+                let now_ms = crate::hlc::current_wall_ms() as i64;
+                tx.execute(
+                    "DELETE FROM local_file_ids WHERE volume_id = ?1 AND file_id = ?2",
+                    params![fid.volume_id, fid.file_id],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO local_file_ids (entry_id, volume_id, file_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![entry_id.to_string(), fid.volume_id, fid.file_id, now_ms],
+                )?;
+            }
         }
         tx.execute(
             "INSERT OR REPLACE INTO entry_tags (entry_id, tag_id, updated_hlc) VALUES (?1, ?2, ?3)",
