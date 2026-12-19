@@ -1,0 +1,902 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::config::WorkspaceConfig;
+use crate::db::{
+    canonicalize_all_entry_tags, canonicalize_entry_tags, insert_closure_for_new_tag,
+    is_ancestor_or_self, open_db, rebuild_tag_closure, upsert_fts_entry,
+};
+use crate::error::{Result, TaggyError};
+use crate::hlc::{Hlc, HlcClock};
+use crate::id::{DeviceId, EntryId, OpId, TagId};
+use crate::oplog::{
+    DeleteTagMode, EntryKind, EntryStatus, Op, OpKind, append_ops, has_pending_oplog_changes,
+    read_all_ops, replay_ops_into_db,
+};
+use crate::path::{normalize_rel_str, split_tag_path, validate_tag_name};
+use crate::workspace_fs::{
+    index_db_path, init_workspace, load_or_init_device_id, load_workspace_config,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRecord {
+    pub id: TagId,
+    pub parent_id: Option<TagId>,
+    pub name: String,
+    pub color: Option<String>,
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TagCounts {
+    /// Total entries tagged with this tag OR any descendant tag.
+    pub subtree: usize,
+    /// Entries whose explicit antichain tag set directly contains this tag (unrefined).
+    pub direct: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryRecord {
+    pub id: EntryId,
+    pub kind: EntryKind,
+    pub rel_path: String,
+    pub managed: bool,
+    pub size: Option<u64>,
+    pub mtime_ms: Option<i64>,
+    pub status: EntryStatus,
+    pub explicit_tags: Vec<TagId>,
+}
+
+pub struct Workspace {
+    pub(crate) root: PathBuf,
+    pub(crate) config: WorkspaceConfig,
+    pub(crate) device_id: DeviceId,
+    pub(crate) clock: HlcClock,
+    pub(crate) conn: Connection,
+}
+
+impl Workspace {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().canonicalize().map_err(|_| {
+            TaggyError::NotAWorkspace(root.as_ref().to_path_buf())
+        })?;
+        let config = load_workspace_config(&root)?;
+        let device_id = load_or_init_device_id(&root)?;
+        let conn = open_db(&index_db_path(&root))?;
+        let clock = HlcClock::new(device_id);
+        let mut ws = Self {
+            root,
+            config,
+            device_id,
+            clock,
+            conn,
+        };
+        ws.seed_clock_from_db()?;
+        ws.sync_oplogs_if_needed()?;
+        Ok(ws)
+    }
+
+    pub fn init_and_open(root: impl AsRef<Path>) -> Result<Self> {
+        init_workspace(root.as_ref())?;
+        Self::open(root)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn config(&self) -> &WorkspaceConfig {
+        &self.config
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    fn seed_clock_from_db(&mut self) -> Result<()> {
+        let max_hlc: Option<String> = self
+            .conn
+            .query_row("SELECT MAX(last_hlc) FROM sync_cursors", [], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if let Some(s) = max_hlc
+            && let Ok(h) = Hlc::from_str(&s)
+        {
+            self.clock.observe(&h);
+        }
+        Ok(())
+    }
+
+    pub fn sync_oplogs_if_needed(&mut self) -> Result<bool> {
+        if !has_pending_oplog_changes(&self.root, &self.conn)? {
+            return Ok(false);
+        }
+        self.replay_oplogs()?;
+        Ok(true)
+    }
+
+    pub fn replay_oplogs(&mut self) -> Result<()> {
+        let (ops, sizes) = read_all_ops(&self.root)?;
+        replay_ops_into_db(&mut self.conn, &mut self.clock, &ops, &sizes)?;
+        Ok(())
+    }
+
+    pub(crate) fn make_op(&mut self, kind: OpKind) -> Op {
+        Op {
+            hlc: self.clock.now(),
+            op_id: OpId::new_v7(),
+            kind,
+        }
+    }
+
+    pub(crate) fn persist_ops_and_cursor(&self, ops: &[Op]) -> Result<()> {
+        append_ops(&self.root, self.device_id, ops)?;
+        let oplog_path = crate::workspace_fs::oplog_file_path(&self.root, self.device_id);
+        let size = std::fs::metadata(&oplog_path)?.len();
+        let last_hlc = ops.last().map(|o| o.hlc.to_string()).unwrap_or_default();
+        self.conn.execute(
+            "INSERT INTO sync_cursors (device_id, byte_offset, last_hlc)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET byte_offset = excluded.byte_offset, last_hlc = excluded.last_hlc",
+            params![self.device_id.to_string(), size as i64, last_hlc],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Tag CRUD & Hierarchy
+    // -------------------------------------------------------------------------
+
+    pub fn list_tags(&self) -> Result<Vec<TagRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id, name, color, sort_order
+             FROM tags
+             WHERE deleted = 0
+             ORDER BY sort_order ASC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id_s: String = r.get(0)?;
+            let parent_s: Option<String> = r.get(1)?;
+            Ok(TagRecord {
+                id: TagId::from_str(&id_s).unwrap(),
+                parent_id: parent_s.map(|s| TagId::from_str(&s).unwrap()),
+                name: r.get(2)?,
+                color: r.get(3)?,
+                sort_order: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_tag(&self, tag_id: TagId) -> Result<TagRecord> {
+        self.conn
+            .query_row(
+                "SELECT id, parent_id, name, color, sort_order
+                 FROM tags WHERE id = ?1 AND deleted = 0",
+                params![tag_id.to_string()],
+                |r| {
+                    let id_s: String = r.get(0)?;
+                    let parent_s: Option<String> = r.get(1)?;
+                    Ok(TagRecord {
+                        id: TagId::from_str(&id_s).unwrap(),
+                        parent_id: parent_s.map(|s| TagId::from_str(&s).unwrap()),
+                        name: r.get(2)?,
+                        color: r.get(3)?,
+                        sort_order: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(TaggyError::TagNotFound(tag_id))
+    }
+
+    pub fn create_tag(
+        &mut self,
+        parent_id: Option<TagId>,
+        name: &str,
+        color: Option<String>,
+    ) -> Result<TagId> {
+        let name = validate_tag_name(name)?;
+        if let Some(pid) = parent_id {
+            self.get_tag(pid)?;
+        }
+        self.ensure_no_sibling_collision(parent_id, &name, None)?;
+
+        let tag_id = TagId::new_v7();
+        let op = self.make_op(OpKind::CreateTag {
+            tag_id,
+            parent_id,
+            name: name.clone(),
+            color: color.clone(),
+        });
+        let hlc_s = op.hlc.to_string();
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO tags (id, parent_id, name, color, deleted, name_hlc, parent_hlc, color_hlc, updated_hlc)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, ?5, ?5)",
+            params![
+                tag_id.to_string(),
+                parent_id.map(|p| p.to_string()),
+                name,
+                color,
+                hlc_s,
+            ],
+        )?;
+        insert_closure_for_new_tag(&tx, tag_id, parent_id)?;
+        tx.commit()?;
+        self.persist_ops_and_cursor(&[op])?;
+        Ok(tag_id)
+    }
+
+    /// Resolve a full tag path (e.g. `"foo/bar/baz"`) matching case-insensitively.
+    pub fn resolve_tag_path(&self, path: &str) -> Result<Option<TagId>> {
+        let segments = split_tag_path(path)?;
+        let mut parent: Option<TagId> = None;
+        for seg in segments {
+            let found: Option<String> = match parent {
+                None => self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM tags WHERE parent_id IS NULL AND name = ?1 COLLATE NOCASE AND deleted = 0",
+                        params![seg],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                Some(pid) => self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM tags WHERE parent_id = ?1 AND name = ?2 COLLATE NOCASE AND deleted = 0",
+                        params![pid.to_string(), seg],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+            };
+            let Some(id_s) = found else {
+                return Ok(None);
+            };
+            parent = Some(TagId::from_str(&id_s).unwrap());
+        }
+        Ok(parent)
+    }
+
+    /// Resolve all tag IDs whose leaf name matches `name` (case-insensitive).
+    pub fn find_tags_by_leaf_name(&self, name: &str) -> Result<Vec<TagId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM tags WHERE name = ?1 COLLATE NOCASE AND deleted = 0 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![name], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(TagId::from_str(&row?).unwrap());
+        }
+        Ok(out)
+    }
+
+    /// Ensure a tag path like `"foo/bar/baz"` exists, creating any missing segments.
+    pub fn ensure_tag_path(&mut self, path: &str) -> Result<TagId> {
+        let segments = split_tag_path(path)?;
+        let mut parent: Option<TagId> = None;
+        for seg in segments {
+            let existing: Option<String> = match parent {
+                None => self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM tags WHERE parent_id IS NULL AND name = ?1 COLLATE NOCASE AND deleted = 0",
+                        params![seg],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                Some(pid) => self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM tags WHERE parent_id = ?1 AND name = ?2 COLLATE NOCASE AND deleted = 0",
+                        params![pid.to_string(), seg],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+            };
+            parent = Some(match existing {
+                Some(id_s) => TagId::from_str(&id_s).unwrap(),
+                None => self.create_tag(parent, &seg, None)?,
+            });
+        }
+        Ok(parent.unwrap())
+    }
+
+    /// Return the full canonical path `"foo/bar/baz"` for a tag ID.
+    pub fn tag_full_path(&self, tag_id: TagId) -> Result<String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.name
+             FROM tag_closure tc
+             JOIN tags t ON t.id = tc.ancestor_id
+             WHERE tc.descendant_id = ?1 AND t.deleted = 0
+             ORDER BY tc.depth DESC",
+        )?;
+        let parts: Vec<String> = stmt
+            .query_map(params![tag_id.to_string()], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            return Err(TaggyError::TagNotFound(tag_id));
+        }
+        Ok(parts.join("/"))
+    }
+
+    pub fn rename_tag(&mut self, tag_id: TagId, new_name: &str) -> Result<()> {
+        let current = self.get_tag(tag_id)?;
+        let name = validate_tag_name(new_name)?;
+        self.ensure_no_sibling_collision(current.parent_id, &name, Some(tag_id))?;
+
+        let op = self.make_op(OpKind::RenameTag {
+            tag_id,
+            name: name.clone(),
+        });
+        let hlc_s = op.hlc.to_string();
+        self.conn.execute(
+            "UPDATE tags SET name = ?1, name_hlc = ?2, updated_hlc = ?2 WHERE id = ?3",
+            params![name, hlc_s, tag_id.to_string()],
+        )?;
+        self.persist_ops_and_cursor(&[op])?;
+        Ok(())
+    }
+
+    pub fn recolor_tag(&mut self, tag_id: TagId, color: Option<String>) -> Result<()> {
+        self.get_tag(tag_id)?;
+        let op = self.make_op(OpKind::RecolorTag {
+            tag_id,
+            color: color.clone(),
+        });
+        let hlc_s = op.hlc.to_string();
+        self.conn.execute(
+            "UPDATE tags SET color = ?1, color_hlc = ?2, updated_hlc = ?2 WHERE id = ?3",
+            params![color, hlc_s, tag_id.to_string()],
+        )?;
+        self.persist_ops_and_cursor(&[op])?;
+        Ok(())
+    }
+
+    pub fn move_tag(&mut self, tag_id: TagId, new_parent_id: Option<TagId>) -> Result<()> {
+        let current = self.get_tag(tag_id)?;
+        if let Some(pid) = new_parent_id {
+            self.get_tag(pid)?;
+            if is_ancestor_or_self(&self.conn, tag_id, pid)? {
+                return Err(TaggyError::CycleDetected);
+            }
+        }
+        if current.parent_id == new_parent_id {
+            return Ok(());
+        }
+        self.ensure_no_sibling_collision(new_parent_id, &current.name, Some(tag_id))?;
+
+        let op = self.make_op(OpKind::MoveTag {
+            tag_id,
+            new_parent_id,
+        });
+        let hlc_s = op.hlc.to_string();
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE tags SET parent_id = ?1, parent_hlc = ?2, updated_hlc = ?2 WHERE id = ?3",
+            params![
+                new_parent_id.map(|p| p.to_string()),
+                hlc_s,
+                tag_id.to_string()
+            ],
+        )?;
+        rebuild_tag_closure(&tx)?;
+        canonicalize_all_entry_tags(&tx)?;
+        tx.commit()?;
+        self.persist_ops_and_cursor(&[op])?;
+        Ok(())
+    }
+
+    pub fn delete_tag(&mut self, tag_id: TagId, mode: DeleteTagMode) -> Result<()> {
+        let current = self.get_tag(tag_id)?;
+        let op = self.make_op(OpKind::DeleteTag { tag_id, mode });
+        let hlc_s = op.hlc.to_string();
+
+        let tx = self.conn.transaction()?;
+        match mode {
+            DeleteTagMode::PromoteChildren => {
+                // Collect children and detect sibling name conflicts under the promoted parent.
+                let mut stmt = tx.prepare(
+                    "SELECT id, name FROM tags WHERE parent_id = ?1 AND deleted = 0",
+                )?;
+                let children: Vec<(String, String)> = stmt
+                    .query_map(params![tag_id.to_string()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                for (cid, cname) in children {
+                    let cid_t = TagId::from_str(&cid).unwrap();
+                    if Self::has_sibling_collision_tx(&tx, current.parent_id, &cname, Some(cid_t))? {
+                        return Err(TaggyError::DuplicateTagName(cname));
+                    }
+                    tx.execute(
+                        "UPDATE tags SET parent_id = ?1, parent_hlc = ?2, updated_hlc = ?2 WHERE id = ?3",
+                        params![current.parent_id.map(|p| p.to_string()), hlc_s, cid],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE tags SET deleted = 1, updated_hlc = ?1 WHERE id = ?2",
+                    params![hlc_s, tag_id.to_string()],
+                )?;
+                tx.execute(
+                    "DELETE FROM entry_tags WHERE tag_id = ?1",
+                    params![tag_id.to_string()],
+                )?;
+            }
+            DeleteTagMode::Cascade => {
+                let mut stmt = tx.prepare(
+                    "SELECT descendant_id FROM tag_closure WHERE ancestor_id = ?1",
+                )?;
+                let subtree: Vec<String> = stmt
+                    .query_map(params![tag_id.to_string()], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for id in subtree {
+                    tx.execute(
+                        "UPDATE tags SET deleted = 1, updated_hlc = ?1 WHERE id = ?2",
+                        params![hlc_s, id],
+                    )?;
+                    tx.execute("DELETE FROM entry_tags WHERE tag_id = ?1", params![id])?;
+                }
+            }
+        }
+        rebuild_tag_closure(&tx)?;
+        tx.commit()?;
+        self.persist_ops_and_cursor(&[op])?;
+        Ok(())
+    }
+
+    pub fn tag_counts(&self) -> Result<HashMap<TagId, TagCounts>> {
+        let mut counts: HashMap<TagId, TagCounts> = HashMap::new();
+        for tag in self.list_tags()? {
+            counts.insert(tag.id, TagCounts::default());
+        }
+
+        // Direct (unrefined) counts
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT et.tag_id, COUNT(DISTINCT et.entry_id)
+                 FROM entry_tags et
+                 JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
+                 GROUP BY et.tag_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (tid_s, c) = row?;
+                if let Ok(tid) = TagId::from_str(&tid_s) {
+                    counts.entry(tid).or_default().direct = c.max(0) as usize;
+                }
+            }
+        }
+
+        // Subtree counts (using closure table)
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT tc.ancestor_id, COUNT(DISTINCT et.entry_id)
+                 FROM tag_closure tc
+                 JOIN entry_tags et ON et.tag_id = tc.descendant_id
+                 JOIN tags t ON t.id = tc.ancestor_id AND t.deleted = 0
+                 GROUP BY tc.ancestor_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (tid_s, c) = row?;
+                if let Ok(tid) = TagId::from_str(&tid_s) {
+                    counts.entry(tid).or_default().subtree = c.max(0) as usize;
+                }
+            }
+        }
+
+        Ok(counts)
+    }
+
+    fn ensure_no_sibling_collision(
+        &self,
+        parent_id: Option<TagId>,
+        name: &str,
+        exclude: Option<TagId>,
+    ) -> Result<()> {
+        let exclude_s = exclude.map(|e| e.to_string()).unwrap_or_default();
+        let exists: bool = match parent_id {
+            None => self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tags
+                    WHERE parent_id IS NULL AND name = ?1 COLLATE NOCASE AND deleted = 0 AND id != ?2
+                )",
+                params![name, exclude_s],
+                |r| r.get(0),
+            )?,
+            Some(pid) => self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tags
+                    WHERE parent_id = ?1 AND name = ?2 COLLATE NOCASE AND deleted = 0 AND id != ?3
+                )",
+                params![pid.to_string(), name, exclude_s],
+                |r| r.get(0),
+            )?,
+        };
+        if exists {
+            Err(TaggyError::DuplicateTagName(name.to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn has_sibling_collision_tx(
+        tx: &rusqlite::Transaction<'_>,
+        parent_id: Option<TagId>,
+        name: &str,
+        exclude: Option<TagId>,
+    ) -> Result<bool> {
+        let exclude_s = exclude.map(|e| e.to_string()).unwrap_or_default();
+        let exists: bool = match parent_id {
+            None => tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tags
+                    WHERE parent_id IS NULL AND name = ?1 COLLATE NOCASE AND deleted = 0 AND id != ?2
+                )",
+                params![name, exclude_s],
+                |r| r.get(0),
+            )?,
+            Some(pid) => tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tags
+                    WHERE parent_id = ?1 AND name = ?2 COLLATE NOCASE AND deleted = 0 AND id != ?3
+                )",
+                params![pid.to_string(), name, exclude_s],
+                |r| r.get(0),
+            )?,
+        };
+        Ok(exists)
+    }
+
+    // -------------------------------------------------------------------------
+    // Entries & Canonical Antichain Tagging
+    // -------------------------------------------------------------------------
+
+    /// Ensure an entry row exists for a relative path on disk (unmanaged if new).
+    pub fn ensure_entry_for_path(
+        &mut self,
+        rel_path: &str,
+        kind: EntryKind,
+        size: Option<u64>,
+        mtime_ms: Option<i64>,
+    ) -> Result<EntryId> {
+        let norm = normalize_rel_str(rel_path)?;
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM entries WHERE rel_path = ?1 AND status = 'present'",
+                params![norm],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id_s) = existing {
+            return Ok(EntryId::from_str(&id_s).unwrap());
+        }
+        let id = EntryId::new_v7();
+        let hlc_s = self.clock.now().to_string();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO entries (id, kind, rel_path, managed, size, mtime_ms, status, created_hlc, updated_hlc)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, 'present', ?6, ?6)",
+            params![id.to_string(), kind.as_str(), norm, size.map(|v| v as i64), mtime_ms, hlc_s],
+        )?;
+        upsert_fts_entry(&tx, &id.to_string(), &norm)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Tag an entry using Canonical Antichain semantics:
+    /// - If the entry already has `tag_id` or any descendant of `tag_id`, this is a no-op.
+    /// - Otherwise, removes any existing strict ancestors of `tag_id` and inserts `tag_id`.
+    /// - Promotes an unmanaged entry to managed and emits `UpsertEntry` before `TagEntry`.
+    pub fn tag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
+        self.get_tag(tag_id)?;
+        let (kind, rel_path, managed, size, mtime_ms, quick_hash, content_hash, dir_sig): (
+            String,
+            String,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = self
+            .conn
+            .query_row(
+                "SELECT kind, rel_path, managed, size, mtime_ms, quick_hash, content_hash, dir_sig
+                 FROM entries WHERE id = ?1",
+                params![entry_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(TaggyError::EntryNotFound(entry_id))?;
+
+        // Check if entry already holds tag_id or any descendant (no-op to avoid downgrading).
+        let covered: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM entry_tags et
+                JOIN tag_closure tc ON tc.descendant_id = et.tag_id
+                WHERE et.entry_id = ?1 AND tc.ancestor_id = ?2
+            )",
+            params![entry_id.to_string(), tag_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if covered {
+            return Ok(());
+        }
+
+        let mut ops = Vec::new();
+        if managed == 0 {
+            ops.push(self.make_op(OpKind::UpsertEntry {
+                entry_id,
+                entry_kind: EntryKind::parse(&kind),
+                rel_path,
+                size: size.map(|v| v as u64),
+                mtime_ms,
+                quick_hash,
+                content_hash,
+                dir_sig,
+            }));
+        }
+
+        // Collect strict ancestors currently held explicitly so oplog records their removal cleanly.
+        let ancestors_to_remove: Vec<TagId> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT et.tag_id
+                 FROM entry_tags et
+                 JOIN tag_closure tc ON tc.ancestor_id = et.tag_id
+                 WHERE et.entry_id = ?1 AND tc.descendant_id = ?2 AND tc.depth > 0",
+            )?;
+            let rows = stmt.query_map(
+                params![entry_id.to_string(), tag_id.to_string()],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.filter_map(|r| r.ok())
+                .filter_map(|s| TagId::from_str(&s).ok())
+                .collect()
+        };
+        for anc in &ancestors_to_remove {
+            ops.push(self.make_op(OpKind::UntagEntry {
+                entry_id,
+                tag_id: *anc,
+            }));
+        }
+        let tag_op = self.make_op(OpKind::TagEntry { entry_id, tag_id });
+        let tag_hlc = tag_op.hlc.to_string();
+        ops.push(tag_op);
+
+        let tx = self.conn.transaction()?;
+        if managed == 0 {
+            tx.execute(
+                "UPDATE entries SET managed = 1, updated_hlc = ?1 WHERE id = ?2",
+                params![tag_hlc, entry_id.to_string()],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO entry_tags (entry_id, tag_id, updated_hlc) VALUES (?1, ?2, ?3)",
+            params![entry_id.to_string(), tag_id.to_string(), tag_hlc],
+        )?;
+        canonicalize_entry_tags(&tx, &entry_id.to_string())?;
+        tx.commit()?;
+
+        self.persist_ops_and_cursor(&ops)?;
+        Ok(())
+    }
+
+    pub fn untag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
+        let op = self.make_op(OpKind::UntagEntry { entry_id, tag_id });
+        self.conn.execute(
+            "DELETE FROM entry_tags WHERE entry_id = ?1 AND tag_id = ?2",
+            params![entry_id.to_string(), tag_id.to_string()],
+        )?;
+        self.persist_ops_and_cursor(&[op])?;
+        Ok(())
+    }
+
+    /// Replace an explicit child tag on an entry with its parent tag (if it has one).
+    pub fn promote_entry_tag_to_parent(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
+        let tag = self.get_tag(tag_id)?;
+        let untag_op = self.make_op(OpKind::UntagEntry { entry_id, tag_id });
+        let mut ops = vec![untag_op];
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM entry_tags WHERE entry_id = ?1 AND tag_id = ?2",
+            params![entry_id.to_string(), tag_id.to_string()],
+        )?;
+        tx.commit()?;
+
+        if let Some(parent_id) = tag.parent_id {
+            // Check if parent is already covered by another descendant on this entry.
+            let covered: bool = self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM entry_tags et
+                    JOIN tag_closure tc ON tc.descendant_id = et.tag_id
+                    WHERE et.entry_id = ?1 AND tc.ancestor_id = ?2
+                )",
+                params![entry_id.to_string(), parent_id.to_string()],
+                |r| r.get(0),
+            )?;
+            if !covered {
+                let retag_op = self.make_op(OpKind::TagEntry {
+                    entry_id,
+                    tag_id: parent_id,
+                });
+                let hlc_s = retag_op.hlc.to_string();
+                let tx = self.conn.transaction()?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO entry_tags (entry_id, tag_id, updated_hlc) VALUES (?1, ?2, ?3)",
+                    params![entry_id.to_string(), parent_id.to_string(), hlc_s],
+                )?;
+                canonicalize_entry_tags(&tx, &entry_id.to_string())?;
+                tx.commit()?;
+                ops.push(retag_op);
+            }
+        }
+        self.persist_ops_and_cursor(&ops)?;
+        Ok(())
+    }
+
+    pub fn entry_explicit_tags(&self, entry_id: EntryId) -> Result<Vec<TagId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT et.tag_id
+             FROM entry_tags et
+             JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
+             WHERE et.entry_id = ?1
+             ORDER BY t.name COLLATE NOCASE ASC, et.tag_id ASC",
+        )?;
+        let rows = stmt.query_map(params![entry_id.to_string()], |r| r.get::<_, String>(0))?;
+        Ok(rows
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|s| TagId::from_str(&s).unwrap())
+            .collect())
+    }
+
+    /// Return all explicit tags plus all implied ancestor tags.
+    pub fn entry_effective_tags(&self, entry_id: EntryId) -> Result<HashSet<TagId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT tc.ancestor_id
+             FROM entry_tags et
+             JOIN tag_closure tc ON tc.descendant_id = et.tag_id
+             JOIN tags t ON t.id = tc.ancestor_id AND t.deleted = 0
+             WHERE et.entry_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![entry_id.to_string()], |r| r.get::<_, String>(0))?;
+        Ok(rows
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|s| TagId::from_str(&s).unwrap())
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn multi_root_and_cross_level_duplicate_names() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let foo = ws.create_tag(None, "foo", None).unwrap();
+        let bar = ws.create_tag(None, "bar", None).unwrap();
+        let foo_bar = ws.create_tag(Some(foo), "bar", None).unwrap();
+        let bar_foo = ws.create_tag(Some(bar), "foo", None).unwrap();
+
+        assert_ne!(foo_bar, bar_foo);
+        assert_eq!(ws.tag_full_path(foo_bar).unwrap(), "foo/bar");
+        assert_eq!(ws.tag_full_path(bar_foo).unwrap(), "bar/foo");
+        assert_eq!(ws.resolve_tag_path("foo/bar").unwrap(), Some(foo_bar));
+        assert_eq!(ws.resolve_tag_path("bar/foo").unwrap(), Some(bar_foo));
+        assert!(matches!(
+            ws.create_tag(None, "FOO", None),
+            Err(TaggyError::DuplicateTagName(_))
+        ));
+    }
+
+    #[test]
+    fn antichain_semantics_and_promote_to_parent() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let foo = ws.ensure_tag_path("foo").unwrap();
+        let bar = ws.ensure_tag_path("foo/bar").unwrap();
+        let e = ws
+            .ensure_entry_for_path("a.wav", EntryKind::File, Some(100), None)
+            .unwrap();
+
+        // Tag foo -> [foo]
+        ws.tag_entry(e, foo).unwrap();
+        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![foo]);
+
+        // Tag foo/bar -> replaces foo with foo/bar
+        ws.tag_entry(e, bar).unwrap();
+        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![bar]);
+        assert!(ws.entry_effective_tags(e).unwrap().contains(&foo));
+        assert!(ws.entry_effective_tags(e).unwrap().contains(&bar));
+
+        // Tag foo again -> no-op (never downgrades)
+        ws.tag_entry(e, foo).unwrap();
+        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![bar]);
+
+        // Counts: foo has subtree=1, direct=0; bar has subtree=1, direct=1
+        let counts = ws.tag_counts().unwrap();
+        assert_eq!(counts[&foo], TagCounts { subtree: 1, direct: 0 });
+        assert_eq!(counts[&bar], TagCounts { subtree: 1, direct: 1 });
+
+        // Promote back to parent -> [foo]
+        ws.promote_entry_tag_to_parent(e, bar).unwrap();
+        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![foo]);
+        let counts = ws.tag_counts().unwrap();
+        assert_eq!(counts[&foo], TagCounts { subtree: 1, direct: 1 });
+        assert_eq!(counts[&bar], TagCounts { subtree: 0, direct: 0 });
+    }
+
+    #[test]
+    fn move_tag_rejects_cycles_and_recanonicalizes() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let a = ws.ensure_tag_path("a").unwrap();
+        let a1 = ws.ensure_tag_path("a/1").unwrap();
+        let b = ws.ensure_tag_path("b").unwrap();
+
+        assert!(matches!(ws.move_tag(a, Some(a1)), Err(TaggyError::CycleDetected)));
+
+        let e = ws
+            .ensure_entry_for_path("track.wav", EntryKind::File, Some(50), None)
+            .unwrap();
+        ws.tag_entry(e, a).unwrap();
+        ws.tag_entry(e, b).unwrap();
+        assert_eq!(ws.entry_explicit_tags(e).unwrap().len(), 2);
+
+        // Moving b under a must drop explicit a from e
+        ws.move_tag(b, Some(a)).unwrap();
+        assert_eq!(ws.entry_explicit_tags(e).unwrap(), vec![b]);
+        assert_eq!(ws.tag_full_path(b).unwrap(), "a/b");
+    }
+
+    #[test]
+    fn folder_tags_do_not_inherit_to_children() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let stem = ws.ensure_tag_path("stem").unwrap();
+        let d = ws
+            .ensure_entry_for_path("vocals", EntryKind::Dir, None, None)
+            .unwrap();
+        let f = ws
+            .ensure_entry_for_path("vocals/lead.wav", EntryKind::File, Some(10), None)
+            .unwrap();
+
+        ws.tag_entry(d, stem).unwrap();
+        assert_eq!(ws.entry_explicit_tags(d).unwrap(), vec![stem]);
+        assert!(ws.entry_explicit_tags(f).unwrap().is_empty());
+        assert!(ws.entry_effective_tags(f).unwrap().is_empty());
+    }
+}
