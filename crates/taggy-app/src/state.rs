@@ -84,6 +84,7 @@ pub struct TaggyApp {
     pub auto_audition: bool,
     pub modal: ModalKind,
     pub modal_cursor: usize,
+    pub modal_cursor_moved: bool,
 
     pub focus_handle: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
@@ -140,6 +141,7 @@ impl TaggyApp {
                 match event {
                     InputEvent::Change => {
                         this.modal_cursor = 0;
+                        this.modal_cursor_moved = false;
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
@@ -205,6 +207,7 @@ impl TaggyApp {
             auto_audition: false,
             modal: ModalKind::None,
             modal_cursor: 0,
+            modal_cursor_moved: false,
 
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
@@ -1686,6 +1689,7 @@ impl TaggyApp {
     ) {
         self.modal = kind;
         self.modal_cursor = 0;
+        self.modal_cursor_moved = false;
         let val = initial.to_string();
         self.modal_input.update(cx, |s, cx| {
             s.set_value(val, window, cx);
@@ -1700,6 +1704,106 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub fn quick_tag_candidates(&self, raw: &str) -> Vec<QuickTagCandidate> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_lowercase();
+        let mut out: Vec<String> = self
+            .tag_paths
+            .values()
+            .filter(|fp| lower.is_empty() || fp.to_lowercase().contains(&lower))
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.to_lowercase());
+        out.truncate(12);
+        let exact = !trimmed.is_empty()
+            && self
+                .tag_paths
+                .values()
+                .any(|fp| fp.eq_ignore_ascii_case(trimmed));
+        let mut candidates: Vec<QuickTagCandidate> =
+            out.into_iter().map(QuickTagCandidate::Existing).collect();
+        if !trimmed.is_empty() && !exact {
+            candidates.push(QuickTagCandidate::CreateNew(trimmed.to_string()));
+        }
+        candidates
+    }
+
+    pub fn modal_item_count(&self, cx: &App) -> usize {
+        let query = self.modal_input.read(cx).value().to_string();
+        match &self.modal {
+            ModalKind::QuickTag => self.quick_tag_candidates(&query).len(),
+            ModalKind::CommandPalette => self.filtered_commands(query.trim()).len(),
+            ModalKind::QuickJump => self.filtered_quick_jump(query.trim()).len(),
+            _ => 0,
+        }
+    }
+
+    pub fn move_modal_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.modal_item_count(cx);
+        if count == 0 {
+            self.modal_cursor = 0;
+            return;
+        }
+        let next = (self.modal_cursor as isize + delta).rem_euclid(count as isize) as usize;
+        self.modal_cursor = next;
+        self.modal_cursor_moved = true;
+        cx.notify();
+    }
+
+    pub fn autocomplete_quick_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal != ModalKind::QuickTag {
+            return;
+        }
+        let query = self.modal_input.read(cx).value().to_string();
+        let candidates = self.quick_tag_candidates(&query);
+        if let Some(cand) = candidates.get(self.modal_cursor) {
+            let text = cand.text().to_string();
+            self.modal_input.update(cx, |s, cx| {
+                s.set_value(text, window, cx);
+            });
+            self.modal_cursor = 0;
+            self.modal_cursor_moved = false;
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_quick_item(
+        &mut self,
+        item: QuickJumpItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_modal(window, cx);
+        match item {
+            QuickJumpItem::Path(rel_path) => {
+                let parent = taggy_core::path::rel_parent(&rel_path).map(ToString::to_string);
+                self.active_dir = parent;
+                self.filter_chips.clear();
+                self.special_terms.clear();
+                self.search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.cancel_pending_thumbs();
+                self.refresh_items_cx(cx);
+                self.sync_watcher_dirs();
+                if let Some(idx) = self.items.iter().position(|i| i.rel_path == rel_path) {
+                    let key = ItemKey::from_browse(&self.items[idx]);
+                    self.selected_keys.clear();
+                    self.selected_keys.insert(key);
+                    self.focused_index = Some(idx);
+                    self.anchor_index = Some(idx);
+                    let offset = usize::from(self.active_dir.is_some() && self.is_browse_mode(cx));
+                    self.list_scroll
+                        .scroll_to_item(idx + offset, gpui_kit::ScrollStrategy::Center);
+                    self.refresh_preview(cx);
+                }
+            }
+            QuickJumpItem::Tag(tid) => {
+                self.set_tag_filter(tid, false, false, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn submit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.modal_input.read(cx).value().to_string();
         let trimmed = text.trim().to_string();
@@ -1708,7 +1812,14 @@ impl TaggyApp {
         match kind {
             ModalKind::None => (),
             ModalKind::QuickTag => {
-                if !trimmed.is_empty() {
+                let candidates = self.quick_tag_candidates(&trimmed);
+                if let Some(cand) = candidates
+                    .get(self.modal_cursor)
+                    .or_else(|| candidates.first())
+                {
+                    let target = cand.text().to_string();
+                    self.apply_quick_tag_text(&target, cx);
+                } else if !trimmed.is_empty() {
                     self.apply_quick_tag_text(&trimmed, cx);
                 }
                 self.close_modal(window, cx);
@@ -1726,33 +1837,7 @@ impl TaggyApp {
             ModalKind::QuickJump => {
                 let items = self.filtered_quick_jump(&trimmed);
                 if let Some(item) = items.get(self.modal_cursor).or_else(|| items.first()) {
-                    let item = item.clone();
-                    self.close_modal(window, cx);
-                    match item {
-                        QuickJumpItem::Path(rel_path) => {
-                            let parent = taggy_core::path::rel_parent(&rel_path)
-                                .map(ToString::to_string);
-                            self.active_dir = parent;
-                            self.filter_chips.clear();
-                            self.special_terms.clear();
-                            self.refresh_items_cx(cx);
-                            self.sync_watcher_dirs();
-                            if let Some(idx) =
-                                self.items.iter().position(|i| i.rel_path == rel_path)
-                            {
-                                let key = ItemKey::from_browse(&self.items[idx]);
-                                self.selected_keys.clear();
-                                self.selected_keys.insert(key);
-                                self.focused_index = Some(idx);
-                                self.list_scroll
-                                    .scroll_to_item(idx, gpui_kit::ScrollStrategy::Center);
-                            }
-                        }
-                        QuickJumpItem::Tag(tid) => {
-                            self.set_tag_filter(tid, false, false, cx);
-                        }
-                    }
-                    cx.notify();
+                    self.jump_to_quick_item(item.clone(), window, cx);
                 } else {
                     self.close_modal(window, cx);
                 }
@@ -2113,6 +2198,20 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
         label: "Compact Snapshot",
     },
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickTagCandidate {
+    Existing(String),
+    CreateNew(String),
+}
+
+impl QuickTagCandidate {
+    pub fn text(&self) -> &str {
+        match self {
+            QuickTagCandidate::Existing(s) | QuickTagCandidate::CreateNew(s) => s,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum QuickJumpItem {

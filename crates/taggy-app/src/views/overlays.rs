@@ -1,12 +1,12 @@
+use gpui_kit::component::Sizable;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Sizable};
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 use crate::model::ModalKind;
-use crate::state::{QuickJumpItem, TaggyApp};
+use crate::state::{QuickJumpItem, QuickTagCandidate, TaggyApp};
 use crate::theme::{
     ACCENT, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, c,
@@ -25,13 +25,7 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
     let body = match modal.clone() {
         ModalKind::None => return None,
         ModalKind::QuickTag => {
-            let matching_tags: Vec<_> = app
-                .tag_rows
-                .iter()
-                .filter(|r| trimmed.is_empty() || r.full_path.to_lowercase().contains(&trimmed))
-                .take(12)
-                .cloned()
-                .collect();
+            let candidates = app.quick_tag_candidates(&query);
             let focused_tags: Vec<_> = app
                 .focused_item()
                 .and_then(|e| {
@@ -51,7 +45,7 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             div()
                 .flex()
                 .flex_col()
-                .when(!matching_tags.is_empty(), |el| {
+                .when(!candidates.is_empty(), |el| {
                     el.child(
                         div()
                             .flex()
@@ -59,8 +53,12 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                             .max_h(px(260.0))
                             .border_t_1()
                             .border_color(c(BORDER))
-                            .children(matching_tags.into_iter().enumerate().map(|(i, row)| {
-                                let fp = row.full_path.clone();
+                            .children(candidates.into_iter().enumerate().map(|(i, cand)| {
+                                let target = cand.text().to_string();
+                                let (label, is_create) = match cand {
+                                    QuickTagCandidate::Existing(s) => (s, false),
+                                    QuickTagCandidate::CreateNew(s) => (format!("+ {s}"), true),
+                                };
                                 div()
                                     .id(SharedString::from(format!("qt-item-{i}")))
                                     .flex()
@@ -75,10 +73,10 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                                     })
                                     .hover(|s| s.bg(c(BG_HOVER)))
                                     .text_xs()
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .child(row.full_path)
+                                    .text_color(c(if is_create { ACCENT } else { TEXT_PRIMARY }))
+                                    .child(label)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.apply_quick_tag_text(&fp, cx);
+                                        this.apply_quick_tag_text(&target, cx);
                                         this.close_modal(window, cx);
                                     }))
                             })),
@@ -201,33 +199,7 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                         })
                         .child(div().flex_1().truncate().text_color(c(TEXT_PRIMARY)).child(label))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_modal(window, cx);
-                            match &item {
-                                QuickJumpItem::Path(rel_path) => {
-                                    let parent = taggy_core::path::rel_parent(rel_path)
-                                        .map(ToString::to_string);
-                                    this.active_dir = parent;
-                                    this.filter_chips.clear();
-                                    this.special_terms.clear();
-                                    this.refresh_items_cx(cx);
-                                    if let Some(idx) =
-                                        this.items.iter().position(|it| &it.rel_path == rel_path)
-                                    {
-                                        let key = crate::model::ItemKey::from_browse(
-                                            &this.items[idx],
-                                        );
-                                        this.selected_keys.clear();
-                                        this.selected_keys.insert(key);
-                                        this.focused_index = Some(idx);
-                                        this.list_scroll
-                                            .scroll_to_item(idx, gpui_kit::ScrollStrategy::Center);
-                                    }
-                                }
-                                QuickJumpItem::Tag(tid) => {
-                                    this.set_tag_filter(*tid, false, false, cx);
-                                }
-                            }
-                            cx.notify();
+                            this.jump_to_quick_item(item.clone(), window, cx);
                         }))
                 }))
                 .into_any_element()
@@ -248,6 +220,36 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             .justify_center()
             .pt(px(80.0))
             .bg(gpui_kit::rgba(0x00000066))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let ks = &ev.keystroke;
+                match ks.key.as_str() {
+                    "escape" => {
+                        this.close_modal(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        this.move_modal_cursor(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        this.move_modal_cursor(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "p" if ks.modifiers.control => {
+                        this.move_modal_cursor(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "n" if ks.modifiers.control => {
+                        this.move_modal_cursor(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "tab" if this.modal == ModalKind::QuickTag => {
+                        this.autocomplete_quick_tag(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_modal(window, cx);
             }))
