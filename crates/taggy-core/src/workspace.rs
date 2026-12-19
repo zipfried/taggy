@@ -6,8 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::config::WorkspaceConfig;
 use crate::db::{
-    canonicalize_all_entry_tags, canonicalize_entry_tags, insert_closure_for_new_tag,
-    is_ancestor_or_self, open_db, rebuild_tag_closure, upsert_fts_entry,
+    canonicalize_all_entry_tags, canonicalize_entry_tags, delete_fts_entry,
+    insert_closure_for_new_tag, is_ancestor_or_self, open_db, rebuild_tag_closure, upsert_fts_entry,
 };
 use crate::error::{Result, TaggyError};
 use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
@@ -306,7 +306,7 @@ impl Workspace {
             lines.push(serde_json::to_string(&op)?);
             if e.status == EntryStatus::Missing {
                 let mop = Op {
-                    hlc: e.hlc,
+                    hlc: Hlc::new(e.hlc.wall_ms, e.hlc.counter.saturating_add(1), e.hlc.device_id),
                     op_id: OpId::new_v7(),
                     kind: OpKind::MarkMissing { entry_id: e.id },
                 };
@@ -972,8 +972,8 @@ impl Workspace {
             kind,
             rel_path,
             managed,
-            size,
-            mtime_ms,
+            mut size,
+            mut mtime_ms,
             mut quick_hash,
             mut content_hash,
             mut dir_sig,
@@ -994,23 +994,35 @@ impl Workspace {
             return Ok(());
         }
 
+        const SYNC_FULL_HASH_MAX_BYTES: u64 = 1024 * 1024;
         let entry_kind = EntryKind::parse(&kind);
         let mut os_file_id: Option<OsFileId> = None;
         let mut ops = Vec::new();
         if managed == 0 {
             let abs = join_rel_path(&self.root, &rel_path);
-            if abs.exists() {
+            if let Ok(meta) = std::fs::symlink_metadata(&abs)
+                && !meta.file_type().is_symlink()
+            {
+                if entry_kind == EntryKind::File && size.is_none() {
+                    size = Some(meta.len() as i64);
+                }
+                if mtime_ms.is_none() {
+                    mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64);
+                }
                 os_file_id = OsFileId::from_path(&abs).ok();
                 match entry_kind {
                     EntryKind::File => {
-                        let actual_size = size.map(|v| v as u64).or_else(|| {
-                            std::fs::metadata(&abs).ok().map(|m| m.len())
-                        });
+                        let actual_size = size.map(|v| v as u64).unwrap_or_else(|| meta.len());
                         if quick_hash.is_none() {
                             quick_hash = compute_quick_hash(&abs).ok();
                         }
                         if content_hash.is_none()
-                            && actual_size.is_some_and(|s| s <= self.config.eager_hash_max_bytes)
+                            && actual_size <= self.config.eager_hash_max_bytes
+                            && actual_size <= SYNC_FULL_HASH_MAX_BYTES
                         {
                             content_hash = compute_full_hash(&abs).ok();
                         }
@@ -1067,12 +1079,16 @@ impl Workspace {
             tx.execute(
                 "UPDATE entries
                  SET managed = 1,
-                     quick_hash = COALESCE(?1, quick_hash),
-                     content_hash = COALESCE(?2, content_hash),
-                     dir_sig = COALESCE(?3, dir_sig),
-                     updated_hlc = ?4
-                 WHERE id = ?5",
+                     size = COALESCE(?1, size),
+                     mtime_ms = COALESCE(?2, mtime_ms),
+                     quick_hash = COALESCE(?3, quick_hash),
+                     content_hash = COALESCE(?4, content_hash),
+                     dir_sig = COALESCE(?5, dir_sig),
+                     updated_hlc = ?6
+                 WHERE id = ?7",
                 params![
+                    size,
+                    mtime_ms,
                     quick_hash,
                     content_hash,
                     dir_sig,
@@ -1105,12 +1121,30 @@ impl Workspace {
     }
 
     pub fn untag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
-        let op = self.make_op(OpKind::UntagEntry { entry_id, tag_id });
-        self.conn.execute(
+        let mut ops = vec![self.make_op(OpKind::UntagEntry { entry_id, tag_id })];
+        let es = entry_id.to_string();
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "DELETE FROM entry_tags WHERE entry_id = ?1 AND tag_id = ?2",
-            params![entry_id.to_string(), tag_id.to_string()],
+            params![es, tag_id.to_string()],
         )?;
-        self.persist_ops_and_cursor(&[op])?;
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM entry_tags et
+             JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
+             WHERE et.entry_id = ?1",
+            params![es],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            delete_fts_entry(&tx, &es)?;
+            tx.execute("DELETE FROM local_file_ids WHERE entry_id = ?1", params![es])?;
+            tx.execute("DELETE FROM entries WHERE id = ?1", params![es])?;
+        }
+        tx.commit()?;
+        if remaining == 0 {
+            ops.push(self.make_op(OpKind::DeleteEntry { entry_id }));
+        }
+        self.persist_ops_and_cursor(&ops)?;
         Ok(())
     }
 
@@ -1290,17 +1324,23 @@ impl Workspace {
                 if name == TAGGY_DIR || self.config.should_ignore_name(&name) {
                     continue;
                 }
-                let Ok(meta) = entry.metadata() else {
+                let Ok(ft) = entry.file_type() else {
                     continue;
                 };
-                let kind = if meta.is_dir() {
+                if ft.is_symlink() {
+                    continue;
+                }
+                let kind = if ft.is_dir() {
                     if is_nested_workspace_dir(&self.root, &path) {
                         continue;
                     }
                     EntryKind::Dir
-                } else if meta.is_file() {
+                } else if ft.is_file() {
                     EntryKind::File
                 } else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
                     continue;
                 };
                 let Ok(rel_path) = normalize_rel_path(&self.root, &path) else {
@@ -1389,7 +1429,12 @@ impl Workspace {
     pub fn tag_path(&mut self, rel_path: &str, kind: EntryKind, tag_id: TagId) -> Result<EntryId> {
         let norm = normalize_rel_str(rel_path)?;
         let abs = join_rel_path(&self.root, &norm);
-        let (size, mtime_ms) = if let Ok(meta) = std::fs::metadata(&abs) {
+        let (size, mtime_ms) = if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+            if meta.file_type().is_symlink() {
+                return Err(TaggyError::InvalidPath(format!(
+                    "symlinks are not supported: {norm}"
+                )));
+            }
             let sz = if kind == EntryKind::File {
                 Some(meta.len())
             } else {
@@ -1866,5 +1911,47 @@ mod tests {
             std::fs::read(dir.path().join("existing.wav")).unwrap(),
             b"keep"
         );
+    }
+
+    #[test]
+    fn untag_last_tag_removes_managed_entry_and_snapshot_preserves_missing() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.wav"), b"audio").unwrap();
+        std::fs::write(dir.path().join("gone.wav"), b"bye").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("a.wav"), dir.path().join("link.wav")).unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        #[cfg(unix)]
+        {
+            let items = ws.read_dir_merged(None, SortOrder::NameAsc).unwrap();
+            assert!(!items.iter().any(|i| i.rel_path == "link.wav"));
+            let t_tmp = ws.ensure_tag_path("tmp").unwrap();
+            assert!(ws.tag_path("link.wav", EntryKind::File, t_tmp).is_err());
+        }
+
+        let tag = ws.ensure_tag_path("drums").unwrap();
+        let ea = ws.tag_path("a.wav", EntryKind::File, tag).unwrap();
+        ws.untag_entry(ea, tag).unwrap();
+        let count: i64 = ws
+            .conn()
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Missing entry must survive compact_snapshot -> delete DB -> reopen
+        let eg = ws.tag_path("gone.wav", EntryKind::File, tag).unwrap();
+        std::fs::remove_file(dir.path().join("gone.wav")).unwrap();
+        ws.reconcile().unwrap();
+        assert_eq!(ws.missing_count().unwrap(), 1);
+        ws.compact_snapshot().unwrap();
+        drop(ws);
+
+        let db_path = crate::workspace_fs::index_db_path(dir.path());
+        std::fs::remove_file(&db_path).unwrap();
+        let ws2 = Workspace::open(dir.path()).unwrap();
+        assert_eq!(ws2.missing_count().unwrap(), 1);
+        assert_eq!(ws2.entry_explicit_tags(eg).unwrap(), vec![tag]);
     }
 }

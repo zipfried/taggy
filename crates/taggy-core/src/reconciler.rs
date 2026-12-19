@@ -6,11 +6,11 @@ use std::time::UNIX_EPOCH;
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::db::{delete_fts_entry, upsert_fts_entry};
+use crate::db::{canonicalize_entry_tags, delete_fts_entry, upsert_fts_entry};
 use crate::error::{Result, TaggyError};
 use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
 use crate::hlc::current_wall_ms;
-use crate::id::{EntryId, OpId};
+use crate::id::{EntryId, OpId, TagId};
 use crate::oplog::{EntryKind, EntryStatus, Op, OpKind};
 use crate::os_id::OsFileId;
 use crate::path::{join_rel_path, normalize_rel_str, rel_name, rel_parent};
@@ -496,7 +496,7 @@ impl Workspace {
     // L1 In-App Filesystem Operations
     // -------------------------------------------------------------------------
 
-    pub fn create_dir(&mut self, parent_rel: Option<&str>, name: &str) -> Result<EntryId> {
+    pub fn create_dir(&mut self, parent_rel: Option<&str>, name: &str) -> Result<String> {
         let seg = name.trim();
         if seg.is_empty() || seg.contains('/') || seg.contains('\\') || seg == "." || seg == ".." {
             return Err(TaggyError::InvalidPath(format!("invalid dir name: {name}")));
@@ -507,14 +507,7 @@ impl Workspace {
         };
         let abs = join_rel_path(&self.root, &rel);
         std::fs::create_dir_all(&abs)?;
-        let id = self.ensure_entry_for_path(&rel, EntryKind::Dir, None, None)?;
-        if let Ok(fid) = OsFileId::from_path(&abs) {
-            let now_ms = current_wall_ms() as i64;
-            let tx = self.conn.transaction()?;
-            set_local_file_id(&tx, &id.to_string(), &fid, now_ms)?;
-            tx.commit()?;
-        }
-        Ok(id)
+        Ok(rel)
     }
 
     pub fn rename_entry(&mut self, entry_id: EntryId, new_name: &str) -> Result<String> {
@@ -545,6 +538,8 @@ impl Workspace {
     }
 
     /// Manually relink a `missing` managed entry to an existing relative path on disk.
+    /// If `target_rel_path` is already a present managed entry, merges tags into it and
+    /// deletes the missing entry instead of colliding on UNIQUE(rel_path).
     pub fn relink_missing(
         &mut self,
         missing_entry_id: EntryId,
@@ -555,7 +550,67 @@ impl Workspace {
         if !abs.exists() {
             return Err(TaggyError::EntryPathNotFound(target_rel));
         }
-        let meta = std::fs::metadata(&abs)?;
+        let meta = std::fs::symlink_metadata(&abs)?;
+        if meta.file_type().is_symlink() {
+            return Err(TaggyError::InvalidPath(format!(
+                "symlinks are not supported: {target_rel}"
+            )));
+        }
+
+        let existing_managed: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM entries
+                 WHERE rel_path = ?1 AND status = 'present' AND managed = 1 AND id != ?2",
+                params![target_rel, missing_entry_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(target_id_s) = existing_managed {
+            let target_id = EntryId::from_str(&target_id_s).unwrap();
+            let ms = missing_entry_id.to_string();
+            let tag_ids: Vec<TagId> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT et.tag_id FROM entry_tags et
+                     JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
+                     WHERE et.entry_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![ms], |r| r.get::<_, String>(0))?;
+                rows.filter_map(|r| r.ok())
+                    .filter_map(|s| TagId::from_str(&s).ok())
+                    .collect()
+            };
+            let mut ops = Vec::new();
+            for tid in &tag_ids {
+                ops.push(self.make_op(OpKind::TagEntry {
+                    entry_id: target_id,
+                    tag_id: *tid,
+                }));
+            }
+            let del_op = self.make_op(OpKind::DeleteEntry {
+                entry_id: missing_entry_id,
+            });
+            let hlc_s = del_op.hlc.to_string();
+            ops.push(del_op);
+
+            let tx = self.conn.transaction()?;
+            for tid in &tag_ids {
+                tx.execute(
+                    "INSERT OR REPLACE INTO entry_tags (entry_id, tag_id, updated_hlc)
+                     VALUES (?1, ?2, ?3)",
+                    params![target_id_s, tid.to_string(), hlc_s],
+                )?;
+            }
+            canonicalize_entry_tags(&tx, &target_id_s)?;
+            delete_fts_entry(&tx, &ms)?;
+            tx.execute("DELETE FROM local_file_ids WHERE entry_id = ?1", params![ms])?;
+            tx.execute("DELETE FROM entries WHERE id = ?1", params![ms])?;
+            tx.commit()?;
+            self.persist_ops_and_cursor(&ops)?;
+            return Ok(());
+        }
+
         let size = if meta.is_file() {
             Some(meta.len())
         } else {
@@ -993,5 +1048,26 @@ mod tests {
         assert!(rep.synced_oplogs);
         assert_eq!(ws_b.resolve_tag_path("drums").unwrap(), Some(drums));
         assert_eq!(ws_b.entry_explicit_tags(e_a).unwrap(), vec![drums]);
+    }
+
+    #[test]
+    fn relink_missing_merges_into_existing_managed_entry() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("old.wav"), b"old").unwrap();
+        std::fs::write(dir.path().join("new.wav"), b"new").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t_a = ws.ensure_tag_path("a").unwrap();
+        let t_b = ws.ensure_tag_path("a/b").unwrap();
+        let e_old = ws.tag_path("old.wav", EntryKind::File, t_b).unwrap();
+        let e_new = ws.tag_path("new.wav", EntryKind::File, t_a).unwrap();
+
+        std::fs::remove_file(dir.path().join("old.wav")).unwrap();
+        ws.reconcile().unwrap();
+        assert_eq!(ws.missing_count().unwrap(), 1);
+
+        ws.relink_missing(e_old, "new.wav").unwrap();
+        assert_eq!(ws.missing_count().unwrap(), 0);
+        assert_eq!(ws.entry_explicit_tags(e_new).unwrap(), vec![t_b]);
     }
 }

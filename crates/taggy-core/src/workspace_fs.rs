@@ -68,6 +68,7 @@ pub fn init_workspace(dir: &Path) -> Result<WorkspaceConfig> {
     }
 
     std::fs::create_dir_all(oplog_dir(dir))?;
+    std::fs::create_dir_all(snapshots_dir(dir))?;
     std::fs::create_dir_all(local_dir(dir))?;
 
     let gi = gitignore_path(dir);
