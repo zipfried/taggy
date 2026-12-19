@@ -139,6 +139,9 @@ impl Workspace {
     }
 
     pub(crate) fn persist_ops_and_cursor(&self, ops: &[Op]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
         append_ops(&self.root, self.device_id, ops)?;
         let oplog_path = crate::workspace_fs::oplog_file_path(&self.root, self.device_id);
         let size = std::fs::metadata(&oplog_path)?.len();
