@@ -8,11 +8,11 @@ use gpui_kit::{
 };
 use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
 
-use crate::model::{DragEntries, ItemKey, ViewMode, format_bytes, shortest_display_tag_path};
+use crate::model::{DragEntries, ItemKey, ViewMode, format_bytes};
 use crate::state::TaggyApp;
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H,
-    TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c, parse_hex_color,
+    TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c,
 };
 
 const GRID_COLS: usize = 5;
@@ -225,14 +225,15 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                             .iter()
                             .enumerate()
                             .map(|(ti, &tid)| {
-                                let label =
-                                    shortest_display_tag_path(tid, &this.tags, &this.tag_paths);
+                                let label = this
+                                    .display_tag_names
+                                    .get(&tid)
+                                    .cloned()
+                                    .unwrap_or_default();
                                 let dot_color = this
-                                    .tags
-                                    .iter()
-                                    .find(|t| t.id == tid)
-                                    .and_then(|t| t.color.as_deref())
-                                    .and_then(parse_hex_color)
+                                    .tag_colors
+                                    .get(&tid)
+                                    .copied()
                                     .unwrap_or_else(|| c(TAG_PALETTE[ti % TAG_PALETTE.len()]));
                                 (tid, label, dot_color)
                             })

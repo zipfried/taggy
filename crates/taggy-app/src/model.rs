@@ -172,9 +172,11 @@ pub fn build_tag_tree_rows(
     counts: &HashMap<TagId, TagCounts>,
     expanded: &HashSet<TagId>,
 ) -> Vec<TagTreeRow> {
+    let active_ids: HashSet<TagId> = tags.iter().map(|t| t.id).collect();
     let mut children: HashMap<Option<TagId>, Vec<&TagRecord>> = HashMap::new();
     for tag in tags {
-        children.entry(tag.parent_id).or_default().push(tag);
+        let effective_parent = tag.parent_id.filter(|pid| active_ids.contains(pid));
+        children.entry(effective_parent).or_default().push(tag);
     }
     for list in children.values_mut() {
         list.sort_by(|a, b| {

@@ -19,6 +19,11 @@ use state::TaggyApp;
 
 impl Render for TaggyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_clear_search {
+            self.pending_clear_search = false;
+            self.search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         let sidebar_visible = self.sidebar_visible;
         let preview_open = self.preview_open;
         let overlay = views::overlays::render_overlay(self, cx);
