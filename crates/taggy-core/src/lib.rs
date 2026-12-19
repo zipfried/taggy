@@ -11,6 +11,7 @@ pub mod os_id;
 pub mod path;
 pub mod query;
 pub mod reconciler;
+pub mod watcher;
 pub mod workspace;
 pub mod workspace_fs;
 
@@ -23,4 +24,5 @@ pub use oplog::{DeleteTagMode, EntryKind, EntryStatus, Op, OpKind};
 pub use os_id::OsFileId;
 pub use query::{DirScope, QuerySpec, SortOrder, Term};
 pub use reconciler::ReconcileReport;
+pub use watcher::{WatchEvent, WorkspaceWatcher};
 pub use workspace::{EntryRecord, TagCounts, TagRecord, Workspace};
