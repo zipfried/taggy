@@ -26,6 +26,15 @@ impl Render for TaggyApp {
         }
         let sidebar_visible = self.sidebar_visible;
         let preview_open = self.preview_open;
+        let vp_w: f32 = window.viewport_size().width.into();
+        let sb_w: f32 = if sidebar_visible {
+            self.sidebar_width.into()
+        } else {
+            0.0
+        };
+        let pv_w: f32 = if preview_open { 280.0 } else { 0.0 };
+        let avail = (vp_w - sb_w - pv_w - 16.0).max(160.0);
+        self.grid_cols = ((avail / 160.0).floor() as usize).clamp(2, 10);
         let overlay = views::overlays::render_overlay(self, cx);
 
         div()
@@ -33,10 +42,24 @@ impl Render for TaggyApp {
             .track_focus(&self.focus_handle)
             .key_context(actions::CONTEXT)
             .on_action(cx.listener(|this, _: &actions::MoveUp, _, cx| {
-                this.move_selection(-1, cx);
+                this.move_vertical(-1, cx);
             }))
             .on_action(cx.listener(|this, _: &actions::MoveDown, _, cx| {
-                this.move_selection(1, cx);
+                this.move_vertical(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::MoveLeft, _, cx| {
+                this.move_horizontal(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::MoveRight, _, cx| {
+                this.move_horizontal(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::GoParentDir, _, cx| {
+                if this.active_dir.is_some() {
+                    this.go_parent_dir(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::SelectAll, _, cx| {
+                this.select_all(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::OpenSelected, _, cx| {
                 this.open_selected_entry(cx);
@@ -61,8 +84,32 @@ impl Render for TaggyApp {
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &actions::ToggleSidebarMode, _, cx| {
+                this.sidebar_mode = match this.sidebar_mode {
+                    model::SidebarMode::Tags => model::SidebarMode::Dirs,
+                    model::SidebarMode::Dirs => model::SidebarMode::Tags,
+                };
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleViewMode, _, cx| {
+                this.view_mode = match this.view_mode {
+                    model::ViewMode::List => model::ViewMode::Grid,
+                    model::ViewMode::Grid => model::ViewMode::List,
+                };
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &actions::TogglePreview, _, cx| {
                 this.toggle_preview_drawer(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::NewFolder, window, cx| {
+                if this.workspace.is_some() {
+                    this.open_modal(ModalKind::NewFolder, "", window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::NewTag, window, cx| {
+                if this.workspace.is_some() {
+                    this.open_modal(ModalKind::NewTag(None), "", window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &actions::RenameSelected, window, cx| {
                 if let Some(item) = this.focused_item() {

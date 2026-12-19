@@ -15,8 +15,6 @@ use crate::theme::{
     TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c,
 };
 
-const GRID_COLS: usize = 5;
-
 pub fn render_main_pane(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     if app.workspace.is_none() {
         return render_empty_or_uninitialized(app, cx).into_any_element();
@@ -126,7 +124,8 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
 }
 
 fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
-    let show_parent = app.active_dir.is_some() && app.is_browse_mode(cx);
+    let browse_mode = app.is_browse_mode(cx);
+    let show_parent = app.active_dir.is_some() && browse_mode;
     let count = app.items.len() + usize::from(show_parent);
     let ws_root: Option<PathBuf> = app.workspace.as_ref().map(|w| w.root().to_path_buf());
 
@@ -247,6 +246,12 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                             item.size.map(format_bytes).unwrap_or_default()
                         };
 
+                        let display_name = if browse_mode {
+                            taggy_core::path::rel_name(&rel).to_string()
+                        } else {
+                            rel.clone()
+                        };
+
                         let row = div()
                             .id(SharedString::from(format!("row-{rel}")))
                             .flex()
@@ -306,7 +311,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                     .text_xs()
                                     .text_color(c(if is_missing { WARNING } else { TEXT_PRIMARY }))
                                     .truncate()
-                                    .child(rel.clone()),
+                                    .child(display_name),
                             )
                             .child(
                                 div()
@@ -369,10 +374,15 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
         )
 }
 
-/// Virtualized thumbnail grid powered by `uniform_list` chunked into rows of `GRID_COLS`.
+/// Virtualized thumbnail grid powered by `uniform_list` chunked into rows of `grid_cols`.
 /// Only visible cards are rendered and only visible images trigger thumbnail generation.
 fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
-    let row_count = app.items.len().div_ceil(GRID_COLS);
+    let cols = app.grid_cols.max(1);
+    let browse_mode = app.is_browse_mode(cx);
+    let show_parent = app.active_dir.is_some() && browse_mode;
+    let offset = usize::from(show_parent);
+    let total_slots = app.items.len() + offset;
+    let row_count = total_slots.div_ceil(cols);
     let ws_root: Option<PathBuf> = app.workspace.as_ref().map(|w| w.root().to_path_buf());
 
     div()
@@ -388,18 +398,68 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                 "file-grid",
                 row_count,
                 cx.processor(move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
-                    let start_item = range.start * GRID_COLS;
-                    let end_item = (range.end * GRID_COLS).min(this.items.len());
+                    let start_slot = range.start * cols;
+                    let end_slot = (range.end * cols).min(this.items.len() + offset);
+                    let start_item = start_slot.saturating_sub(offset);
+                    let end_item = end_slot.saturating_sub(offset);
                     if start_item < end_item {
                         this.request_thumbnails_for_slice(start_item..end_item, cx);
                     }
 
                     let mut out_rows = Vec::with_capacity(range.len());
                     for row_idx in range {
-                        let base = row_idx * GRID_COLS;
-                        let mut cards = Vec::with_capacity(GRID_COLS);
-                        for col in 0..GRID_COLS {
-                            let idx = base + col;
+                        let base = row_idx * cols;
+                        let mut cards = Vec::with_capacity(cols);
+                        for col in 0..cols {
+                            let slot = base + col;
+                            if show_parent && slot == 0 {
+                                cards.push(
+                                    div()
+                                        .id("gcard-parent")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(144.0))
+                                        .rounded(px(4.0))
+                                        .bg(c(BG_SURFACE))
+                                        .border_1()
+                                        .border_color(c(BORDER))
+                                        .overflow_hidden()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(c(BG_HOVER)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.go_parent_dir(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(108.0))
+                                                .bg(c(BG_BASE))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    Icon::new(IconName::FolderOpen)
+                                                        .with_size(Size::Large)
+                                                        .text_color(c(TEXT_MUTED)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_1()
+                                                .px(px(6.0))
+                                                .text_xs()
+                                                .text_color(c(TEXT_SECONDARY))
+                                                .child(".."),
+                                        )
+                                        .into_any_element(),
+                                );
+                                continue;
+                            }
+                            let idx = slot - offset;
                             let Some(item) = this.items.get(idx).cloned() else {
                                 cards.push(div().flex_1().h(px(144.0)).into_any_element());
                                 continue;
@@ -412,7 +472,18 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                             let name = taggy_core::path::rel_name(&rel).to_string();
                             let thumb = this.thumb_paths.get(&rel).cloned();
                             let has_thumb = thumb.is_some();
-                            let dot_count = item.explicit_tags.len().min(4);
+                            let dot_colors: Vec<_> = item
+                                .explicit_tags
+                                .iter()
+                                .take(4)
+                                .enumerate()
+                                .map(|(ti, tid)| {
+                                    this.tag_colors
+                                        .get(tid)
+                                        .copied()
+                                        .unwrap_or_else(|| c(TAG_PALETTE[ti % TAG_PALETTE.len()]))
+                                })
+                                .collect();
                             let drag_items = if is_selected && !this.selected_keys.is_empty() {
                                 this.selected_or_focused_targets()
                             } else {
@@ -538,14 +609,12 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                             )
                                             .child(
                                                 div().flex().items_center().gap(px(2.0)).children(
-                                                    (0..dot_count).map(|ti| {
+                                                    dot_colors.into_iter().map(|col| {
                                                         div()
                                                             .w(px(5.0))
                                                             .h(px(5.0))
                                                             .rounded(px(2.5))
-                                                            .bg(c(
-                                                                TAG_PALETTE[ti % TAG_PALETTE.len()]
-                                                            ))
+                                                            .bg(col)
                                                     }),
                                                 ),
                                             ),

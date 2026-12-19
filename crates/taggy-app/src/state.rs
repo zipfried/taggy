@@ -73,6 +73,7 @@ pub struct TaggyApp {
     pub sidebar_width: Pixels,
     pub sidebar_mode: SidebarMode,
     pub view_mode: ViewMode,
+    pub grid_cols: usize,
     pub preview_open: bool,
     pub preview_rel_path: Option<String>,
     pub preview_data: Option<PreviewData>,
@@ -196,6 +197,7 @@ impl TaggyApp {
             sidebar_width: px(SIDEBAR_DEFAULT_W),
             sidebar_mode: SidebarMode::Tags,
             view_mode: ViewMode::List,
+            grid_cols: 5,
             preview_open: false,
             preview_rel_path: None,
             preview_data: None,
@@ -1199,9 +1201,58 @@ impl TaggyApp {
         self.selected_keys.insert(key);
         self.focused_index = Some(next);
         self.anchor_index = Some(next);
-        self.list_scroll
-            .scroll_to_item(next, gpui_kit::ScrollStrategy::Nearest);
+        let offset = usize::from(self.active_dir.is_some() && self.is_browse_mode(cx));
+        match self.view_mode {
+            ViewMode::List => {
+                self.list_scroll
+                    .scroll_to_item(next + offset, gpui_kit::ScrollStrategy::Nearest);
+            }
+            ViewMode::Grid => {
+                let cols = self.grid_cols.max(1);
+                self.grid_scroll
+                    .scroll_to_item((next + offset) / cols, gpui_kit::ScrollStrategy::Nearest);
+            }
+        }
         self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    pub fn move_vertical(&mut self, dir: isize, cx: &mut Context<Self>) {
+        let step = match self.view_mode {
+            ViewMode::List => dir,
+            ViewMode::Grid => dir * self.grid_cols.max(1) as isize,
+        };
+        self.move_selection(step, cx);
+    }
+
+    pub fn move_horizontal(&mut self, dir: isize, cx: &mut Context<Self>) {
+        match self.view_mode {
+            ViewMode::Grid => self.move_selection(dir, cx),
+            ViewMode::List => {
+                if dir < 0 {
+                    if self.active_dir.is_some() {
+                        self.go_parent_dir(cx);
+                    }
+                } else if dir > 0
+                    && let Some(item) = self.focused_item().cloned()
+                    && item.kind == EntryKind::Dir
+                    && item.status == EntryStatus::Present
+                {
+                    self.active_dir = Some(item.rel_path);
+                    self.cancel_pending_thumbs();
+                    self.refresh_items_cx(cx);
+                    self.sync_watcher_dirs();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected_keys = self.items.iter().map(ItemKey::from_browse).collect();
+        if self.focused_index.is_none() && !self.items.is_empty() {
+            self.focused_index = Some(0);
+        }
         cx.notify();
     }
 
