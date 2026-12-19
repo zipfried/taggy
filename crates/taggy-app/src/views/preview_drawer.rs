@@ -16,7 +16,7 @@ use crate::theme::{
 const DRAWER_W: f32 = 280.0;
 
 pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
-    let entry = app.focused_entry().cloned();
+    let entry = app.focused_item().cloned();
     let auto_audition = app.auto_audition;
     let preview_data = app.preview_data.clone();
 
@@ -38,7 +38,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
         .border_color(c(BORDER))
         .overflow_hidden()
         .when_some(entry, |el, entry| {
-            let eid = entry.id;
+            let eid = entry.entry_id;
             let name = taggy_core::path::rel_name(&entry.rel_path).to_string();
             let rel_path = entry.rel_path.clone();
             let is_missing = entry.status == EntryStatus::Missing;
@@ -272,7 +272,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                             }
                             PreviewData::MetaOnly => body,
                         })
-                        .when(is_missing, |body| {
+                        .when(is_missing && eid.is_some(), |body| {
+                            let missing_id = eid.unwrap();
                             body.child(
                                 div()
                                     .flex()
@@ -295,7 +296,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .child("Relink")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_modal(
-                                                    ModalKind::RelinkEntry(eid),
+                                                    ModalKind::RelinkEntry(missing_id),
                                                     &rel_path,
                                                     window,
                                                     cx,
@@ -319,7 +320,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .child("Purge")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(ws) = &mut this.workspace {
-                                                    let _ = ws.purge_missing(eid);
+                                                    let _ = ws.purge_missing(missing_id);
                                                     this.refresh_all(cx);
                                                     cx.notify();
                                                 }
@@ -338,41 +339,44 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                         .p_2()
                         .border_t_1()
                         .border_color(c(BORDER))
-                        .children(explicit_tags.into_iter().map(|(tid, full)| {
-                            div()
-                                .id(SharedString::from(format!("pv-tag-{tid}")))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px(px(5.0))
-                                .h(px(20.0))
-                                .rounded(px(3.0))
-                                .bg(c(BG_ELEVATED))
-                                .text_xs()
-                                .text_color(c(TEXT_SECONDARY))
-                                .child(full)
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("pv-up-{tid}")))
-                                        .cursor_pointer()
-                                        .text_color(c(TEXT_MUTED))
-                                        .hover(|s| s.text_color(c(ACCENT)))
-                                        .child("↑")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.promote_entry_tag(eid, tid, cx);
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("pv-rm-{tid}")))
-                                        .cursor_pointer()
-                                        .text_color(c(TEXT_MUTED))
-                                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
-                                        .child("×")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.untag_entry(eid, tid, cx);
-                                        })),
-                                )
+                        .children(explicit_tags.into_iter().filter_map(|(tid, full)| {
+                            let tag_eid = eid?;
+                            Some(
+                                div()
+                                    .id(SharedString::from(format!("pv-tag-{tid}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px(px(5.0))
+                                    .h(px(20.0))
+                                    .rounded(px(3.0))
+                                    .bg(c(BG_ELEVATED))
+                                    .text_xs()
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(full)
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("pv-up-{tid}")))
+                                            .cursor_pointer()
+                                            .text_color(c(TEXT_MUTED))
+                                            .hover(|s| s.text_color(c(ACCENT)))
+                                            .child("↑")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.promote_entry_tag(tag_eid, tid, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("pv-rm-{tid}")))
+                                            .cursor_pointer()
+                                            .text_color(c(TEXT_MUTED))
+                                            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                                            .child("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.untag_entry(tag_eid, tid, cx);
+                                            })),
+                                    ),
+                            )
                         }))
                         .child(
                             div()

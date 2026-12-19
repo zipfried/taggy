@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px};
-use taggy_core::{EntryId, TagCounts, TagId, TagRecord};
+use taggy_core::{EntryId, EntryKind, TagCounts, TagId, TagRecord};
 
 use crate::theme::{ACCENT, BORDER, TEXT_PRIMARY, c};
 
@@ -17,13 +17,28 @@ pub enum ViewMode {
     Grid,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ItemKey {
+    Managed(EntryId),
+    Disk(String),
+}
+
+impl ItemKey {
+    pub fn from_browse(item: &taggy_core::BrowseItem) -> Self {
+        match item.entry_id {
+            Some(id) => Self::Managed(id),
+            None => Self::Disk(item.rel_path.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalKind {
     None,
     QuickTag,
     CommandPalette,
     QuickJump,
-    RenameEntry(EntryId),
+    RenamePath(String),
     NewFolder,
     NewTag(Option<TagId>),
     MergeTag(TagId),
@@ -61,7 +76,7 @@ pub struct DirTreeRow {
 
 #[derive(Debug, Clone)]
 pub struct DragEntries {
-    pub ids: Vec<EntryId>,
+    pub items: Vec<(Option<EntryId>, String, EntryKind)>,
     pub label: String,
 }
 
@@ -204,37 +219,20 @@ pub fn build_tag_tree_rows(
     out
 }
 
-/// Flatten relative directory paths into visible tree rows according to `expanded`.
-pub fn build_dir_tree_rows(dirs: &[String], expanded: &HashSet<String>) -> Vec<DirTreeRow> {
-    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut all_dirs: HashSet<String> = HashSet::new();
-
-    for d in dirs {
-        let mut prefix = String::new();
-        for seg in d.split('/') {
-            let parent = prefix.clone();
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(seg);
-            if all_dirs.insert(prefix.clone()) {
-                children.entry(parent).or_default().push(prefix.clone());
-            }
-        }
-    }
-    for list in children.values_mut() {
-        list.sort_by_key(|a| a.to_lowercase());
-    }
-
+/// Flatten lazily-loaded directory children (`""` = workspace root) according to `expanded`.
+pub fn build_dir_tree_rows(
+    loaded_children: &HashMap<String, Vec<String>>,
+    expanded: &HashSet<String>,
+) -> Vec<DirTreeRow> {
     let mut out = Vec::new();
     fn visit(
         parent: &str,
         depth: usize,
-        children: &BTreeMap<String, Vec<String>>,
+        loaded_children: &HashMap<String, Vec<String>>,
         expanded: &HashSet<String>,
         out: &mut Vec<DirTreeRow>,
     ) {
-        let Some(list) = children.get(parent) else {
+        let Some(list) = loaded_children.get(parent) else {
             return;
         };
         for rel_path in list {
@@ -243,8 +241,11 @@ pub fn build_dir_tree_rows(dirs: &[String], expanded: &HashSet<String>) -> Vec<D
                 .map(|(_, n)| n)
                 .unwrap_or(rel_path)
                 .to_string();
-            let has_children = children.get(rel_path).is_some_and(|v| !v.is_empty());
             let is_expanded = expanded.contains(rel_path);
+            let has_children = loaded_children
+                .get(rel_path)
+                .map(|v| !v.is_empty())
+                .unwrap_or(true);
             out.push(DirTreeRow {
                 rel_path: rel_path.clone(),
                 name,
@@ -252,12 +253,12 @@ pub fn build_dir_tree_rows(dirs: &[String], expanded: &HashSet<String>) -> Vec<D
                 has_children,
                 expanded: is_expanded,
             });
-            if has_children && is_expanded {
-                visit(rel_path, depth + 1, children, expanded, out);
+            if is_expanded {
+                visit(rel_path, depth + 1, loaded_children, expanded, out);
             }
         }
     }
-    visit("", 0, &children, expanded, &mut out);
+    visit("", 0, loaded_children, expanded, &mut out);
     out
 }
 

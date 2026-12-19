@@ -33,20 +33,18 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 .cloned()
                 .collect();
             let focused_tags: Vec<_> = app
-                .focused_entry()
-                .map(|e| {
-                    let eid = e.id;
-                    e.explicit_tags
-                        .iter()
-                        .map(|&tid| {
-                            let full = app
-                                .tag_paths
-                                .get(&tid)
-                                .cloned()
-                                .unwrap_or_default();
-                            (eid, tid, full)
-                        })
-                        .collect::<Vec<_>>()
+                .focused_item()
+                .and_then(|e| {
+                    let eid = e.entry_id?;
+                    Some(
+                        e.explicit_tags
+                            .iter()
+                            .map(|&tid| {
+                                let full = app.tag_paths.get(&tid).cloned().unwrap_or_default();
+                                (eid, tid, full)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
                 })
                 .unwrap_or_default();
 
@@ -178,17 +176,10 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 .border_color(c(BORDER))
                 .children(items.into_iter().enumerate().map(|(i, item)| {
                     let (label, badge) = match &item {
-                        QuickJumpItem::Entry(idx, _) => (
-                            app.entries
-                                .get(*idx)
-                                .map(|e| e.rel_path.clone())
-                                .unwrap_or_default(),
-                            "",
-                        ),
-                        QuickJumpItem::Tag(tid) => (
-                            app.tag_paths.get(tid).cloned().unwrap_or_default(),
-                            "#",
-                        ),
+                        QuickJumpItem::Path(p) => (p.clone(), ""),
+                        QuickJumpItem::Tag(tid) => {
+                            (app.tag_paths.get(tid).cloned().unwrap_or_default(), "#")
+                        }
                     };
                     div()
                         .id(SharedString::from(format!("qj-{i}")))
@@ -212,12 +203,25 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.close_modal(window, cx);
                             match &item {
-                                QuickJumpItem::Entry(idx, eid) => {
-                                    this.selected_ids.clear();
-                                    this.selected_ids.insert(*eid);
-                                    this.focused_index = Some(*idx);
-                                    this.list_scroll
-                                        .scroll_to_item(*idx, gpui_kit::ScrollStrategy::Center);
+                                QuickJumpItem::Path(rel_path) => {
+                                    let parent = taggy_core::path::rel_parent(rel_path)
+                                        .map(ToString::to_string);
+                                    this.active_dir = parent;
+                                    this.filter_chips.clear();
+                                    this.special_terms.clear();
+                                    this.refresh_items_cx(cx);
+                                    if let Some(idx) =
+                                        this.items.iter().position(|it| &it.rel_path == rel_path)
+                                    {
+                                        let key = crate::model::ItemKey::from_browse(
+                                            &this.items[idx],
+                                        );
+                                        this.selected_keys.clear();
+                                        this.selected_keys.insert(key);
+                                        this.focused_index = Some(idx);
+                                        this.list_scroll
+                                            .scroll_to_item(idx, gpui_kit::ScrollStrategy::Center);
+                                    }
                                 }
                                 QuickJumpItem::Tag(tid) => {
                                     this.set_tag_filter(*tid, false, false, cx);
@@ -228,7 +232,7 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 }))
                 .into_any_element()
         }
-        ModalKind::RenameEntry(_)
+        ModalKind::RenamePath(_)
         | ModalKind::NewFolder
         | ModalKind::NewTag(_)
         | ModalKind::MergeTag(_)

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -8,14 +10,15 @@ use gpui_kit::{
     PathPromptOptions, Pixels, SharedString, Subscription, UniformListScrollHandle, Window, px,
 };
 use taggy_core::{
-    DeleteTagMode, DirScope, EntryId, EntryKind, EntryRecord, EntryStatus, QuerySpec, TagCounts,
-    TagId, TagRecord, TaggyError, Term, WatchEvent, Workspace, WorkspaceWatcher,
+    BrowseItem, DeleteTagMode, DirScope, EntryId, EntryKind, EntryStatus, QuerySpec, ScannedItem,
+    SortOrder, TagCounts, TagId, TagRecord, TaggyError, Term, WatchEvent, Workspace,
+    WorkspaceWatcher, path::join_rel_path, scan_workspace_parallel,
     workspace_fs::is_workspace_root,
 };
 
 use crate::app_config::RecentWorkspaces;
 use crate::model::{
-    DirTreeRow, ModalKind, SidebarMode, TagFilterChip, TagTreeRow, ViewMode,
+    DirTreeRow, ItemKey, ModalKind, SidebarMode, TagFilterChip, TagTreeRow, ViewMode,
     build_dir_tree_rows, build_tag_paths, build_tag_tree_rows,
 };
 use crate::preview::{AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, load_preview};
@@ -33,11 +36,16 @@ pub struct TaggyApp {
     pub tag_rows: Vec<TagTreeRow>,
     pub expanded_tags: HashSet<TagId>,
 
-    pub dirs: Vec<String>,
+    pub loaded_dir_children: HashMap<String, Vec<String>>,
     pub dir_rows: Vec<DirTreeRow>,
     pub expanded_dirs: HashSet<String>,
     pub active_dir: Option<String>,
     pub dir_recursive: bool,
+
+    pub path_index: Arc<Vec<ScannedItem>>,
+    pub scanning: bool,
+    pending_reconcile_missing: bool,
+    scan_cancel: Arc<AtomicBool>,
 
     pub filter_chips: Vec<TagFilterChip>,
     pub special_terms: Vec<Term>,
@@ -45,8 +53,8 @@ pub struct TaggyApp {
     pub modal_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 
-    pub entries: Vec<EntryRecord>,
-    pub selected_ids: HashSet<EntryId>,
+    pub items: Vec<BrowseItem>,
+    pub selected_keys: HashSet<ItemKey>,
     pub focused_index: Option<usize>,
     pub anchor_index: Option<usize>,
     pub missing_count: usize,
@@ -56,10 +64,10 @@ pub struct TaggyApp {
     pub sidebar_mode: SidebarMode,
     pub view_mode: ViewMode,
     pub preview_open: bool,
-    pub preview_entry_id: Option<EntryId>,
+    pub preview_rel_path: Option<String>,
     pub preview_data: Option<PreviewData>,
-    pub thumb_paths: HashMap<EntryId, PathBuf>,
-    pub pending_thumbs: HashSet<EntryId>,
+    pub thumb_paths: HashMap<String, PathBuf>,
+    pub pending_thumbs: HashSet<String>,
     pub audio_player: AudioPlayer,
     pub auto_audition: bool,
     pub modal: ModalKind,
@@ -67,8 +75,10 @@ pub struct TaggyApp {
 
     pub focus_handle: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
+    pub grid_scroll: UniformListScrollHandle,
     pub status_flash: Option<String>,
     watcher_epoch: usize,
+    scan_epoch: usize,
 }
 
 impl TaggyApp {
@@ -80,32 +90,34 @@ impl TaggyApp {
         let search_input = cx.new(|cx| InputState::new(window, cx));
         let modal_input = cx.new(|cx| InputState::new(window, cx));
 
-        let search_sub = cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| {
-            match event {
-                InputEvent::Change => {
-                    this.refresh_entries_cx(cx);
-                    cx.notify();
+        let search_sub =
+            cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.refresh_items_cx(cx);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                }
-                _ => {}
-            }
-        });
+            });
 
-        let modal_sub = cx.subscribe_in(&modal_input, window, |this, _, event: &InputEvent, window, cx| {
-            match event {
-                InputEvent::Change => {
-                    this.modal_cursor = 0;
-                    cx.notify();
+        let modal_sub =
+            cx.subscribe_in(&modal_input, window, |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.modal_cursor = 0;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.submit_modal(window, cx);
+                    }
+                    _ => {}
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.submit_modal(window, cx);
-                }
-                _ => {}
-            }
-        });
+            });
 
         let mut app = Self {
             workspace: None,
@@ -119,11 +131,16 @@ impl TaggyApp {
             tag_rows: Vec::new(),
             expanded_tags: HashSet::new(),
 
-            dirs: Vec::new(),
+            loaded_dir_children: HashMap::new(),
             dir_rows: Vec::new(),
             expanded_dirs: HashSet::new(),
             active_dir: None,
             dir_recursive: true,
+
+            path_index: Arc::new(Vec::new()),
+            scanning: false,
+            pending_reconcile_missing: false,
+            scan_cancel: Arc::new(AtomicBool::new(false)),
 
             filter_chips: Vec::new(),
             special_terms: Vec::new(),
@@ -131,8 +148,8 @@ impl TaggyApp {
             modal_input,
             _subscriptions: vec![search_sub, modal_sub],
 
-            entries: Vec::new(),
-            selected_ids: HashSet::new(),
+            items: Vec::new(),
+            selected_keys: HashSet::new(),
             focused_index: None,
             anchor_index: None,
             missing_count: 0,
@@ -142,7 +159,7 @@ impl TaggyApp {
             sidebar_mode: SidebarMode::Tags,
             view_mode: ViewMode::List,
             preview_open: false,
-            preview_entry_id: None,
+            preview_rel_path: None,
             preview_data: None,
             thumb_paths: HashMap::new(),
             pending_thumbs: HashSet::new(),
@@ -153,8 +170,10 @@ impl TaggyApp {
 
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
+            grid_scroll: UniformListScrollHandle::new(),
             status_flash: None,
             watcher_epoch: 0,
+            scan_epoch: 0,
         };
 
         if let Some(path) = initial_path {
@@ -177,29 +196,50 @@ impl TaggyApp {
         }
     }
 
-    pub fn open_workspace_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+    pub fn is_browse_mode(&self, cx: &App) -> bool {
+        self.filter_chips.is_empty()
+            && self.special_terms.is_empty()
+            && self.search_input.read(cx).value().trim().is_empty()
+    }
+
+    fn reset_workspace_state(&mut self) {
         self.watcher = None;
         self.watcher_epoch += 1;
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        self.scan_cancel = Arc::new(AtomicBool::new(false));
+        self.scan_epoch += 1;
+        self.scanning = false;
+        self.pending_reconcile_missing = false;
+        self.path_index = Arc::new(Vec::new());
+
         self.modal = ModalKind::None;
         self.filter_chips.clear();
         self.special_terms.clear();
         self.active_dir = None;
-        self.selected_ids.clear();
+        self.selected_keys.clear();
         self.focused_index = None;
         self.anchor_index = None;
         self.expanded_tags.clear();
         self.expanded_dirs.clear();
-        self.preview_entry_id = None;
+        self.loaded_dir_children.clear();
+        self.preview_rel_path = None;
         self.preview_data = None;
         self.thumb_paths.clear();
         self.pending_thumbs.clear();
         self.audio_player.stop();
+    }
+
+    /// Opens a workspace instantaneously: verifies ONLY managed entries (O(managed)),
+    /// reads ONLY the root directory (O(root children)), starts a scoped non-recursive
+    /// watcher, and kicks off a parallel `rayon` background scan for global search & L2/L3.
+    pub fn open_workspace_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.reset_workspace_state();
 
         if !is_workspace_root(path) {
             if path.is_dir() {
                 self.workspace = None;
                 self.uninitialized_dir = Some(path.to_path_buf());
-                self.entries.clear();
+                self.items.clear();
                 self.tags.clear();
                 self.tag_rows.clear();
                 self.dir_rows.clear();
@@ -214,14 +254,16 @@ impl TaggyApp {
 
         match Workspace::open(path) {
             Ok(mut ws) => {
-                let _ = ws.reconcile();
+                let verify = ws.verify_managed().unwrap_or_default();
                 let root = ws.root().to_path_buf();
                 self.recent.push(&root);
                 self.uninitialized_dir = None;
+                self.pending_reconcile_missing = !verify.missing_ids.is_empty();
                 self.workspace = Some(ws);
                 self.status_flash = None;
+
+                self.reload_root_dirs();
                 self.refresh_all(cx);
-                // Expand root-level tags by default for immediate clarity.
                 for t in &self.tags {
                     if t.parent_id.is_none() {
                         self.expanded_tags.insert(t.id);
@@ -229,6 +271,7 @@ impl TaggyApp {
                 }
                 self.rebuild_tag_rows();
                 self.start_watcher(cx);
+                self.spawn_background_scan(cx);
             }
             Err(err) => {
                 self.status_flash = Some(err.to_string());
@@ -242,15 +285,17 @@ impl TaggyApp {
             return;
         };
         match Workspace::init_and_open(&dir) {
-            Ok(mut ws) => {
-                let _ = ws.reconcile();
+            Ok(ws) => {
                 let root = ws.root().to_path_buf();
                 self.recent.push(&root);
                 self.uninitialized_dir = None;
+                self.pending_reconcile_missing = false;
                 self.workspace = Some(ws);
                 self.status_flash = Some("initialized".into());
+                self.reload_root_dirs();
                 self.refresh_all(cx);
                 self.start_watcher(cx);
+                self.spawn_background_scan(cx);
             }
             Err(TaggyError::AlreadyInitialized(_)) => {
                 self.open_workspace_path(&dir, cx);
@@ -283,6 +328,24 @@ impl TaggyApp {
         .detach();
     }
 
+    fn desired_watch_dirs(&self) -> Vec<PathBuf> {
+        let Some(ws) = &self.workspace else {
+            return Vec::new();
+        };
+        let mut dirs = ws.managed_parent_dirs().unwrap_or_default();
+        if let Some(active) = &self.active_dir {
+            dirs.push(join_rel_path(ws.root(), active));
+        }
+        dirs
+    }
+
+    fn sync_watcher_dirs(&mut self) {
+        let dirs = self.desired_watch_dirs();
+        if let Some(w) = &mut self.watcher {
+            w.update_watched_dirs(dirs);
+        }
+    }
+
     fn start_watcher(&mut self, cx: &mut Context<Self>) {
         let Some(ws) = &self.workspace else {
             return;
@@ -290,8 +353,9 @@ impl TaggyApp {
         let root = ws.root().to_path_buf();
         let dev = ws.device_id();
         let ignores = ws.config().ignore_patterns.clone();
+        let initial_dirs = self.desired_watch_dirs();
         let Ok((watcher, rx)) =
-            WorkspaceWatcher::start(root, dev, ignores, Duration::from_millis(320))
+            WorkspaceWatcher::start(root, dev, ignores, initial_dirs, Duration::from_millis(320))
         else {
             return;
         };
@@ -303,13 +367,15 @@ impl TaggyApp {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                let mut saw_any = false;
+                let mut saw_fs = false;
+                let mut saw_oplog = false;
                 while let Ok(ev) = rx.try_recv() {
                     match ev {
-                        WatchEvent::FsChanged(_) | WatchEvent::OplogChanged => saw_any = true,
+                        WatchEvent::FsChanged(_) => saw_fs = true,
+                        WatchEvent::OplogChanged => saw_oplog = true,
                     }
                 }
-                if !saw_any {
+                if !saw_fs && !saw_oplog {
                     let still_alive = this
                         .update(cx, |app, _| app.watcher_epoch == epoch)
                         .unwrap_or(false);
@@ -323,7 +389,30 @@ impl TaggyApp {
                         if app.watcher_epoch != epoch {
                             return false;
                         }
-                        app.reconcile_now(cx);
+                        if saw_oplog {
+                            if let Some(ws) = &mut app.workspace {
+                                let _ = ws.sync_oplogs_if_needed();
+                            }
+                            app.refresh_all(cx);
+                            app.sync_watcher_dirs();
+                            app.status_flash = Some("synced".into());
+                        }
+                        if saw_fs {
+                            let need_scan = if let Some(ws) = &mut app.workspace {
+                                ws.verify_managed()
+                                    .map(|v| !v.missing_ids.is_empty())
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            app.reload_active_dir_children();
+                            app.refresh_items_cx(cx);
+                            if need_scan {
+                                app.pending_reconcile_missing = true;
+                                app.spawn_background_scan(cx);
+                            }
+                        }
+                        cx.notify();
                         true
                     })
                     .unwrap_or(false);
@@ -335,25 +424,92 @@ impl TaggyApp {
         .detach();
     }
 
+    /// Runs `disktree`-inspired parallel `rayon` scan off the UI thread.
+    /// Populates `path_index` for instant global search/`Cmd+P` and runs L2/L3
+    /// missing recovery if any managed entry is absent.
+    pub fn spawn_background_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = cancel.clone();
+        self.scan_epoch += 1;
+        let epoch = self.scan_epoch;
+        self.scanning = true;
+
+        let root = ws.root().to_path_buf();
+        let cfg = ws.config().clone();
+        cx.spawn(async move |this, cx| {
+            let scanned = cx
+                .background_executor()
+                .spawn(async move { scan_workspace_parallel(&root, &cfg, &cancel) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.scan_epoch != epoch {
+                    return;
+                }
+                app.scanning = false;
+                app.path_index = Arc::new(scanned);
+
+                if app.pending_reconcile_missing {
+                    app.pending_reconcile_missing = false;
+                    let idx = app.path_index.clone();
+                    if let Some(ws) = &mut app.workspace
+                        && let Ok(rep) = ws.reconcile_missing_with_scan(&idx)
+                    {
+                        let changes = rep.moved_l2 + rep.moved_l3 + rep.marked_missing;
+                        if changes > 0 {
+                            app.status_flash = Some(format!("reconciled ({changes})"));
+                        }
+                    }
+                    app.refresh_all(cx);
+                    app.sync_watcher_dirs();
+                } else if !app.is_browse_mode(cx) {
+                    app.refresh_items_cx(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn reconcile_now(&mut self, cx: &mut Context<Self>) {
         let Some(ws) = &mut self.workspace else {
             return;
         };
-        match ws.reconcile() {
-            Ok(rep) => {
-                self.refresh_all(cx);
-                let changes = rep.moved_l2 + rep.moved_l3 + rep.marked_missing + rep.added_local;
-                if rep.synced_oplogs {
-                    self.status_flash = Some("synced".into());
-                } else if changes > 0 {
-                    self.status_flash = Some(format!("reconciled ({changes})"));
-                }
-            }
-            Err(err) => {
-                self.status_flash = Some(err.to_string());
-            }
+        let verify = ws.verify_managed().unwrap_or_default();
+        self.pending_reconcile_missing = !verify.missing_ids.is_empty();
+        if verify.synced_oplogs {
+            self.status_flash = Some("synced".into());
         }
+        self.reload_active_dir_children();
+        self.refresh_all(cx);
+        self.sync_watcher_dirs();
+        self.spawn_background_scan(cx);
         cx.notify();
+    }
+
+    pub fn reload_root_dirs(&mut self) {
+        if let Some(ws) = &self.workspace {
+            let kids = ws.list_child_dirs(None).unwrap_or_default();
+            self.loaded_dir_children.insert(String::new(), kids);
+            self.rebuild_dir_rows();
+        }
+    }
+
+    fn reload_active_dir_children(&mut self) {
+        if let Some(ws) = &self.workspace {
+            let key = self.active_dir.clone().unwrap_or_default();
+            let dir_arg = if key.is_empty() {
+                None
+            } else {
+                Some(key.as_str())
+            };
+            let kids = ws.list_child_dirs(dir_arg).unwrap_or_default();
+            self.loaded_dir_children.insert(key, kids);
+            self.rebuild_dir_rows();
+        }
     }
 
     pub fn refresh_all(&mut self, cx: &App) {
@@ -363,11 +519,10 @@ impl TaggyApp {
         self.tags = ws.list_tags().unwrap_or_default();
         self.tag_paths = build_tag_paths(&self.tags);
         self.tag_counts = ws.tag_counts().unwrap_or_default();
-        self.dirs = ws.list_directories().unwrap_or_default();
         self.missing_count = ws.missing_count().unwrap_or(0);
         self.rebuild_tag_rows();
         self.rebuild_dir_rows();
-        self.refresh_entries_cx(cx);
+        self.refresh_items_cx(cx);
     }
 
     pub fn rebuild_tag_rows(&mut self) {
@@ -376,7 +531,153 @@ impl TaggyApp {
     }
 
     pub fn rebuild_dir_rows(&mut self) {
-        self.dir_rows = build_dir_tree_rows(&self.dirs, &self.expanded_dirs);
+        self.dir_rows = build_dir_tree_rows(&self.loaded_dir_children, &self.expanded_dirs);
+    }
+
+    pub fn refresh_items_cx(&mut self, cx: &App) {
+        let Some(ws) = &self.workspace else {
+            self.items.clear();
+            return;
+        };
+        let search_text = self.search_input.read(cx).value().trim().to_string();
+
+        // Case 1: Pure lazy directory browse (instant single-level read_dir + DB tags).
+        if self.filter_chips.is_empty() && self.special_terms.is_empty() && search_text.is_empty() {
+            self.items = ws
+                .read_dir_merged(self.active_dir.as_deref(), SortOrder::NameAsc)
+                .unwrap_or_default();
+            self.clamp_selection();
+            return;
+        }
+
+        // Case 2: Check for `untagged` special filter.
+        let wants_untagged = self.special_terms.contains(&Term::Untagged)
+            || search_text.eq_ignore_ascii_case("untagged");
+        if wants_untagged && self.filter_chips.is_empty() {
+            let managed_map = ws.explicit_tags_by_path().unwrap_or_default();
+            let dir_filter = self.active_dir.clone();
+            let recursive = self.dir_recursive;
+            let mut out: Vec<BrowseItem> = self
+                .path_index
+                .iter()
+                .filter(|s| !managed_map.contains_key(&s.rel_path))
+                .filter(|s| matches_dir_scope(&s.rel_path, dir_filter.as_deref(), recursive))
+                .take(5_000)
+                .map(|s| BrowseItem {
+                    entry_id: None,
+                    kind: s.kind,
+                    rel_path: s.rel_path.clone(),
+                    size: None,
+                    mtime_ms: None,
+                    status: EntryStatus::Present,
+                    explicit_tags: Vec::new(),
+                })
+                .collect();
+            if self.path_index.is_empty() {
+                out = ws
+                    .read_dir_merged(dir_filter.as_deref(), SortOrder::NameAsc)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|i| i.explicit_tags.is_empty())
+                    .collect();
+            }
+            self.items = out;
+            self.clamp_selection();
+            return;
+        }
+
+        // Case 3: Pure text filename search (no tag/status chips) -> fast in-memory `path_index`.
+        let parsed = if search_text.is_empty() {
+            QuerySpec::all()
+        } else {
+            ws.parse_query(&search_text).unwrap_or_default()
+        };
+        let is_pure_text = self.filter_chips.is_empty()
+            && self.special_terms.is_empty()
+            && !parsed.groups.is_empty()
+            && parsed
+                .groups
+                .iter()
+                .all(|g| g.iter().all(|t| matches!(t, Term::Text(_))));
+
+        if is_pure_text {
+            let needle = search_text.to_lowercase();
+            let managed_map = ws.explicit_tags_by_path().unwrap_or_default();
+            let dir_filter = self.active_dir.clone();
+            let recursive = self.dir_recursive;
+            let source: Vec<BrowseItem> = if !self.path_index.is_empty() {
+                self.path_index
+                    .iter()
+                    .filter(|s| s.rel_path.to_lowercase().contains(&needle))
+                    .filter(|s| matches_dir_scope(&s.rel_path, dir_filter.as_deref(), recursive))
+                    .take(2_000)
+                    .map(|s| {
+                        let (entry_id, explicit_tags) = managed_map
+                            .get(&s.rel_path)
+                            .map(|(id, tags)| (Some(*id), tags.clone()))
+                            .unwrap_or((None, Vec::new()));
+                        BrowseItem {
+                            entry_id,
+                            kind: s.kind,
+                            rel_path: s.rel_path.clone(),
+                            size: None,
+                            mtime_ms: None,
+                            status: EntryStatus::Present,
+                            explicit_tags,
+                        }
+                    })
+                    .collect()
+            } else {
+                ws.read_dir_merged(dir_filter.as_deref(), SortOrder::NameAsc)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|i| i.rel_path.to_lowercase().contains(&needle))
+                    .collect()
+            };
+            self.items = source;
+            self.clamp_selection();
+            return;
+        }
+
+        // Case 4: Structured tag/status query -> SQLite over small managed-only table!
+        let mut spec = parsed;
+        for chip in &self.filter_chips {
+            let term = match (chip.negated, chip.direct_only) {
+                (false, false) => Term::TagSubtree(chip.tag_id),
+                (false, true) => Term::TagDirect(chip.tag_id),
+                (true, false) => Term::NotTagSubtree(chip.tag_id),
+                (true, true) => Term::NotTagDirect(chip.tag_id),
+            };
+            spec.groups.push(vec![term]);
+        }
+        for st in &self.special_terms {
+            spec.groups.push(vec![st.clone()]);
+        }
+        if let Some(dir) = &self.active_dir {
+            spec.dir_scope = Some(DirScope {
+                rel_path: dir.clone(),
+                recursive: self.dir_recursive,
+            });
+        }
+        self.items = ws
+            .query(&spec)
+            .unwrap_or_default()
+            .into_iter()
+            .map(BrowseItem::from)
+            .collect();
+        self.clamp_selection();
+    }
+
+    fn clamp_selection(&mut self) {
+        let present_keys: HashSet<ItemKey> = self.items.iter().map(ItemKey::from_browse).collect();
+        self.selected_keys.retain(|k| present_keys.contains(k));
+        if self.items.is_empty() {
+            self.focused_index = None;
+        } else if let Some(idx) = self.focused_index
+            && idx >= self.items.len()
+        {
+            self.focused_index = Some(self.items.len() - 1);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -393,6 +694,12 @@ impl TaggyApp {
 
     pub fn toggle_dir_expanded(&mut self, rel_path: String, cx: &mut Context<Self>) {
         if !self.expanded_dirs.remove(&rel_path) {
+            if !self.loaded_dir_children.contains_key(&rel_path)
+                && let Some(ws) = &self.workspace
+            {
+                let kids = ws.list_child_dirs(Some(&rel_path)).unwrap_or_default();
+                self.loaded_dir_children.insert(rel_path.clone(), kids);
+            }
             self.expanded_dirs.insert(rel_path);
         }
         self.rebuild_dir_rows();
@@ -415,11 +722,7 @@ impl TaggyApp {
                 self.filter_chips[pos].negated = negated;
             }
         } else {
-            let full_path = self
-                .tag_paths
-                .get(&tag_id)
-                .cloned()
-                .unwrap_or_default();
+            let full_path = self.tag_paths.get(&tag_id).cloned().unwrap_or_default();
             self.filter_chips.push(TagFilterChip {
                 tag_id,
                 full_path,
@@ -427,16 +730,14 @@ impl TaggyApp {
                 negated,
             });
         }
-        self.refresh_entries_cx(cx);
+        self.refresh_items_cx(cx);
         cx.notify();
     }
 
     pub fn cycle_tag_chip(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
         if let Some(chip) = self.filter_chips.iter_mut().find(|c| c.tag_id == tag_id) {
             match (chip.negated, chip.direct_only) {
-                (false, false) => {
-                    chip.direct_only = true;
-                }
+                (false, false) => chip.direct_only = true,
                 (false, true) => {
                     chip.direct_only = false;
                     chip.negated = true;
@@ -446,14 +747,14 @@ impl TaggyApp {
                     chip.direct_only = false;
                 }
             }
-            self.refresh_entries_cx(cx);
+            self.refresh_items_cx(cx);
             cx.notify();
         }
     }
 
     pub fn remove_tag_chip(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
         self.filter_chips.retain(|c| c.tag_id != tag_id);
-        self.refresh_entries_cx(cx);
+        self.refresh_items_cx(cx);
         cx.notify();
     }
 
@@ -463,7 +764,7 @@ impl TaggyApp {
         } else {
             self.special_terms.push(term);
         }
-        self.refresh_entries_cx(cx);
+        self.refresh_items_cx(cx);
         cx.notify();
     }
 
@@ -471,8 +772,10 @@ impl TaggyApp {
         self.filter_chips.clear();
         self.special_terms.clear();
         self.active_dir = None;
-        self.search_input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.refresh_entries_cx(cx);
+        self.search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.refresh_items_cx(cx);
+        self.sync_watcher_dirs();
         cx.notify();
     }
 
@@ -482,33 +785,50 @@ impl TaggyApp {
         } else {
             self.active_dir = dir;
         }
-        self.refresh_entries_cx(cx);
+        self.refresh_items_cx(cx);
+        self.sync_watcher_dirs();
+        cx.notify();
+    }
+
+    pub fn go_parent_dir(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .active_dir
+            .as_deref()
+            .and_then(taggy_core::path::rel_parent)
+            .map(ToString::to_string);
+        self.active_dir = next;
+        self.refresh_items_cx(cx);
+        self.sync_watcher_dirs();
         cx.notify();
     }
 
     // -------------------------------------------------------------------------
-    // Selection & Entry Actions
+    // Selection, Preview & Thumbnails
     // -------------------------------------------------------------------------
 
     pub fn select_row(&mut self, idx: usize, shift: bool, toggle: bool, cx: &mut Context<Self>) {
-        if idx >= self.entries.len() {
+        if idx >= self.items.len() {
             return;
         }
-        let id = self.entries[idx].id;
+        let key = ItemKey::from_browse(&self.items[idx]);
         if shift && let Some(anchor) = self.anchor_index {
-            let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
-            self.selected_ids.clear();
-            for e in &self.entries[lo..=hi] {
-                self.selected_ids.insert(e.id);
+            let (lo, hi) = if anchor <= idx {
+                (anchor, idx)
+            } else {
+                (idx, anchor)
+            };
+            self.selected_keys.clear();
+            for item in &self.items[lo..=hi] {
+                self.selected_keys.insert(ItemKey::from_browse(item));
             }
         } else if toggle {
-            if !self.selected_ids.remove(&id) {
-                self.selected_ids.insert(id);
+            if !self.selected_keys.remove(&key) {
+                self.selected_keys.insert(key);
             }
             self.anchor_index = Some(idx);
         } else {
-            self.selected_ids.clear();
-            self.selected_ids.insert(id);
+            self.selected_keys.clear();
+            self.selected_keys.insert(key);
             self.anchor_index = Some(idx);
         }
         self.focused_index = Some(idx);
@@ -517,16 +837,16 @@ impl TaggyApp {
     }
 
     pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.entries.is_empty() {
+        if self.items.is_empty() {
             return;
         }
         let next = match self.focused_index {
             None => 0,
-            Some(cur) => (cur as isize + delta).clamp(0, self.entries.len() as isize - 1) as usize,
+            Some(cur) => (cur as isize + delta).clamp(0, self.items.len() as isize - 1) as usize,
         };
-        let id = self.entries[next].id;
-        self.selected_ids.clear();
-        self.selected_ids.insert(id);
+        let key = ItemKey::from_browse(&self.items[next]);
+        self.selected_keys.clear();
+        self.selected_keys.insert(key);
         self.focused_index = Some(next);
         self.anchor_index = Some(next);
         self.list_scroll
@@ -555,8 +875,8 @@ impl TaggyApp {
     }
 
     pub fn refresh_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.focused_entry().cloned() else {
-            self.preview_entry_id = None;
+        let Some(item) = self.focused_item().cloned() else {
+            self.preview_rel_path = None;
             self.preview_data = None;
             self.audio_player.stop();
             return;
@@ -564,12 +884,12 @@ impl TaggyApp {
         let Some(ws) = &self.workspace else {
             return;
         };
-        let abs = taggy_core::path::join_rel_path(ws.root(), &entry.rel_path);
-        let is_dir = entry.kind == EntryKind::Dir;
-        let kind = PreviewKind::classify(&entry.rel_path, is_dir);
+        let abs = join_rel_path(ws.root(), &item.rel_path);
+        let is_dir = item.kind == EntryKind::Dir;
+        let kind = PreviewKind::classify(&item.rel_path, is_dir);
 
         if self.auto_audition {
-            if kind == PreviewKind::Audio && entry.status == EntryStatus::Present {
+            if kind == PreviewKind::Audio && item.status == EntryStatus::Present {
                 self.audio_player.play(&abs);
             } else {
                 self.audio_player.stop();
@@ -579,16 +899,18 @@ impl TaggyApp {
         if !self.preview_open {
             return;
         }
-        if self.preview_entry_id == Some(entry.id) && self.preview_data.is_some() {
+        if self.preview_rel_path.as_deref() == Some(item.rel_path.as_str())
+            && self.preview_data.is_some()
+        {
             return;
         }
-        self.preview_entry_id = Some(entry.id);
-        if entry.status == EntryStatus::Missing {
+        self.preview_rel_path = Some(item.rel_path.clone());
+        if item.status == EntryStatus::Missing {
             self.preview_data = Some(PreviewData::MetaOnly);
             return;
         }
-        let eid = entry.id;
-        let rel = entry.rel_path.clone();
+        let rel = item.rel_path.clone();
+        let rel_check = rel.clone();
         self.preview_data = Some(PreviewData::MetaOnly);
         cx.spawn(async move |this, cx| {
             let data = cx
@@ -596,7 +918,7 @@ impl TaggyApp {
                 .spawn(async move { load_preview(&abs, &rel, is_dir) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.preview_entry_id == Some(eid) {
+                if app.preview_rel_path.as_deref() == Some(rel_check.as_str()) {
                     app.preview_data = Some(data);
                     cx.notify();
                 }
@@ -605,57 +927,61 @@ impl TaggyApp {
         .detach();
     }
 
-    pub fn request_thumbnails(&mut self, cx: &mut Context<Self>) {
+    pub fn request_thumbnails_for_slice(
+        &mut self,
+        indices: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws) = &self.workspace else {
             return;
         };
         let root = ws.root().to_path_buf();
-        let jobs: Vec<(EntryId, PathBuf, String)> = self
-            .entries
-            .iter()
-            .filter(|e| {
-                e.status == EntryStatus::Present
-                    && PreviewKind::classify(&e.rel_path, e.kind == EntryKind::Dir)
-                        == PreviewKind::Image
-                    && !self.thumb_paths.contains_key(&e.id)
-                    && !self.pending_thumbs.contains(&e.id)
-            })
-            .take(64)
-            .map(|e| {
-                let abs = taggy_core::path::join_rel_path(&root, &e.rel_path);
-                let key = format!(
-                    "{}_{}_{}",
-                    e.id,
-                    e.size.unwrap_or(0),
-                    e.mtime_ms.unwrap_or(0)
-                );
-                (e.id, abs, key)
-            })
-            .collect();
+        let mut jobs: Vec<(String, PathBuf, String)> = Vec::new();
+        for idx in indices {
+            let Some(item) = self.items.get(idx) else {
+                continue;
+            };
+            if item.status != EntryStatus::Present
+                || PreviewKind::classify(&item.rel_path, item.kind == EntryKind::Dir)
+                    != PreviewKind::Image
+                || self.thumb_paths.contains_key(&item.rel_path)
+                || self.pending_thumbs.contains(&item.rel_path)
+            {
+                continue;
+            }
+            let abs = join_rel_path(&root, &item.rel_path);
+            let hash = blake3_short(&item.rel_path);
+            let key = format!(
+                "{hash}_{}_{}",
+                item.size.unwrap_or(0),
+                item.mtime_ms.unwrap_or(0)
+            );
+            jobs.push((item.rel_path.clone(), abs, key));
+        }
         if jobs.is_empty() {
             return;
         }
-        for (eid, _, _) in &jobs {
-            self.pending_thumbs.insert(*eid);
+        for (rel, _, _) in &jobs {
+            self.pending_thumbs.insert(rel.clone());
         }
         cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move {
                     let mut out = Vec::with_capacity(jobs.len());
-                    for (eid, abs, key) in jobs {
+                    for (rel, abs, key) in jobs {
                         let thumb = ensure_thumbnail(&root, &abs, &key);
-                        out.push((eid, thumb));
+                        out.push((rel, thumb));
                     }
                     out
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let mut changed = false;
-                for (eid, thumb) in results {
-                    app.pending_thumbs.remove(&eid);
+                for (rel, thumb) in results {
+                    app.pending_thumbs.remove(&rel);
                     if let Some(p) = thumb {
-                        app.thumb_paths.insert(eid, p);
+                        app.thumb_paths.insert(rel, p);
                         changed = true;
                     }
                 }
@@ -667,19 +993,19 @@ impl TaggyApp {
         .detach();
     }
 
-    pub fn focused_entry(&self) -> Option<&EntryRecord> {
-        self.focused_index.and_then(|i| self.entries.get(i))
+    pub fn focused_item(&self) -> Option<&BrowseItem> {
+        self.focused_index.and_then(|i| self.items.get(i))
     }
 
-    pub fn selected_or_focused_ids(&self) -> Vec<EntryId> {
-        if !self.selected_ids.is_empty() {
-            self.entries
+    pub fn selected_or_focused_targets(&self) -> Vec<(Option<EntryId>, String, EntryKind)> {
+        if !self.selected_keys.is_empty() {
+            self.items
                 .iter()
-                .filter(|e| self.selected_ids.contains(&e.id))
-                .map(|e| e.id)
+                .filter(|item| self.selected_keys.contains(&ItemKey::from_browse(item)))
+                .map(|item| (item.entry_id, item.rel_path.clone(), item.kind))
                 .collect()
-        } else if let Some(e) = self.focused_entry() {
-            vec![e.id]
+        } else if let Some(item) = self.focused_item() {
+            vec![(item.entry_id, item.rel_path.clone(), item.kind)]
         } else {
             Vec::new()
         }
@@ -689,21 +1015,22 @@ impl TaggyApp {
         let Some(ws) = &self.workspace else {
             return;
         };
-        let Some(entry) = self.focused_entry().cloned() else {
+        let Some(item) = self.focused_item().cloned() else {
             return;
         };
-        if entry.status == EntryStatus::Missing {
+        if item.status == EntryStatus::Missing {
             self.status_flash = Some("missing".into());
             cx.notify();
             return;
         }
-        if entry.kind == EntryKind::Dir {
-            self.active_dir = Some(entry.rel_path);
-            self.refresh_entries_cx(cx);
+        if item.kind == EntryKind::Dir {
+            self.active_dir = Some(item.rel_path);
+            self.refresh_items_cx(cx);
+            self.sync_watcher_dirs();
             cx.notify();
             return;
         }
-        let abs = taggy_core::path::join_rel_path(ws.root(), &entry.rel_path);
+        let abs = join_rel_path(ws.root(), &item.rel_path);
         if let Err(err) = open::that(&abs) {
             self.status_flash = Some(err.to_string());
             cx.notify();
@@ -714,23 +1041,25 @@ impl TaggyApp {
         let Some(ws) = &mut self.workspace else {
             return;
         };
-        let targets: Vec<EntryRecord> = self
-            .entries
+        let targets: Vec<BrowseItem> = self
+            .items
             .iter()
-            .filter(|e| self.selected_ids.contains(&e.id))
+            .filter(|i| self.selected_keys.contains(&ItemKey::from_browse(i)))
             .cloned()
             .collect();
         if targets.is_empty() {
             return;
         }
         let mut trashed = 0;
-        for entry in targets {
-            if entry.status == EntryStatus::Missing {
-                let _ = ws.purge_missing(entry.id);
+        for item in targets {
+            if item.status == EntryStatus::Missing
+                && let Some(eid) = item.entry_id
+            {
+                let _ = ws.purge_missing(eid);
                 trashed += 1;
                 continue;
             }
-            let abs = taggy_core::path::join_rel_path(ws.root(), &entry.rel_path);
+            let abs = join_rel_path(ws.root(), &item.rel_path);
             if trash::delete(&abs).is_ok() {
                 trashed += 1;
             }
@@ -745,10 +1074,13 @@ impl TaggyApp {
             return;
         };
         let paths: Vec<PathBuf> = self
-            .entries
+            .items
             .iter()
-            .filter(|e| self.selected_ids.contains(&e.id) && e.status == EntryStatus::Present)
-            .map(|e| taggy_core::path::join_rel_path(ws.root(), &e.rel_path))
+            .filter(|i| {
+                self.selected_keys.contains(&ItemKey::from_browse(i))
+                    && i.status == EntryStatus::Present
+            })
+            .map(|i| join_rel_path(ws.root(), &i.rel_path))
             .collect();
         if paths.is_empty() {
             return;
@@ -772,16 +1104,24 @@ impl TaggyApp {
         if path.is_empty() {
             return;
         }
-        let target_ids = self.selected_or_focused_ids();
+        let targets = self.selected_or_focused_targets();
         let Some(ws) = &mut self.workspace else {
             return;
         };
         match ws.ensure_tag_path(path) {
             Ok(tid) => {
-                for eid in target_ids {
-                    let _ = ws.tag_entry(eid, tid);
+                for (eid, rel, kind) in targets {
+                    match eid {
+                        Some(id) => {
+                            let _ = ws.tag_entry(id, tid);
+                        }
+                        None => {
+                            let _ = ws.tag_path(&rel, kind, tid);
+                        }
+                    }
                 }
                 self.refresh_all(cx);
+                self.sync_watcher_dirs();
                 self.status_flash = Some(format!("+{path}"));
             }
             Err(err) => {
@@ -791,14 +1131,27 @@ impl TaggyApp {
         cx.notify();
     }
 
-    pub fn tag_entries_with(&mut self, entry_ids: &[EntryId], tag_id: TagId, cx: &mut Context<Self>) {
+    pub fn tag_dragged_items(
+        &mut self,
+        targets: &[(Option<EntryId>, String, EntryKind)],
+        tag_id: TagId,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws) = &mut self.workspace else {
             return;
         };
-        for &eid in entry_ids {
-            let _ = ws.tag_entry(eid, tag_id);
+        for (eid, rel, kind) in targets {
+            match eid {
+                Some(id) => {
+                    let _ = ws.tag_entry(*id, tag_id);
+                }
+                None => {
+                    let _ = ws.tag_path(rel, *kind, tag_id);
+                }
+            }
         }
         self.refresh_all(cx);
+        self.sync_watcher_dirs();
         cx.notify();
     }
 
@@ -858,7 +1211,13 @@ impl TaggyApp {
     // Modal Helpers
     // -------------------------------------------------------------------------
 
-    pub fn open_modal(&mut self, kind: ModalKind, initial: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_modal(
+        &mut self,
+        kind: ModalKind,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.modal = kind;
         self.modal_cursor = 0;
         let val = initial.to_string();
@@ -904,12 +1263,24 @@ impl TaggyApp {
                     let item = item.clone();
                     self.close_modal(window, cx);
                     match item {
-                        QuickJumpItem::Entry(idx, eid) => {
-                            self.selected_ids.clear();
-                            self.selected_ids.insert(eid);
-                            self.focused_index = Some(idx);
-                            self.list_scroll
-                                .scroll_to_item(idx, gpui_kit::ScrollStrategy::Center);
+                        QuickJumpItem::Path(rel_path) => {
+                            let parent = taggy_core::path::rel_parent(&rel_path)
+                                .map(ToString::to_string);
+                            self.active_dir = parent;
+                            self.filter_chips.clear();
+                            self.special_terms.clear();
+                            self.refresh_items_cx(cx);
+                            self.sync_watcher_dirs();
+                            if let Some(idx) =
+                                self.items.iter().position(|i| i.rel_path == rel_path)
+                            {
+                                let key = ItemKey::from_browse(&self.items[idx]);
+                                self.selected_keys.clear();
+                                self.selected_keys.insert(key);
+                                self.focused_index = Some(idx);
+                                self.list_scroll
+                                    .scroll_to_item(idx, gpui_kit::ScrollStrategy::Center);
+                            }
                         }
                         QuickJumpItem::Tag(tid) => {
                             self.set_tag_filter(tid, false, false, cx);
@@ -920,12 +1291,15 @@ impl TaggyApp {
                     self.close_modal(window, cx);
                 }
             }
-            ModalKind::RenameEntry(eid) => {
+            ModalKind::RenamePath(old_rel) => {
                 if !trimmed.is_empty()
                     && let Some(ws) = &mut self.workspace
                 {
-                    match ws.rename_entry(eid, &trimmed) {
-                        Ok(_) => self.refresh_all(cx),
+                    match ws.rename_path(&old_rel, &trimmed) {
+                        Ok(_) => {
+                            self.reload_active_dir_children();
+                            self.refresh_all(cx);
+                        }
                         Err(err) => self.status_flash = Some(err.to_string()),
                     }
                 }
@@ -936,7 +1310,10 @@ impl TaggyApp {
                     let parent = self.active_dir.clone();
                     if let Some(ws) = &mut self.workspace {
                         match ws.create_dir(parent.as_deref(), &trimmed) {
-                            Ok(_) => self.refresh_all(cx),
+                            Ok(_) => {
+                                self.reload_active_dir_children();
+                                self.refresh_all(cx);
+                            }
                             Err(err) => self.status_flash = Some(err.to_string()),
                         }
                     }
@@ -990,7 +1367,10 @@ impl TaggyApp {
                     && let Some(ws) = &mut self.workspace
                 {
                     match ws.relink_missing(eid, &trimmed) {
-                        Ok(()) => self.refresh_all(cx),
+                        Ok(()) => {
+                            self.refresh_all(cx);
+                            self.sync_watcher_dirs();
+                        }
                         Err(err) => self.status_flash = Some(err.to_string()),
                     }
                 }
@@ -1011,11 +1391,22 @@ impl TaggyApp {
     pub fn filtered_quick_jump(&self, filter: &str) -> Vec<QuickJumpItem> {
         let f = filter.to_lowercase();
         let mut out = Vec::new();
-        for (idx, e) in self.entries.iter().enumerate() {
-            if f.is_empty() || e.rel_path.to_lowercase().contains(&f) {
-                out.push(QuickJumpItem::Entry(idx, e.id));
-                if out.len() >= 18 {
-                    break;
+        if !self.path_index.is_empty() {
+            for s in self.path_index.iter() {
+                if f.is_empty() || s.rel_path.to_lowercase().contains(&f) {
+                    out.push(QuickJumpItem::Path(s.rel_path.clone()));
+                    if out.len() >= 18 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for i in &self.items {
+                if f.is_empty() || i.rel_path.to_lowercase().contains(&f) {
+                    out.push(QuickJumpItem::Path(i.rel_path.clone()));
+                    if out.len() >= 18 {
+                        break;
+                    }
                 }
             }
         }
@@ -1041,6 +1432,7 @@ impl TaggyApp {
                 if let Some(ws) = &mut self.workspace {
                     let _ = ws.replay_oplogs();
                     self.refresh_all(cx);
+                    self.sync_watcher_dirs();
                     self.status_flash = Some("replayed".into());
                     cx.notify();
                 }
@@ -1053,20 +1445,25 @@ impl TaggyApp {
             }
             CommandId::ClearFilters => self.clear_all_filters(window, cx),
             CommandId::RelinkMissing => {
-                if let Some(e) = self.focused_entry().filter(|e| e.status == EntryStatus::Missing) {
-                    let id = e.id;
-                    let rel = e.rel_path.clone();
-                    self.open_modal(ModalKind::RelinkEntry(id), &rel, window, cx);
+                if let Some(item) = self
+                    .focused_item()
+                    .filter(|e| e.status == EntryStatus::Missing)
+                    && let Some(eid) = item.entry_id
+                {
+                    let rel = item.rel_path.clone();
+                    self.open_modal(ModalKind::RelinkEntry(eid), &rel, window, cx);
                 }
             }
             CommandId::PurgeMissing => {
-                if let Some(e) = self.focused_entry().filter(|e| e.status == EntryStatus::Missing) {
-                    let id = e.id;
-                    if let Some(ws) = &mut self.workspace {
-                        let _ = ws.purge_missing(id);
-                        self.refresh_all(cx);
-                        cx.notify();
-                    }
+                if let Some(item) = self
+                    .focused_item()
+                    .filter(|e| e.status == EntryStatus::Missing)
+                    && let Some(eid) = item.entry_id
+                    && let Some(ws) = &mut self.workspace
+                {
+                    let _ = ws.purge_missing(eid);
+                    self.refresh_all(cx);
+                    cx.notify();
                 }
             }
             CommandId::DeleteActiveTag => {
@@ -1100,47 +1497,25 @@ impl TaggyApp {
     }
 }
 
-impl TaggyApp {
-    pub fn refresh_entries_cx(&mut self, cx: &App) {
-        let Some(ws) = &self.workspace else {
-            self.entries.clear();
-            return;
-        };
-        let search_text = self.search_input.read(cx).value().to_string();
-        let mut spec = if search_text.trim().is_empty() {
-            QuerySpec::all()
-        } else {
-            ws.parse_query(&search_text).unwrap_or_default()
-        };
-        for chip in &self.filter_chips {
-            let term = match (chip.negated, chip.direct_only) {
-                (false, false) => Term::TagSubtree(chip.tag_id),
-                (false, true) => Term::TagDirect(chip.tag_id),
-                (true, false) => Term::NotTagSubtree(chip.tag_id),
-                (true, true) => Term::NotTagDirect(chip.tag_id),
-            };
-            spec.groups.push(vec![term]);
-        }
-        for st in &self.special_terms {
-            spec.groups.push(vec![st.clone()]);
-        }
-        if let Some(dir) = &self.active_dir {
-            spec.dir_scope = Some(DirScope {
-                rel_path: dir.clone(),
-                recursive: self.dir_recursive,
-            });
-        }
-        self.entries = ws.query(&spec).unwrap_or_default();
-        let present_ids: HashSet<EntryId> = self.entries.iter().map(|e| e.id).collect();
-        self.selected_ids.retain(|id| present_ids.contains(id));
-        if self.entries.is_empty() {
-            self.focused_index = None;
-        } else if let Some(idx) = self.focused_index
-            && idx >= self.entries.len()
-        {
-            self.focused_index = Some(self.entries.len() - 1);
-        }
+fn matches_dir_scope(rel_path: &str, dir_filter: Option<&str>, recursive: bool) -> bool {
+    let Some(dir) = dir_filter.filter(|d| !d.is_empty()) else {
+        return recursive || !rel_path.contains('/');
+    };
+    let prefix = format!("{dir}/");
+    let Some(rest) = rel_path.strip_prefix(&prefix) else {
+        return false;
+    };
+    recursive || !rest.contains('/')
+}
+
+fn blake3_short(s: &str) -> u64 {
+    // Simple deterministic FNV-1a 64-bit hash for local thumbnail cache filenames.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
     }
+    h
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1228,6 +1603,6 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
 
 #[derive(Debug, Clone)]
 pub enum QuickJumpItem {
-    Entry(usize, EntryId),
+    Path(String),
     Tag(TagId),
 }

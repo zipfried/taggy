@@ -74,7 +74,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                 .child(if dir_recursive { "/**" } else { "/*" })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dir_recursive = !this.dir_recursive;
-                                    this.refresh_entries_cx(cx);
+                                    this.refresh_items_cx(cx);
                                     cx.notify();
                                 })),
                         )
@@ -152,7 +152,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                             })
                             .drag_over::<DragEntries>(|s, _, _, _| s.bg(c(BG_SELECTED)))
                             .on_drop(cx.listener(move |this, drag: &DragEntries, _, cx| {
-                                this.tag_entries_with(&drag.ids, tid, cx);
+                                this.tag_dragged_items(&drag.items, tid, cx);
                             }))
                             .drag_over::<DragTag>(|s, _, _, _| {
                                 s.border_b_2().border_color(c(ACCENT))

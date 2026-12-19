@@ -8,9 +8,10 @@ use crate::state::TaggyApp;
 use crate::theme::{BG_SURFACE, BORDER, STATUSBAR_H, TEXT_MUTED, WARNING, c};
 
 pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
-    let item_count = app.entries.len();
-    let selected_count = app.selected_ids.len();
+    let item_count = app.items.len();
+    let selected_count = app.selected_keys.len();
     let missing_count = app.missing_count;
+    let scanning = app.scanning;
     let flash = app.status_flash.clone();
 
     div()
@@ -27,6 +28,7 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
         .text_xs()
         .text_color(c(TEXT_MUTED))
         .child(format!("{item_count} items"))
+        .when(scanning, |el| el.child("scanning…"))
         .when(missing_count > 0, |el| {
             el.child(
                 div()
