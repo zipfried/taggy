@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::str::FromStr;
 
 use rusqlite::types::Value;
@@ -369,22 +368,8 @@ impl Workspace {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         if !records.is_empty() {
-            let mut tags_map: HashMap<EntryId, Vec<TagId>> = HashMap::new();
-            let mut tstmt = self.conn.prepare(
-                "SELECT et.entry_id, et.tag_id
-                 FROM entry_tags et
-                 JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
-                 ORDER BY t.name COLLATE NOCASE ASC",
-            )?;
-            let rows = tstmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (eid_s, tid_s) = row?;
-                if let (Ok(eid), Ok(tid)) = (EntryId::from_str(&eid_s), TagId::from_str(&tid_s)) {
-                    tags_map.entry(eid).or_default().push(tid);
-                }
-            }
+            let ids: Vec<EntryId> = records.iter().map(|r| r.id).collect();
+            let mut tags_map = self.tags_for_entry_ids(&ids)?;
             for rec in &mut records {
                 if let Some(t) = tags_map.remove(&rec.id) {
                     rec.explicit_tags = t;

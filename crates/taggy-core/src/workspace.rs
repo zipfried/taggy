@@ -1208,6 +1208,64 @@ impl Workspace {
             .collect())
     }
 
+    /// Load explicit tags only for the given entry IDs (chunked IN clauses to stay under
+    /// SQLite's parameter limit and avoid full-table scans on `entry_tags`).
+    pub(crate) fn tags_for_entry_ids(
+        &self,
+        ids: &[EntryId],
+    ) -> Result<HashMap<EntryId, Vec<TagId>>> {
+        let mut by_id: HashMap<EntryId, Vec<TagId>> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(by_id);
+        }
+        const CHUNK: usize = 500;
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT et.entry_id, et.tag_id
+                 FROM entry_tags et
+                 JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
+                 WHERE et.entry_id IN ({placeholders})
+                 ORDER BY t.name COLLATE NOCASE ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_iter = chunk.iter().map(|id| id.to_string());
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_iter), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (es, ts) = row?;
+                if let (Ok(eid), Ok(tid)) = (EntryId::from_str(&es), TagId::from_str(&ts)) {
+                    by_id.entry(eid).or_default().push(tid);
+                }
+            }
+        }
+        Ok(by_id)
+    }
+
+    /// Map each active tag ID to the set of its ancestor tag IDs (including self).
+    pub fn tag_closure_ancestors(&self) -> Result<HashMap<TagId, HashSet<TagId>>> {
+        let mut map: HashMap<TagId, HashSet<TagId>> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT tc.descendant_id, tc.ancestor_id
+             FROM tag_closure tc
+             JOIN tags td ON td.id = tc.descendant_id AND td.deleted = 0
+             JOIN tags ta ON ta.id = tc.ancestor_id AND ta.deleted = 0",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (ds, as_) = row?;
+            if let (Ok(did), Ok(aid)) = (TagId::from_str(&ds), TagId::from_str(&as_)) {
+                map.entry(did).or_default().insert(aid);
+            }
+        }
+        Ok(map)
+    }
+
     /// Return all explicit tags plus all implied ancestor tags.
     pub fn entry_effective_tags(&self, entry_id: EntryId) -> Result<HashSet<TagId>> {
         let mut stmt = self.conn.prepare(
@@ -1292,22 +1350,8 @@ impl Workspace {
         }
 
         if !managed_here.is_empty() {
-            let mut tstmt = self.conn.prepare(
-                "SELECT et.entry_id, et.tag_id
-                 FROM entry_tags et
-                 JOIN tags t ON t.id = et.tag_id AND t.deleted = 0
-                 ORDER BY t.name COLLATE NOCASE ASC",
-            )?;
-            let mut by_id: HashMap<EntryId, Vec<TagId>> = HashMap::new();
-            let rows = tstmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (es, ts) = row?;
-                if let (Ok(eid), Ok(tid)) = (EntryId::from_str(&es), TagId::from_str(&ts)) {
-                    by_id.entry(eid).or_default().push(tid);
-                }
-            }
+            let ids: Vec<EntryId> = managed_here.values().map(|r| r.id).collect();
+            let mut by_id = self.tags_for_entry_ids(&ids)?;
             for rec in managed_here.values_mut() {
                 if let Some(tags) = by_id.remove(&rec.id) {
                     rec.explicit_tags = tags;
