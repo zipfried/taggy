@@ -195,7 +195,7 @@ pub fn read_all_ops(root: &Path) -> Result<(Vec<Op>, HashMap<String, u64>)> {
         }
     }
 
-    ops.sort_by(|a, b| (a.hlc, a.op_id).cmp(&(b.hlc, b.op_id)));
+    ops.sort_by_key(|a| (a.hlc, a.op_id));
     Ok((ops, file_sizes))
 }
 
@@ -270,7 +270,7 @@ pub fn replay_ops_into_db(
     file_sizes: &HashMap<String, u64>,
 ) -> Result<()> {
     let mut sorted: Vec<&Op> = ops.iter().collect();
-    sorted.sort_by(|a, b| (a.hlc, a.op_id).cmp(&(b.hlc, b.op_id)));
+    sorted.sort_by_key(|a| (a.hlc, a.op_id));
 
     let mut tags: HashMap<TagId, TagState> = HashMap::new();
     let mut entries: HashMap<EntryId, EntryState> = HashMap::new();

@@ -176,8 +176,10 @@ impl Workspace {
     /// - L3: file `size -> quick_hash -> full blake3` / dir Jaccard signature
     /// - L4: mark unmatched managed entries as `missing` (preserving all tags)
     pub fn reconcile(&mut self) -> Result<ReconcileReport> {
-        let mut report = ReconcileReport::default();
-        report.synced_oplogs = self.sync_oplogs_if_needed()?;
+        let mut report = ReconcileReport {
+            synced_oplogs: self.sync_oplogs_if_needed()?,
+            ..Default::default()
+        };
 
         let disk_items = scan_disk(self)?;
         let db_entries = load_db_entries(self)?;
@@ -686,12 +688,14 @@ fn set_local_file_id(
     Ok(())
 }
 
+type MatchPair = (DbEntry, usize);
+
 fn match_l3(
     root: &Path,
     missing: &[DbEntry],
     disk: &[DiskItem],
     unmatched_disk: &[usize],
-) -> (Vec<(DbEntry, usize)>, Vec<(DbEntry, usize)>) {
+) -> (Vec<MatchPair>, Vec<MatchPair>) {
     // Files: size -> quick_hash -> content_hash with path affinity disambiguation.
     let mut disk_quick_cache: HashMap<usize, Option<String>> = HashMap::new();
     let mut disk_full_cache: HashMap<usize, Option<String>> = HashMap::new();
@@ -746,7 +750,7 @@ fn match_l3(
         if scored.is_empty() {
             continue;
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         // Auto-relink ONLY if there is a unique best candidate.
         if scored.len() == 1 || scored[0].0 > scored[1].0 {
             let best = scored[0].1;
@@ -802,7 +806,7 @@ fn match_l3(
         if scored.is_empty() {
             continue;
         }
-        scored.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        scored.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
         if scored.len() == 1 || (scored[0].0, scored[0].1) > (scored[1].0, scored[1].1) {
             let best = scored[0].2;
             used_disk.insert(best);

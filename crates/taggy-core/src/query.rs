@@ -143,10 +143,10 @@ impl Workspace {
             _ => {}
         }
 
-        if let Some(r) = tok.strip_prefix("-=").or_else(|| tok.strip_prefix("=-")) {
-            if !r.is_empty() {
-                return self.resolve_tag_term(r, true, true);
-            }
+        if let Some(r) = tok.strip_prefix("-=").or_else(|| tok.strip_prefix("=-"))
+            && !r.is_empty()
+        {
+            return self.resolve_tag_term(r, true, true);
         }
         let (negated, rest) = if let Some(r) = tok.strip_prefix('-') {
             (true, r)
@@ -159,10 +159,8 @@ impl Workspace {
             (false, rest)
         };
 
-        if negated || direct {
-            if !rest.is_empty() {
-                return self.resolve_tag_term(rest, negated, direct);
-            }
+        if (negated || direct) && !rest.is_empty() {
+            return self.resolve_tag_term(rest, negated, direct);
         }
 
         // Plain token: try resolving as a tag path / leaf name first; fallback to FTS text.

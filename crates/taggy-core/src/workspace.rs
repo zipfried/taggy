@@ -610,36 +610,47 @@ impl Workspace {
     /// - Promotes an unmanaged entry to managed and emits `UpsertEntry` before `TagEntry`.
     pub fn tag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
         self.get_tag(tag_id)?;
-        let (kind, rel_path, managed, size, mtime_ms, mut quick_hash, mut content_hash, mut dir_sig): (
-            String,
-            String,
-            i64,
-            Option<i64>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ) = self
+        struct RawEntry {
+            kind: String,
+            rel_path: String,
+            managed: i64,
+            size: Option<i64>,
+            mtime_ms: Option<i64>,
+            quick_hash: Option<String>,
+            content_hash: Option<String>,
+            dir_sig: Option<String>,
+        }
+        let raw = self
             .conn
             .query_row(
                 "SELECT kind, rel_path, managed, size, mtime_ms, quick_hash, content_hash, dir_sig
                  FROM entries WHERE id = ?1",
                 params![entry_id.to_string()],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
+                    Ok(RawEntry {
+                        kind: r.get(0)?,
+                        rel_path: r.get(1)?,
+                        managed: r.get(2)?,
+                        size: r.get(3)?,
+                        mtime_ms: r.get(4)?,
+                        quick_hash: r.get(5)?,
+                        content_hash: r.get(6)?,
+                        dir_sig: r.get(7)?,
+                    })
                 },
             )
             .optional()?
             .ok_or(TaggyError::EntryNotFound(entry_id))?;
+        let RawEntry {
+            kind,
+            rel_path,
+            managed,
+            size,
+            mtime_ms,
+            mut quick_hash,
+            mut content_hash,
+            mut dir_sig,
+        } = raw;
 
         // Check if entry already holds tag_id or any descendant (no-op to avoid downgrading).
         let covered: bool = self.conn.query_row(
