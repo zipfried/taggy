@@ -237,7 +237,7 @@ pub fn probe_image_dimensions(abs_path: &Path) -> Option<(u32, u32)> {
     None
 }
 
-fn fnv1a_64(s: &str) -> u64 {
+pub fn fnv1a_64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
         h ^= *b as u64;

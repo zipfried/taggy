@@ -518,7 +518,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                             let is_missing = item.status == EntryStatus::Missing;
                             let rel = item.rel_path.clone();
                             let name = taggy_core::path::rel_name(&rel).to_string();
-                            let thumb = this.thumb_paths.get(&rel).cloned();
+                            let thumb = this.preview.thumb_paths.get(&rel).cloned();
                             let has_thumb = thumb.is_some();
                             let is_video = PreviewKind::classify(&rel, item.kind == EntryKind::Dir)
                                 == PreviewKind::Video;

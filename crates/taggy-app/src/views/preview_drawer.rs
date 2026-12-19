@@ -17,11 +17,11 @@ const DRAWER_W: f32 = 280.0;
 
 pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let entry = app.focused_item().cloned();
-    let auto_audition = app.auto_audition;
-    let preview_data = app.preview_data.clone();
+    let auto_audition = app.preview.auto_audition;
+    let preview_data = app.preview.data.clone();
 
     let is_audio_playing = match &preview_data {
-        Some(PreviewData::Audio { path, .. }) => app.audio_player.is_playing(path),
+        Some(PreviewData::Audio { path, .. }) => app.preview.audio_player.is_playing(path),
         _ => false,
     };
 
@@ -290,6 +290,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 if this
+                                                                    .preview
                                                                     .audio_player
                                                                     .is_playing(&play_path)
                                                                 {

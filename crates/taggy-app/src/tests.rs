@@ -44,13 +44,13 @@ fn lazy_init_quick_tag_antichain_and_direct_filter(cx: &mut TestAppContext) {
         assert!(app.workspace.is_some());
         assert!(app.uninitialized_dir.is_none());
         assert_eq!(app.items.len(), 3);
-        let db_count: i64 = app
+        let db_count = app
             .workspace
             .as_ref()
             .unwrap()
-            .conn()
-            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
-            .unwrap();
+            .state()
+            .present_path_to_entry
+            .len();
         assert_eq!(db_count, 0);
     });
 
@@ -72,10 +72,7 @@ fn lazy_init_quick_tag_antichain_and_direct_filter(cx: &mut TestAppContext) {
         app.apply_quick_tag_text("foo/bar", cx);
 
         let ws = app.workspace.as_ref().unwrap();
-        let db_count: i64 = ws
-            .conn()
-            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
-            .unwrap();
+        let db_count = ws.state().present_path_to_entry.len();
         assert_eq!(db_count, 2);
 
         let foo = ws.resolve_tag_path("foo").unwrap().unwrap();
@@ -94,8 +91,8 @@ fn lazy_init_quick_tag_antichain_and_direct_filter(cx: &mut TestAppContext) {
             .unwrap()
             .entry_id
             .unwrap();
-        assert_eq!(ws.entry_explicit_tags(a_id).unwrap(), vec![foo]);
-        assert_eq!(ws.entry_explicit_tags(b_id).unwrap(), vec![bar]);
+        assert_eq!(ws.entry_explicit_tags(a_id), vec![foo]);
+        assert_eq!(ws.entry_explicit_tags(b_id), vec![bar]);
         foo
     });
 
@@ -264,16 +261,22 @@ fn orphan_crdt_tag_renders_at_root_and_sort_order_applies(cx: &mut TestAppContex
     let tags = vec![TagRecord {
         id: orphan_id,
         parent_id: Some(missing_parent),
-        group_id: None,
+        is_group: false,
         name: "orphan".into(),
         color: None,
         sort_order: 0,
     }];
-    let paths = crate::model::build_tag_paths(&tags);
-    let rows = crate::model::build_tag_tree_rows(&tags, &paths, &HashMap::new(), &HashSet::new());
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].name, "orphan");
-    assert_eq!(rows[0].depth, 0);
+    let tree = crate::model::build_sidebar_tag_tree(
+        &tags,
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert_eq!(tree.len(), 1);
+    assert!(matches!(
+        &tree[0],
+        crate::model::SidebarTagNode::Tag { row, .. } if row.name == "orphan" && row.parent_id.is_none()
+    ));
 
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("alpha.wav"), b"1").unwrap();
@@ -303,6 +306,15 @@ fn reorder_and_nudge_tags_update_sidebar_rows(cx: &mut TestAppContext) {
     let dir = tempdir().unwrap();
     let app = setup(cx, Some(dir.path().to_path_buf()));
 
+    let top_names = |tree: &[crate::model::SidebarTagNode]| -> Vec<String> {
+        tree.iter()
+            .filter_map(|n| match n {
+                crate::model::SidebarTagNode::Tag { row, .. } => Some(row.name.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
     let (a, b, c) = app.update(cx, |app, cx| {
         app.init_current_dir(cx);
         let ws = app.workspace.as_mut().unwrap();
@@ -310,40 +322,16 @@ fn reorder_and_nudge_tags_update_sidebar_rows(cx: &mut TestAppContext) {
         let b = ws.create_tag(None, "beta", None).unwrap();
         let c = ws.create_tag(None, "gamma", None).unwrap();
         app.refresh_all(cx);
-        let names: Vec<_> = app
-            .tag_rows
-            .iter()
-            .filter_map(|r| match r {
-                crate::model::SidebarTagRow::Tag(t) => Some(t.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(names, vec!["alpha", "beta", "gamma"]);
+        assert_eq!(top_names(&app.tag_tree), vec!["alpha", "beta", "gamma"]);
         (a, b, c)
     });
 
     app.update(cx, |app, cx| {
         app.reorder_tag(c, None, Some(a), None, cx);
-        let names: Vec<_> = app
-            .tag_rows
-            .iter()
-            .filter_map(|r| match r {
-                crate::model::SidebarTagRow::Tag(t) => Some(t.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(names, vec!["gamma", "alpha", "beta"]);
+        assert_eq!(top_names(&app.tag_tree), vec!["gamma", "alpha", "beta"]);
 
         app.nudge_tag_order(b, -1, cx);
-        let names: Vec<_> = app
-            .tag_rows
-            .iter()
-            .filter_map(|r| match r {
-                crate::model::SidebarTagRow::Tag(t) => Some(t.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(names, vec!["gamma", "beta", "alpha"]);
+        assert_eq!(top_names(&app.tag_tree), vec!["gamma", "beta", "alpha"]);
     });
 }
 
@@ -369,7 +357,15 @@ fn new_tag_modal_enter_does_not_open_selected_folder(cx: &mut TestAppContext) {
                 Some("drums")
             );
             // Open the NewTag modal (same action as clicking the Tags + button).
-            app.open_modal(crate::model::ModalKind::NewTag(None), "kick", window, cx);
+            app.open_modal(
+                crate::model::ModalKind::NewTag {
+                    parent_id: None,
+                    is_group: false,
+                },
+                "kick",
+                window,
+                cx,
+            );
         });
     });
 
@@ -407,7 +403,7 @@ fn unmanaged_filters_ext_size_date_res_and_orientation(cx: &mut TestAppContext) 
             app.update(cx, |app, cx| {
                 app.search_input
                     .update(cx, |s, cx| s.set_value(q, window, cx));
-                app.refresh_items_cx(cx);
+                app.refresh_items(cx);
             });
         });
         vcx.read(|cx| {
@@ -439,7 +435,7 @@ fn unmanaged_filters_ext_size_date_res_and_orientation(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn tag_groups_organize_collapse_reorder_and_delete_safely(cx: &mut TestAppContext) {
-    use crate::model::{SidebarTagNode, SidebarTagRow};
+    use crate::model::SidebarTagNode;
     use crate::state::AssignGroupCandidate;
 
     let dir = tempdir().unwrap();
@@ -448,38 +444,48 @@ fn tag_groups_organize_collapse_reorder_and_delete_safely(cx: &mut TestAppContex
     let app = setup(cx, Some(dir.path().to_path_buf()));
     let (g1, g2, g4, t_a, t_c, t_e) = app.update(cx, |app, cx| {
         app.init_current_dir(cx);
-        // Build interleaved layout: G1(A, B), C, G2(D), G4(F), E
-        let g1 = app.create_tag_group("G1", cx).unwrap();
+        let g1 = app.create_group(None, "G1", cx).unwrap();
         let ws = app.workspace.as_mut().unwrap();
-        let t_a = ws.create_tag_in_group(Some(g1), "A", None).unwrap();
-        let _t_b = ws.create_tag_in_group(Some(g1), "B", None).unwrap();
+        let t_a = ws.create_tag(Some(g1), "A", None).unwrap();
+        let _t_b = ws.create_tag(Some(g1), "B", None).unwrap();
         let t_c = ws.create_tag(None, "C", None).unwrap();
-        let g2 = ws.create_tag_group("G2").unwrap();
-        let _t_d = ws.create_tag_in_group(Some(g2), "D", None).unwrap();
-        let g4 = ws.create_tag_group("G4").unwrap();
-        let _t_f = ws.create_tag_in_group(Some(g4), "F", None).unwrap();
+        let g2 = ws.create_group(None, "G2").unwrap();
+        let _t_d = ws.create_tag(Some(g2), "D", None).unwrap();
+        let g4 = ws.create_group(None, "G4").unwrap();
+        let _t_f = ws.create_tag(Some(g4), "F", None).unwrap();
         let t_e = ws.create_tag(None, "E", None).unwrap();
         app.refresh_all(cx);
         (g1, g2, g4, t_a, t_c, t_e)
     });
 
-    let summarize = |rows: &[SidebarTagRow]| -> Vec<String> {
-        rows.iter()
-            .map(|r| match r {
-                SidebarTagRow::GroupHeader {
+    fn summarize(nodes: &[SidebarTagNode], depth: usize, out: &mut Vec<String>) {
+        for n in nodes {
+            match n {
+                SidebarTagNode::Group {
                     name,
                     tag_count,
-                    display_depth,
+                    children,
                     ..
-                } => format!("G:{display_depth}:{name}({tag_count})"),
-                SidebarTagRow::Tag(t) => format!("T:{}:{}", t.display_depth, t.name),
-            })
-            .collect()
+                } => {
+                    out.push(format!("G:{depth}:{name}({tag_count})"));
+                    summarize(children, depth + 1, out);
+                }
+                SidebarTagNode::Tag { row, children } => {
+                    out.push(format!("T:{depth}:{}", row.name));
+                    summarize(children, depth + 1, out);
+                }
+            }
+        }
+    }
+    let flat = |nodes: &[SidebarTagNode]| -> Vec<String> {
+        let mut out = Vec::new();
+        summarize(nodes, 0, &mut out);
+        out
     };
 
     app.read_with(cx, |app, _| {
         assert_eq!(
-            summarize(&app.tag_rows),
+            flat(&app.tag_tree),
             vec![
                 "G:0:G1(2)",
                 "T:1:A",
@@ -492,7 +498,6 @@ fn tag_groups_organize_collapse_reorder_and_delete_safely(cx: &mut TestAppContex
                 "T:0:E",
             ]
         );
-        // Tag names are never prefixed with group name
         assert!(matches!(
             &app.tag_tree[0],
             SidebarTagNode::Group { name, children, .. }
@@ -503,11 +508,11 @@ fn tag_groups_organize_collapse_reorder_and_delete_safely(cx: &mut TestAppContex
     // Collapse G1 and reorder G4 before G2
     app.update(cx, |app, cx| {
         app.toggle_tag_group_expanded(g1, cx);
-        app.reorder_tag_group(g4, Some(g2), None, cx);
+        app.reorder_tag(g4, None, Some(g2), None, cx);
     });
     app.read_with(cx, |app, _| {
         assert_eq!(
-            summarize(&app.tag_rows),
+            flat(&app.tag_tree),
             vec![
                 "G:0:G1(2)",
                 "T:0:C",
@@ -523,10 +528,7 @@ fn tag_groups_organize_collapse_reorder_and_delete_safely(cx: &mut TestAppContex
     // AssignTagGroup candidates include only same-scope groups, Ungrouped, and CreateNew
     app.read_with(cx, |app, _| {
         let cands = app.assign_group_candidates(t_e, "g1");
-        assert_eq!(
-            cands,
-            vec![AssignGroupCandidate::Existing(g1, "G1".into())]
-        );
+        assert_eq!(cands, vec![AssignGroupCandidate::Existing(g1, "G1".into())]);
         let partial = app.assign_group_candidates(t_e, "g");
         assert_eq!(
             partial,
@@ -544,62 +546,65 @@ fn tag_groups_organize_collapse_reorder_and_delete_safely(cx: &mut TestAppContex
 
     // Non-root tag groups under C + empty child group sets has_children on C + scoped candidates
     let (g_sub, g_sub2, t_sub_tag) = app.update(cx, |app, cx| {
-        let g_sub = app.create_tag_group_in(Some(t_c), None, "Sub", cx).unwrap();
-        let g_sub2 = app
-            .create_tag_group_in(Some(t_c), Some(g_sub), "Inner", cx)
-            .unwrap();
+        let g_sub = app.create_group(Some(t_c), "Sub", cx).unwrap();
+        let g_sub2 = app.create_group(Some(g_sub), "Inner", cx).unwrap();
         let t_sub_tag = app
             .workspace
             .as_mut()
             .unwrap()
-            .create_tag_in_group(Some(g_sub2), "leaf", None)
+            .create_tag(Some(g_sub2), "leaf", None)
             .unwrap();
         app.refresh_all(cx);
         (g_sub, g_sub2, t_sub_tag)
     });
     app.read_with(cx, |app, _| {
-        let c_row = app
-            .tag_rows
-            .iter()
-            .find_map(|r| match r {
-                SidebarTagRow::Tag(t) if t.tag_id == t_c => Some(t),
-                _ => None,
-            })
-            .unwrap();
-        assert!(c_row.has_children);
+        let c_has_children = app.tag_tree.iter().find_map(|n| match n {
+            SidebarTagNode::Tag { row, .. } if row.tag_id == t_c => Some(row.has_children),
+            _ => None,
+        });
+        assert_eq!(c_has_children, Some(true));
         let leaf_cands = app.assign_group_candidates(t_sub_tag, "");
         assert!(leaf_cands.contains(&AssignGroupCandidate::Existing(g_sub, "Sub".into())));
         assert!(leaf_cands.contains(&AssignGroupCandidate::Existing(
             g_sub2,
             "Sub / Inner".into()
         )));
-        assert!(!leaf_cands.iter().any(|c| matches!(c, AssignGroupCandidate::Existing(id, _) if *id == g1)));
-        // Tagging still uses normal tag name/path without group prefix
-        assert_eq!(app.tag_paths.get(&t_sub_tag).map(String::as_str), Some("C/leaf"));
+        assert!(
+            !leaf_cands
+                .iter()
+                .any(|c| matches!(c, AssignGroupCandidate::Existing(id, _) if *id == g1))
+        );
+        assert_eq!(
+            app.tag_paths.get(&t_sub_tag).map(String::as_str),
+            Some("C/leaf")
+        );
     });
 
-    // Moving t_sub_tag to Ungrouped keeps parent C
+    // Moving t_sub_tag to Ungrouped keeps semantic parent C
     app.update(cx, |app, cx| {
-        app.set_tag_group(t_sub_tag, None, cx);
+        app.move_tag(t_sub_tag, Some(t_c), cx);
     });
     app.read_with(cx, |app, _| {
         let t = app.tags.iter().find(|t| t.id == t_sub_tag).unwrap();
         assert_eq!(t.parent_id, Some(t_c));
-        assert_eq!(t.group_id, None);
+        assert_eq!(
+            app.tag_paths.get(&t_sub_tag).map(String::as_str),
+            Some("C/leaf")
+        );
     });
 
-    // Tagging song.wav and deleting G1 keeps A filterable
+    // Tagging song.wav and deleting G1 keeps A filterable and promotes A to root
     app.update(cx, |app, cx| {
         let key = ItemKey::from_browse(app.items.iter().find(|e| e.rel_path == "song.wav").unwrap());
         app.selected_keys.clear();
         app.selected_keys.insert(key);
         app.apply_quick_tag_text("A", cx);
-        app.delete_tag_group(g1, cx);
+        app.delete_tag(g1, taggy_core::DeleteTagMode::PromoteChildren, cx);
         app.set_tag_filter(t_a, false, false, cx);
     });
     app.read_with(cx, |app, _| {
         let paths: Vec<_> = app.items.iter().map(|i| i.rel_path.as_str()).collect();
         assert_eq!(paths, vec!["song.wav"]);
-        assert!(app.tags.iter().any(|t| t.id == t_a && t.group_id.is_none()));
+        assert!(app.tags.iter().any(|t| t.id == t_a && t.parent_id.is_none()));
     });
 }

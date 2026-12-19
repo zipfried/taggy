@@ -19,7 +19,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
     let view_mode = app.view_mode;
     let sort_order = app.sort_order;
     let sidebar_visible = app.sidebar_visible;
-    let preview_open = app.preview_open;
+    let preview_open = app.preview.open;
     let chips = app.filter_chips.clone();
     let special_terms = app.special_terms.clone();
     let active_dir = app.active_dir.clone();
@@ -148,7 +148,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                         .child(if dir_recursive { "**" } else { "*" })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dir_recursive = !this.dir_recursive;
-                                            this.refresh_items_cx(cx);
+                                            this.refresh_items(cx);
                                             cx.notify();
                                         })),
                                 )

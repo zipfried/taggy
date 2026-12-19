@@ -24,9 +24,8 @@ impl Render for TaggyApp {
             self.search_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
-        self.flush_pending_probe(cx);
         let sidebar_visible = self.sidebar_visible;
-        let preview_open = self.preview_open;
+        let preview_open = self.preview.open;
         let vp_w: f32 = window.viewport_size().width.into();
         let sb_w: f32 = if sidebar_visible {
             self.sidebar_width.into()
@@ -78,7 +77,15 @@ impl Render for TaggyApp {
             }))
             .on_action(cx.listener(|this, _: &actions::NewTag, window, cx| {
                 if this.workspace.is_some() {
-                    this.open_modal(ModalKind::NewTag(None), "", window, cx);
+                    this.open_modal(
+                        ModalKind::NewTag {
+                            parent_id: None,
+                            is_group: false,
+                        },
+                        "",
+                        window,
+                        cx,
+                    );
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::RefreshReconcile, _, cx| {
@@ -165,7 +172,6 @@ impl Render for TaggyApp {
             .child(views::statusbar::render_statusbar(self, cx))
             .when_some(overlay, |el, modal| el.child(modal))
             .when_some(context_menu, |el, menu| el.child(menu))
-            .when(window.is_window_active(), |el| el)
     }
 }
 

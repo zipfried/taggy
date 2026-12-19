@@ -4,11 +4,8 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
     px, uniform_list,
 };
-use taggy_core::SidebarItemId;
 
-use crate::model::{
-    ContextMenuTarget, DragEntries, DragTag, DragTagGroup, ModalKind, SidebarMode, SidebarTagNode,
-};
+use crate::model::{ContextMenuTarget, DragEntries, DragTag, ModalKind, SidebarMode, SidebarTagNode};
 use crate::state::TaggyApp;
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H,
@@ -46,7 +43,6 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
         .border_r_1()
         .border_color(c(BORDER))
         .overflow_hidden()
-        // Ultra-compact mode switcher header (no prose/subtitles)
         .child(
             div()
                 .flex()
@@ -95,9 +91,9 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_modal(
-                                        ModalKind::NewTagGroup {
-                                            parent_tag_id: None,
-                                            parent_group_id: None,
+                                        ModalKind::NewTag {
+                                            parent_id: None,
+                                            is_group: true,
                                         },
                                         "",
                                         window,
@@ -120,20 +116,25 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                             .text_color(c(TEXT_MUTED))
                             .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
                             .child(Icon::new(IconName::Plus).with_size(Size::XSmall))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                match this.sidebar_mode {
-                                    SidebarMode::Tags => {
-                                        this.open_modal(ModalKind::NewTag(None), "", window, cx);
-                                    }
-                                    SidebarMode::Dirs => {
-                                        this.open_modal(ModalKind::NewFolder, "", window, cx);
-                                    }
+                            .on_click(cx.listener(|this, _, window, cx| match this.sidebar_mode {
+                                SidebarMode::Tags => {
+                                    this.open_modal(
+                                        ModalKind::NewTag {
+                                            parent_id: None,
+                                            is_group: false,
+                                        },
+                                        "",
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                SidebarMode::Dirs => {
+                                    this.open_modal(ModalKind::NewFolder, "", window, cx);
                                 }
                             })),
                     )
                 }),
         )
-        // Tree body
         .child(
             div()
                 .id("sidebar-body")
@@ -157,7 +158,6 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                             .py(px(2.0))
                             .gap(px(1.0))
                             .children(tag_nodes)
-                            // Drop zone to promote any dragged root-scoped group or tag back to root
                             .child(
                                 div()
                                     .id("tag-root-drop")
@@ -165,20 +165,8 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                     .h(px(36.0))
                                     .flex_shrink_0()
                                     .drag_over::<DragTag>(|s, _, _, _| s.bg(c(0x23262e)))
-                                    .drag_over::<DragTagGroup>(|s, drag: &DragTagGroup, _, _| {
-                                        if drag.parent_tag_id.is_none() {
-                                            s.bg(c(0x23262e))
-                                        } else {
-                                            s
-                                        }
-                                    })
                                     .on_drop(cx.listener(|this, drag: &DragTag, _, cx| {
                                         this.move_tag(drag.tag_id, None, cx);
-                                    }))
-                                    .on_drop(cx.listener(|this, drag: &DragTagGroup, _, cx| {
-                                        if drag.parent_tag_id.is_none() {
-                                            this.move_tag_group(drag.group_id, None, cx);
-                                        }
                                     }))
                                     .when(has_ws, |el| {
                                         el.on_mouse_down(
@@ -324,7 +312,6 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                             .track_scroll(&app.dir_scroll),
                         ),
                     )
-                    // Drop zone to move dragged entries back to workspace root
                     .child(
                         div()
                             .id("dir-root-drop")
@@ -339,6 +326,78 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
         )
 }
 
+fn render_drop_zones(
+    prefix: &'static str,
+    target_id: taggy_core::TagId,
+    target_parent: Option<taggy_core::TagId>,
+    edge_h: f32,
+    cx: &mut Context<TaggyApp>,
+) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(SharedString::from(format!("{prefix}-before-{target_id}")))
+                .w_full()
+                .h(px(edge_h))
+                .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
+                    if drag.tag_id != target_id {
+                        s.border_t_2().border_color(c(ACCENT))
+                    } else {
+                        s
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
+                    cx.stop_propagation();
+                    if drag.tag_id != target_id {
+                        this.reorder_tag(drag.tag_id, target_parent, Some(target_id), None, cx);
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{prefix}-in-{target_id}")))
+                .w_full()
+                .flex_1()
+                .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
+                    if drag.tag_id != target_id {
+                        s.bg(c(ACCENT_SUBTLE)).border_1().border_color(c(ACCENT))
+                    } else {
+                        s
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
+                    cx.stop_propagation();
+                    if drag.tag_id != target_id {
+                        this.move_tag(drag.tag_id, Some(target_id), cx);
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{prefix}-after-{target_id}")))
+                .w_full()
+                .h(px(edge_h))
+                .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
+                    if drag.tag_id != target_id {
+                        s.border_b_2().border_color(c(ACCENT))
+                    } else {
+                        s
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
+                    cx.stop_propagation();
+                    if drag.tag_id != target_id {
+                        this.reorder_tag(drag.tag_id, target_parent, None, Some(target_id), cx);
+                    }
+                })),
+        )
+        .into_any_element()
+}
+
 fn render_sidebar_node(
     node: &SidebarTagNode,
     group_nesting: usize,
@@ -349,26 +408,24 @@ fn render_sidebar_node(
     match node {
         SidebarTagNode::Group {
             group_id,
-            parent_tag_id,
-            parent_group_id,
+            parent_id,
             name,
             tag_count,
             expanded,
             children,
         } => {
             let gid = *group_id;
-            let pt = *parent_tag_id;
-            let pg = *parent_group_id;
+            let parent = *parent_id;
             let is_expanded = *expanded;
             let bg_hex = if group_nesting.is_multiple_of(2) {
                 GROUP_BG_EVEN
             } else {
                 GROUP_BG_ODD
             };
-            let drag_group = DragTagGroup {
-                group_id: gid,
-                parent_tag_id: pt,
-                name: name.clone(),
+            let drag_payload = DragTag {
+                tag_id: gid,
+                is_group: true,
+                label: name.clone(),
             };
             let child_elements: Vec<AnyElement> = if is_expanded {
                 children
@@ -397,132 +454,12 @@ fn render_sidebar_node(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.open_context_menu(ContextMenuTarget::TagGroup(gid), ev.position, cx);
+                        this.open_context_menu(ContextMenuTarget::Tag(gid), ev.position, cx);
                     }),
                 )
-                .on_drag(drag_group, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 .when(has_active_drag, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("grp-drop-before-{gid}")))
-                                    .w_full()
-                                    .h(px(5.0))
-                                    .drag_over::<DragTag>(|s, _, _, _| {
-                                        s.border_t_2().border_color(c(ACCENT))
-                                    })
-                                    .drag_over::<DragTagGroup>(move |s, drag: &DragTagGroup, _, _| {
-                                        if drag.parent_tag_id == pt && drag.group_id != gid {
-                                            s.border_t_2().border_color(c(ACCENT))
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                                        cx.stop_propagation();
-                                        this.reorder_tag_in_container(
-                                            drag.tag_id,
-                                            pt,
-                                            pg,
-                                            Some(SidebarItemId::Group(gid)),
-                                            None,
-                                            cx,
-                                        );
-                                    }))
-                                    .on_drop(cx.listener(
-                                        move |this, drag: &DragTagGroup, _, cx| {
-                                            cx.stop_propagation();
-                                            if drag.parent_tag_id == pt && drag.group_id != gid {
-                                                this.reorder_tag_group_in(
-                                                    drag.group_id,
-                                                    pg,
-                                                    Some(SidebarItemId::Group(gid)),
-                                                    None,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("grp-drop-in-{gid}")))
-                                    .w_full()
-                                    .flex_1()
-                                    .drag_over::<DragTag>(|s, _, _, _| {
-                                        s.bg(c(ACCENT_SUBTLE))
-                                            .border_1()
-                                            .border_color(c(ACCENT))
-                                    })
-                                    .drag_over::<DragTagGroup>(move |s, drag: &DragTagGroup, _, _| {
-                                        if drag.parent_tag_id == pt && drag.group_id != gid {
-                                            s.bg(c(ACCENT_SUBTLE))
-                                                .border_1()
-                                                .border_color(c(ACCENT))
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                                        cx.stop_propagation();
-                                        this.set_tag_group(drag.tag_id, Some(gid), cx);
-                                    }))
-                                    .on_drop(cx.listener(
-                                        move |this, drag: &DragTagGroup, _, cx| {
-                                            cx.stop_propagation();
-                                            if drag.parent_tag_id == pt && drag.group_id != gid {
-                                                this.move_tag_group(drag.group_id, Some(gid), cx);
-                                            }
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("grp-drop-after-{gid}")))
-                                    .w_full()
-                                    .h(px(5.0))
-                                    .drag_over::<DragTag>(|s, _, _, _| {
-                                        s.border_b_2().border_color(c(ACCENT))
-                                    })
-                                    .drag_over::<DragTagGroup>(move |s, drag: &DragTagGroup, _, _| {
-                                        if drag.parent_tag_id == pt && drag.group_id != gid {
-                                            s.border_b_2().border_color(c(ACCENT))
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                                        cx.stop_propagation();
-                                        this.reorder_tag_in_container(
-                                            drag.tag_id,
-                                            pt,
-                                            pg,
-                                            None,
-                                            Some(SidebarItemId::Group(gid)),
-                                            cx,
-                                        );
-                                    }))
-                                    .on_drop(cx.listener(
-                                        move |this, drag: &DragTagGroup, _, cx| {
-                                            cx.stop_propagation();
-                                            if drag.parent_tag_id == pt && drag.group_id != gid {
-                                                this.reorder_tag_group_in(
-                                                    drag.group_id,
-                                                    pg,
-                                                    None,
-                                                    Some(SidebarItemId::Group(gid)),
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
-                            ),
-                    )
+                    el.child(render_drop_zones("grp-drop", gid, parent, 5.0, cx))
                 })
                 .child(
                     div()
@@ -602,43 +539,25 @@ fn render_sidebar_node(
                                     .right_0()
                                     .bottom_0()
                                     .h(px(5.0))
-                                    .drag_over::<DragTag>(|s, _, _, _| {
-                                        s.border_b_2().border_color(c(ACCENT))
+                                    .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
+                                        if drag.tag_id != gid {
+                                            s.border_b_2().border_color(c(ACCENT))
+                                        } else {
+                                            s
+                                        }
                                     })
-                                    .drag_over::<DragTagGroup>(
-                                        move |s, drag: &DragTagGroup, _, _| {
-                                            if drag.parent_tag_id == pt && drag.group_id != gid {
-                                                s.border_b_2().border_color(c(ACCENT))
-                                            } else {
-                                                s
-                                            }
-                                        },
-                                    )
                                     .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
                                         cx.stop_propagation();
-                                        this.reorder_tag_in_container(
-                                            drag.tag_id,
-                                            pt,
-                                            pg,
-                                            None,
-                                            Some(SidebarItemId::Group(gid)),
-                                            cx,
-                                        );
-                                    }))
-                                    .on_drop(cx.listener(
-                                        move |this, drag: &DragTagGroup, _, cx| {
-                                            cx.stop_propagation();
-                                            if drag.parent_tag_id == pt && drag.group_id != gid {
-                                                this.reorder_tag_group_in(
-                                                    drag.group_id,
-                                                    pg,
-                                                    None,
-                                                    Some(SidebarItemId::Group(gid)),
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
+                                        if drag.tag_id != gid {
+                                            this.reorder_tag(
+                                                drag.tag_id,
+                                                parent,
+                                                None,
+                                                Some(gid),
+                                                cx,
+                                            );
+                                        }
+                                    })),
                             )
                         })
                     } else {
@@ -651,28 +570,19 @@ fn render_sidebar_node(
                                 .px(px(10.0))
                                 .text_xs()
                                 .text_color(c(TEXT_MUTED))
-                                .drag_over::<DragTag>(|s, _, _, _| s.bg(c(ACCENT_SUBTLE)))
-                                .drag_over::<DragTagGroup>(
-                                    move |s, drag: &DragTagGroup, _, _| {
-                                        if drag.parent_tag_id == pt && drag.group_id != gid {
-                                            s.bg(c(ACCENT_SUBTLE))
-                                        } else {
-                                            s
-                                        }
-                                    },
-                                )
+                                .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
+                                    if drag.tag_id != gid {
+                                        s.bg(c(ACCENT_SUBTLE))
+                                    } else {
+                                        s
+                                    }
+                                })
                                 .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
                                     cx.stop_propagation();
-                                    this.set_tag_group(drag.tag_id, Some(gid), cx);
+                                    if drag.tag_id != gid {
+                                        this.move_tag(drag.tag_id, Some(gid), cx);
+                                    }
                                 }))
-                                .on_drop(cx.listener(
-                                    move |this, drag: &DragTagGroup, _, cx| {
-                                        cx.stop_propagation();
-                                        if drag.parent_tag_id == pt && drag.group_id != gid {
-                                            this.move_tag_group(drag.group_id, Some(gid), cx);
-                                        }
-                                    },
-                                ))
                                 .child("empty"),
                         )
                     }
@@ -682,7 +592,6 @@ fn render_sidebar_node(
         SidebarTagNode::Tag { row, children } => {
             let tid = row.tag_id;
             let row_parent = row.parent_id;
-            let row_group = row.group_id;
             let is_active = app.filter_chips.iter().any(|c| c.tag_id == tid);
             let is_direct = app
                 .filter_chips
@@ -694,9 +603,15 @@ fn render_sidebar_node(
                 .and_then(parse_hex_color)
                 .or_else(|| app.tag_colors.get(&tid).copied())
                 .unwrap_or_else(|| c(TAG_PALETTE[0]));
+            let label = app
+                .tag_paths
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| row.name.clone());
             let drag_payload = DragTag {
                 tag_id: tid,
-                full_path: row.full_path.clone(),
+                is_group: false,
+                label,
             };
 
             let tag_row_el = div()
@@ -725,132 +640,7 @@ fn render_sidebar_node(
                     this.tag_dragged_items(&drag.items, tid, cx);
                 }))
                 .when(has_active_drag, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tag-drop-before-{tid}")))
-                                    .w_full()
-                                    .h(px(6.0))
-                                    .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
-                                        if drag.tag_id != tid {
-                                            s.border_t_2().border_color(c(ACCENT))
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .drag_over::<DragTagGroup>(
-                                        move |s, drag: &DragTagGroup, _, _| {
-                                            if drag.parent_tag_id == row_parent {
-                                                s.border_t_2().border_color(c(ACCENT))
-                                            } else {
-                                                s
-                                            }
-                                        },
-                                    )
-                                    .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                                        cx.stop_propagation();
-                                        if drag.tag_id != tid {
-                                            this.reorder_tag_in_container(
-                                                drag.tag_id,
-                                                row_parent,
-                                                row_group,
-                                                Some(SidebarItemId::Tag(tid)),
-                                                None,
-                                                cx,
-                                            );
-                                        }
-                                    }))
-                                    .on_drop(cx.listener(
-                                        move |this, drag: &DragTagGroup, _, cx| {
-                                            cx.stop_propagation();
-                                            if drag.parent_tag_id == row_parent {
-                                                this.reorder_tag_group_in(
-                                                    drag.group_id,
-                                                    row_group,
-                                                    Some(SidebarItemId::Tag(tid)),
-                                                    None,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tag-drop-in-{tid}")))
-                                    .w_full()
-                                    .flex_1()
-                                    .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
-                                        if drag.tag_id != tid {
-                                            s.bg(c(ACCENT_SUBTLE))
-                                                .border_1()
-                                                .border_color(c(ACCENT))
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                                        cx.stop_propagation();
-                                        if drag.tag_id != tid {
-                                            this.move_tag(drag.tag_id, Some(tid), cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tag-drop-after-{tid}")))
-                                    .w_full()
-                                    .h(px(6.0))
-                                    .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
-                                        if drag.tag_id != tid {
-                                            s.border_b_2().border_color(c(ACCENT))
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .drag_over::<DragTagGroup>(
-                                        move |s, drag: &DragTagGroup, _, _| {
-                                            if drag.parent_tag_id == row_parent {
-                                                s.border_b_2().border_color(c(ACCENT))
-                                            } else {
-                                                s
-                                            }
-                                        },
-                                    )
-                                    .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                                        cx.stop_propagation();
-                                        if drag.tag_id != tid {
-                                            this.reorder_tag_in_container(
-                                                drag.tag_id,
-                                                row_parent,
-                                                row_group,
-                                                None,
-                                                Some(SidebarItemId::Tag(tid)),
-                                                cx,
-                                            );
-                                        }
-                                    }))
-                                    .on_drop(cx.listener(
-                                        move |this, drag: &DragTagGroup, _, cx| {
-                                            cx.stop_propagation();
-                                            if drag.parent_tag_id == row_parent {
-                                                this.reorder_tag_group_in(
-                                                    drag.group_id,
-                                                    row_group,
-                                                    None,
-                                                    Some(SidebarItemId::Tag(tid)),
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
-                            ),
-                    )
+                    el.child(render_drop_zones("tag-drop", tid, row_parent, 6.0, cx))
                 })
                 .child(
                     div()
