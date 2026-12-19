@@ -12,6 +12,7 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
     let selected_count = app.selected_keys.len();
     let missing_count = app.missing_count;
     let scanning = app.scanning;
+    let probing = app.probing_media;
     let flash = app.status_flash.clone();
 
     div()
@@ -29,6 +30,7 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
         .text_color(c(TEXT_MUTED))
         .child(format!("{item_count} items"))
         .when(scanning, |el| el.child("scanning…"))
+        .when(probing, |el| el.child("indexing…"))
         .when(missing_count > 0, |el| {
             el.child(
                 div()

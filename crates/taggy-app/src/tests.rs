@@ -362,3 +362,55 @@ fn new_tag_modal_enter_does_not_open_selected_folder(cx: &mut TestAppContext) {
         assert!(app.tags.iter().any(|t| t.name == "kick"));
     });
 }
+
+#[gpui_kit::test]
+fn unmanaged_filters_ext_size_date_res_and_orientation(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let wide = dir.path().join("wide.png");
+    let tall = dir.path().join("tall.png");
+    let note = dir.path().join("note.txt");
+    image::RgbImage::new(64, 32).save(&wide).unwrap();
+    image::RgbImage::new(16, 48).save(&tall).unwrap();
+    std::fs::write(&note, vec![b'a'; 2048]).unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    let query_paths = |vcx: &mut gpui_kit::VisualTestContext, q: &str| -> Vec<String> {
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.search_input
+                    .update(cx, |s, cx| s.set_value(q, window, cx));
+                app.refresh_items_cx(cx);
+            });
+        });
+        vcx.read(|cx| {
+            let mut out: Vec<String> = app
+                .read(cx)
+                .items
+                .iter()
+                .map(|i| i.rel_path.clone())
+                .collect();
+            out.sort();
+            out
+        })
+    };
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| app.init_current_dir(cx));
+    });
+
+    assert_eq!(query_paths(vcx, "ext:png"), vec!["tall.png", "wide.png"]);
+    assert_eq!(query_paths(vcx, "size:>1k"), vec!["note.txt"]);
+    assert_eq!(
+        query_paths(vcx, "date:today"),
+        vec!["note.txt", "tall.png", "wide.png"]
+    );
+    assert_eq!(query_paths(vcx, "res:>=64x32"), vec!["wide.png"]);
+    assert_eq!(query_paths(vcx, "orientation:landscape"), vec!["wide.png"]);
+    assert_eq!(query_paths(vcx, "orientation:portrait"), vec!["tall.png"]);
+}

@@ -24,6 +24,7 @@ impl Render for TaggyApp {
             self.search_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
+        self.flush_pending_probe(cx);
         let sidebar_visible = self.sidebar_visible;
         let preview_open = self.preview_open;
         let vp_w: f32 = window.viewport_size().width.into();

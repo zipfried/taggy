@@ -10,12 +10,13 @@ use gpui_kit::{
     Hsla, PathPromptOptions, Pixels, SharedString, Subscription, UniformListScrollHandle, Window,
     px,
 };
+use rayon::prelude::*;
 use taggy_core::{
     BrowseItem, DeleteTagMode, DirScope, EntryId, EntryKind, EntryStatus, QuerySpec, ScannedItem,
     SortOrder, TagCounts, TagId, TagRecord, TaggyError, Term, WatchEvent, Workspace,
     WorkspaceWatcher, compute_entry_fingerprints, path::join_rel_path,
     path::normalize_rel_path, plan_reconcile_missing, scan_workspace_parallel,
-    workspace_fs::is_workspace_root,
+    workspace::MediaDimsCache, workspace::MediaDimsRow, workspace_fs::is_workspace_root,
 };
 
 use crate::app_config::RecentWorkspaces;
@@ -26,7 +27,7 @@ use crate::model::{
 };
 use crate::preview::{
     AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, ensure_video_thumbnail,
-    load_preview_in_workspace,
+    load_preview_in_workspace, probe_image_dimensions,
 };
 use crate::theme::{SIDEBAR_DEFAULT_W, TAG_PALETTE, c, parse_hex_color};
 
@@ -53,6 +54,11 @@ pub struct TaggyApp {
     pub path_index: Arc<Vec<ScannedItem>>,
     pub path_index_lower: Arc<Vec<String>>,
     pub scanning: bool,
+    pub probing_media: bool,
+    pending_probe: Option<(Vec<String>, bool)>,
+    probe_epoch: usize,
+    media_dims_cache: MediaDimsCache,
+    meta_cache: HashMap<String, (u64, i64)>,
     pending_reconcile_missing: bool,
     reconcile_include_known: bool,
     rescan_requested: bool,
@@ -180,6 +186,11 @@ impl TaggyApp {
             path_index: Arc::new(Vec::new()),
             path_index_lower: Arc::new(Vec::new()),
             scanning: false,
+            probing_media: false,
+            pending_probe: None,
+            probe_epoch: 0,
+            media_dims_cache: HashMap::new(),
+            meta_cache: HashMap::new(),
             pending_reconcile_missing: false,
             reconcile_include_known: false,
             rescan_requested: false,
@@ -265,6 +276,11 @@ impl TaggyApp {
         self.scan_cancel = Arc::new(AtomicBool::new(false));
         self.scan_epoch += 1;
         self.scanning = false;
+        self.probing_media = false;
+        self.pending_probe = None;
+        self.probe_epoch += 1;
+        self.media_dims_cache.clear();
+        self.meta_cache.clear();
         self.pending_reconcile_missing = false;
         self.reconcile_include_known = false;
         self.rescan_requested = false;
@@ -325,6 +341,7 @@ impl TaggyApp {
             Ok(mut ws) => {
                 let verify = ws.verify_managed().unwrap_or_default();
                 let root = ws.root().to_path_buf();
+                self.media_dims_cache = ws.load_media_dims_cache().unwrap_or_default();
                 self.recent.push(&root);
                 self.uninitialized_dir = None;
                 self.pending_reconcile_missing = !verify.newly_missing_ids.is_empty();
@@ -681,6 +698,8 @@ impl TaggyApp {
             let Ok(rel) = normalize_rel_path(root, abs) else {
                 continue;
             };
+            self.meta_cache.remove(&rel);
+            self.media_dims_cache.remove(&rel);
             if rel
                 .split('/')
                 .any(|seg| seg == taggy_core::path::TAGGY_DIR || cfg.should_ignore_name(seg))
@@ -915,23 +934,47 @@ impl TaggyApp {
         }
 
         // Case 2: If every match MUST be a managed DB entry, execute directly in SQLite.
+        let need_meta = spec_needs_meta(&spec);
+        let need_dims = spec_needs_image_dims(&spec);
         if spec_requires_managed(&spec) {
-            self.items = ws
-                .query(&spec)
-                .unwrap_or_default()
-                .into_iter()
-                .map(BrowseItem::from)
-                .collect();
+            if need_dims {
+                let mut missing_dims = Vec::new();
+                if let Ok(managed_map) = ws.explicit_tags_by_path() {
+                    for rel in managed_map.keys() {
+                        if PreviewKind::classify(rel, false) == PreviewKind::Image
+                            && !self.media_dims_cache.contains_key(rel)
+                        {
+                            missing_dims.push(rel.clone());
+                        }
+                    }
+                }
+                if !missing_dims.is_empty() {
+                    if missing_dims.len() <= 64 {
+                        self.probe_media_sync(missing_dims, true);
+                    } else {
+                        self.pending_probe = Some((missing_dims, true));
+                    }
+                }
+            }
+            if let Some(ws) = &self.workspace {
+                self.items = ws
+                    .query(&spec)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(BrowseItem::from)
+                    .collect();
+            }
             self.clamp_selection();
             return;
         }
 
-        // Case 3: Query can match unmanaged disk files (`-tag`, `untagged`, `type:dir`, text, etc.).
+        // Case 3: Query can match unmanaged disk files (`-tag`, `untagged`, `ext:`, `size:`, `date:`, `res:`, `orientation:`, text, etc.).
         // Evaluate full QuerySpec in memory over `path_index` (or single-level dir before scan completes).
         let managed_map = ws.explicit_tags_by_path().unwrap_or_default();
         let closure = ws.tag_closure_ancestors().unwrap_or_default();
         let dir_filter = self.active_dir.as_deref();
         let recursive = self.dir_recursive;
+        let root = ws.root().to_path_buf();
 
         // Pre-lowercase any text terms once outside the loop.
         let lower_groups: Vec<Vec<(Term, Option<String>)>> = spec
@@ -950,8 +993,19 @@ impl TaggyApp {
             })
             .collect();
 
+        // Split groups into cheap (no filesystem I/O) vs meta/image groups so we only probe matching candidates.
+        let cheap_groups: Vec<Vec<(Term, Option<String>)>> = lower_groups
+            .iter()
+            .filter(|g| g.iter().all(|(t, _)| !term_needs_meta(t)))
+            .cloned()
+            .collect();
+
         let mut out = Vec::new();
+        let mut to_probe: Vec<String> = Vec::new();
+        const MAX_PROBE_BATCH: usize = 20_000;
+
         if !self.path_index.is_empty() {
+            let mut candidates: Vec<(ScannedItem, Option<EntryId>, Vec<TagId>, String)> = Vec::new();
             for (item, rel_lower) in self.path_index.iter().zip(self.path_index_lower.iter()) {
                 if !matches_dir_scope(&item.rel_path, dir_filter, recursive) {
                     continue;
@@ -960,22 +1014,79 @@ impl TaggyApp {
                 let explicit: &[TagId] = managed
                     .map(|(_, tags)| tags.as_slice())
                     .unwrap_or(&[]);
+                if !cheap_groups.is_empty()
+                    && !eval_groups_in_mem(
+                        &cheap_groups,
+                        item.kind,
+                        EntryStatus::Present,
+                        rel_lower,
+                        explicit,
+                        &closure,
+                        None,
+                        None,
+                        None,
+                    )
+                {
+                    continue;
+                }
+                if need_meta || need_dims {
+                    let has_meta = self.meta_cache.contains_key(&item.rel_path);
+                    let has_dims = !need_dims
+                        || PreviewKind::classify(&item.rel_path, item.kind == EntryKind::Dir)
+                            != PreviewKind::Image
+                        || self.media_dims_cache.contains_key(&item.rel_path);
+                    if (!has_meta || !has_dims) && to_probe.len() < MAX_PROBE_BATCH {
+                        to_probe.push(item.rel_path.clone());
+                    }
+                }
+                candidates.push((
+                    item.clone(),
+                    managed.map(|(id, _)| *id),
+                    explicit.to_vec(),
+                    rel_lower.clone(),
+                ));
+            }
+
+            if !to_probe.is_empty() {
+                if to_probe.len() <= 64 {
+                    self.probe_media_sync(to_probe, need_dims);
+                } else {
+                    self.pending_probe = Some((to_probe, need_dims));
+                }
+            }
+
+            for (item, entry_id, explicit, rel_lower) in candidates {
+                let (size, mtime_ms) = self
+                    .meta_cache
+                    .get(&item.rel_path)
+                    .map(|&(s, m)| (Some(s), Some(m)))
+                    .unwrap_or((None, None));
+                let dims = if need_dims {
+                    self.media_dims_cache
+                        .get(&item.rel_path)
+                        .and_then(|(_, _, d)| *d)
+                } else {
+                    None
+                };
                 if eval_groups_in_mem(
                     &lower_groups,
                     item.kind,
                     EntryStatus::Present,
-                    rel_lower,
-                    explicit,
+                    &rel_lower,
+                    &explicit,
                     &closure,
+                    size,
+                    mtime_ms,
+                    dims,
                 ) {
                     out.push(BrowseItem {
-                        entry_id: managed.map(|(id, _)| *id),
+                        entry_id,
                         kind: item.kind,
-                        rel_path: item.rel_path.clone(),
-                        size: None,
-                        mtime_ms: None,
+                        rel_path: item.rel_path,
+                        size,
+                        mtime_ms,
                         status: EntryStatus::Present,
-                        explicit_tags: explicit.to_vec(),
+                        explicit_tags: explicit,
                     });
                     if out.len() >= 5_000 {
                         break;
@@ -983,11 +1094,48 @@ impl TaggyApp {
                 }
             }
         } else {
-            for bi in ws
+            let dir_items = ws
                 .read_dir_merged(dir_filter, SortOrder::NameAsc)
-                .unwrap_or_default()
-            {
+                .unwrap_or_default();
+            if need_dims {
+                for bi in &dir_items {
+                    if bi.status == EntryStatus::Present
+                        && PreviewKind::classify(&bi.rel_path, bi.kind == EntryKind::Dir)
+                            == PreviewKind::Image
+                        && !self.media_dims_cache.contains_key(&bi.rel_path)
+                        && to_probe.len() < MAX_PROBE_BATCH
+                    {
+                        to_probe.push(bi.rel_path.clone());
+                    }
+                }
+                if !to_probe.is_empty() {
+                    if to_probe.len() <= 64 {
+                        self.probe_media_sync(to_probe, true);
+                    } else {
+                        self.pending_probe = Some((to_probe, true));
+                    }
+                }
+            }
+            for bi in dir_items {
                 let rel_lower = bi.rel_path.to_lowercase();
+                let dims = if need_dims {
+                    self.media_dims_cache
+                        .get(&bi.rel_path)
+                        .and_then(|(_, _, d)| *d)
+                        .or_else(|| {
+                            if bi.status == EntryStatus::Present
+                                && PreviewKind::classify(&bi.rel_path, bi.kind == EntryKind::Dir)
+                                    == PreviewKind::Image
+                            {
+                                let abs = join_rel_path(&root, &bi.rel_path);
+                                probe_image_dimensions(&abs)
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
                 if eval_groups_in_mem(
                     &lower_groups,
                     bi.kind,
@@ -995,6 +1143,9 @@ impl TaggyApp {
                     &rel_lower,
                     &bi.explicit_tags,
                     &closure,
+                    bi.size,
+                    bi.mtime_ms,
+                    dims,
                 ) {
                     out.push(bi);
                 }
@@ -1016,7 +1167,9 @@ impl TaggyApp {
                 dir_scope: spec.dir_scope.clone(),
                 sort: spec.sort,
             };
-            if let Ok(missing_recs) = ws.query(&missing_spec) {
+            if let Some(ws) = &self.workspace
+                && let Ok(missing_recs) = ws.query(&missing_spec)
+            {
                 let mut seen: HashSet<String> =
                     out.iter().map(|i| i.rel_path.clone()).collect();
                 for rec in missing_recs {
@@ -1030,6 +1183,69 @@ impl TaggyApp {
         taggy_core::workspace::sort_browse_items(&mut out, self.sort_order);
         self.items = out;
         self.clamp_selection();
+    }
+
+    fn probe_media_sync(&mut self, rels: Vec<String>, need_dims: bool) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        let rows: Vec<MediaDimsRow> = probe_media_batch(&root, &rels, need_dims);
+        let mut to_persist = Vec::new();
+        for (rel, sz, mt, dims) in rows {
+            self.meta_cache.insert(rel.clone(), (sz, mt));
+            if need_dims && PreviewKind::classify(&rel, false) == PreviewKind::Image {
+                self.media_dims_cache.insert(rel.clone(), (sz, mt, dims));
+                to_persist.push((rel, sz, mt, dims));
+            }
+        }
+        if !to_persist.is_empty() {
+            let _ = ws.upsert_media_dims(&to_persist);
+        }
+    }
+
+    pub fn flush_pending_probe(&mut self, cx: &mut Context<Self>) {
+        if self.probing_media {
+            return;
+        }
+        let Some((rels, need_dims)) = self.pending_probe.take() else {
+            return;
+        };
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        self.probing_media = true;
+        self.probe_epoch += 1;
+        let epoch = self.probe_epoch;
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_executor()
+                .spawn(async move { probe_media_batch(&root, &rels, need_dims) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.probe_epoch != epoch {
+                    return;
+                }
+                app.probing_media = false;
+                let mut to_persist = Vec::new();
+                for (rel, sz, mt, dims) in rows {
+                    app.meta_cache.insert(rel.clone(), (sz, mt));
+                    if need_dims && PreviewKind::classify(&rel, false) == PreviewKind::Image {
+                        app.media_dims_cache.insert(rel.clone(), (sz, mt, dims));
+                        to_persist.push((rel, sz, mt, dims));
+                    }
+                }
+                if !to_persist.is_empty()
+                    && let Some(ws) = &mut app.workspace
+                {
+                    let _ = ws.upsert_media_dims(&to_persist);
+                }
+                app.refresh_items_cx(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn cycle_sort_order(&mut self, cx: &mut Context<Self>) {
@@ -2245,6 +2461,57 @@ impl TaggyApp {
     }
 }
 
+fn probe_media_batch(root: &Path, rels: &[String], need_dims: bool) -> Vec<MediaDimsRow> {
+    rels.par_iter()
+        .filter_map(|rel| {
+            let abs = join_rel_path(root, rel);
+            let meta = std::fs::symlink_metadata(&abs).ok()?;
+            let sz = if meta.is_file() { meta.len() } else { 0 };
+            let mt = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let dims = if need_dims
+                && meta.is_file()
+                && PreviewKind::classify(rel, false) == PreviewKind::Image
+            {
+                probe_image_dimensions(&abs)
+            } else {
+                None
+            };
+            Some((rel.clone(), sz, mt, dims))
+        })
+        .collect()
+}
+
+fn term_needs_meta(term: &Term) -> bool {
+    matches!(
+        term,
+        Term::Size(_)
+            | Term::ModifiedMs(_)
+            | Term::ImageResolution { .. }
+            | Term::ImageOrientation(_)
+            | Term::NotImageOrientation(_)
+    )
+}
+
+fn spec_needs_meta(spec: &QuerySpec) -> bool {
+    spec.groups.iter().flatten().any(term_needs_meta)
+}
+
+fn spec_needs_image_dims(spec: &QuerySpec) -> bool {
+    spec.groups.iter().flatten().any(|t| {
+        matches!(
+            t,
+            Term::ImageResolution { .. }
+                | Term::ImageOrientation(_)
+                | Term::NotImageOrientation(_)
+        )
+    })
+}
+
 fn spec_requires_managed(spec: &QuerySpec) -> bool {
     spec.groups.iter().any(|g| {
         !g.is_empty()
@@ -2257,6 +2524,7 @@ fn spec_requires_managed(spec: &QuerySpec) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_groups_in_mem(
     groups: &[Vec<(Term, Option<String>)>],
     kind: EntryKind,
@@ -2264,6 +2532,9 @@ fn eval_groups_in_mem(
     rel_lower: &str,
     explicit: &[TagId],
     closure: &HashMap<TagId, HashSet<TagId>>,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    dims: Option<(u32, u32)>,
 ) -> bool {
     for group in groups {
         if group.is_empty() {
@@ -2281,6 +2552,20 @@ fn eval_groups_in_mem(
             Term::Kind(k) => kind == *k,
             Term::Untagged => explicit.is_empty(),
             Term::Status(s) => status == *s,
+            Term::Ext(exts) => kind == EntryKind::File && matches_any_ext(rel_lower, exts),
+            Term::NotExt(exts) => !(kind == EntryKind::File && matches_any_ext(rel_lower, exts)),
+            Term::Size(range) => kind == EntryKind::File && size.is_some_and(|s| range.matches(s)),
+            Term::ModifiedMs(range) => mtime_ms.is_some_and(|m| range.matches(m)),
+            Term::ImageResolution { width, height } => {
+                kind == EntryKind::File
+                    && dims.is_some_and(|(w, h)| width.matches(w) && height.matches(h))
+            }
+            Term::ImageOrientation(ori) => {
+                kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h))
+            }
+            Term::NotImageOrientation(ori) => {
+                !(kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h)))
+            }
             Term::Text(_) => lower.as_deref().is_some_and(|l| rel_lower.contains(l)),
         });
         if !ok {
@@ -2288,6 +2573,13 @@ fn eval_groups_in_mem(
         }
     }
     true
+}
+
+fn matches_any_ext(rel_lower: &str, exts: &[String]) -> bool {
+    let Some((_, file_ext)) = rel_lower.rsplit_once('.') else {
+        return false;
+    };
+    !file_ext.contains('/') && exts.iter().any(|e| e == file_ext)
 }
 
 fn matches_dir_scope(rel_path: &str, dir_filter: Option<&str>, recursive: bool) -> bool {
