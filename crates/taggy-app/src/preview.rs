@@ -6,12 +6,12 @@ use std::sync::{Once, mpsc};
 use std::time::Duration;
 
 use image::GenericImageView;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
+use symphonia::core::units::Timestamp;
 use taggy_core::workspace_fs::thumbs_dir;
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 16 * 1024;
@@ -269,32 +269,32 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .ok()?;
 
-    let mut format = probed.format;
-    let track = format.default_track()?;
+    let track = format.default_track(TrackType::Audio)?;
     let track_id = track.id;
-    let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
-    let channels = track
-        .codec_params
+    let audio_params = track.codec_params.as_ref()?.audio()?;
+    let sample_rate = audio_params.sample_rate.unwrap_or(44_100);
+    let channels = audio_params
         .channels
+        .as_ref()
         .map(|c| c.count() as u16)
         .unwrap_or(1);
-    let n_frames_hint = track.codec_params.n_frames;
+    let n_frames_hint = track.num_frames;
 
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
         .ok()?;
 
     let mut bar_peaks = vec![0.0_f32; WAVEFORM_BARS];
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut sample_buf: Vec<f32> = Vec::new();
     let mut total_frames: u64 = 0;
 
     const SEEK_THRESHOLD_FRAMES: u64 = 1_500_000; // ~30s at 48kHz
@@ -305,9 +305,15 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
     {
         // Fast seek-sampling for long audio files: probe 48 evenly spaced positions.
         for (b, bar) in bar_peaks.iter_mut().enumerate() {
-            let ts = ((expected_frames as f64) * (b as f64 + 0.5) / (WAVEFORM_BARS as f64)) as u64;
+            let ts = ((expected_frames as f64) * (b as f64 + 0.5) / (WAVEFORM_BARS as f64)) as i64;
             if format
-                .seek(SeekMode::Coarse, SeekTo::TimeStamp { ts, track_id })
+                .seek(
+                    SeekMode::Coarse,
+                    SeekTo::Timestamp {
+                        ts: Timestamp::new(ts),
+                        track_id,
+                    },
+                )
                 .is_err()
             {
                 continue;
@@ -315,28 +321,20 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
             decoder.reset();
             let mut local_peak = 0.0_f32;
             for _ in 0..2 {
-                let Ok(packet) = format.next_packet() else {
+                let Ok(Some(packet)) = format.next_packet() else {
                     break;
                 };
-                if packet.track_id() != track_id {
+                if packet.track_id != track_id {
                     continue;
                 }
                 let Ok(decoded) = decoder.decode(&packet) else {
                     continue;
                 };
-                let spec = *decoded.spec();
-                let ch = spec.channels.count().max(1);
-                let sb = sample_buf.get_or_insert_with(|| {
-                    SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
-                });
-                if sb.capacity() < decoded.frames() * ch {
-                    *sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-                }
-                sb.copy_interleaved_ref(decoded);
-                let data = sb.samples();
+                let ch = decoded.spec().channels().count().max(1);
+                decoded.copy_to_vec_interleaved(&mut sample_buf);
                 let mut i = 0;
-                while i < data.len() {
-                    let v = data[i].abs();
+                while i < sample_buf.len() {
+                    let v = sample_buf[i].abs();
                     if v > local_peak {
                         local_peak = v;
                     }
@@ -350,10 +348,10 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
         // Streaming bucketed decode directly into the 48 waveform bars.
         let mut packets = 0usize;
         while packets < MAX_PACKETS {
-            let Ok(packet) = format.next_packet() else {
+            let Ok(Some(packet)) = format.next_packet() else {
                 break;
             };
-            if packet.track_id() != track_id {
+            if packet.track_id != track_id {
                 continue;
             }
             packets += 1;
@@ -366,19 +364,12 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
             let bar_idx = bar_idx.min(WAVEFORM_BARS - 1);
             total_frames += frames;
 
-            let spec = *decoded.spec();
-            let ch = spec.channels.count().max(1);
-            let sb = sample_buf
-                .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
-            if sb.capacity() < decoded.frames() * ch {
-                *sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-            }
-            sb.copy_interleaved_ref(decoded);
-            let data = sb.samples();
+            let ch = decoded.spec().channels().count().max(1);
+            decoded.copy_to_vec_interleaved(&mut sample_buf);
             let mut local_peak = 0.0_f32;
             let mut i = 0;
-            while i < data.len() {
-                let v = data[i].abs();
+            while i < sample_buf.len() {
+                let v = sample_buf[i].abs();
                 if v > local_peak {
                     local_peak = v;
                 }
@@ -392,29 +383,22 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
         // Unknown total length: collect per-packet peaks up to MAX_PACKETS and resample.
         let mut packet_peaks: Vec<f32> = Vec::new();
         while packet_peaks.len() < MAX_PACKETS {
-            let Ok(packet) = format.next_packet() else {
+            let Ok(Some(packet)) = format.next_packet() else {
                 break;
             };
-            if packet.track_id() != track_id {
+            if packet.track_id != track_id {
                 continue;
             }
             let Ok(decoded) = decoder.decode(&packet) else {
                 continue;
             };
             total_frames += decoded.frames() as u64;
-            let spec = *decoded.spec();
-            let ch = spec.channels.count().max(1);
-            let sb = sample_buf
-                .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
-            if sb.capacity() < decoded.frames() * ch {
-                *sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-            }
-            sb.copy_interleaved_ref(decoded);
-            let data = sb.samples();
+            let ch = decoded.spec().channels().count().max(1);
+            decoded.copy_to_vec_interleaved(&mut sample_buf);
             let mut local_peak = 0.0_f32;
             let mut i = 0;
-            while i < data.len() {
-                let v = data[i].abs();
+            while i < sample_buf.len() {
+                let v = sample_buf[i].abs();
                 if v > local_peak {
                     local_peak = v;
                 }
