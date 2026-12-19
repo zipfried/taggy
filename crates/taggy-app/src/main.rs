@@ -10,9 +10,9 @@ mod views;
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
-    AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Size, Styled,
-    TaskExt, Window, WindowBounds, WindowOptions, bounds, div, point, prelude::FluentBuilder, px,
-    size,
+    AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Size,
+    Styled, TaskExt, Window, WindowBounds, WindowOptions, bounds, div, point,
+    prelude::FluentBuilder, px, size,
 };
 use model::ModalKind;
 use state::TaggyApp;
@@ -40,38 +40,9 @@ impl Render for TaggyApp {
 
         div()
             .id("root")
-            .track_focus(&self.focus_handle)
-            .key_context(actions::CONTEXT)
-            .on_action(cx.listener(|this, _: &actions::MoveUp, _, cx| {
-                this.move_vertical(-1, cx);
-            }))
-            .on_action(cx.listener(|this, _: &actions::MoveDown, _, cx| {
-                this.move_vertical(1, cx);
-            }))
-            .on_action(cx.listener(|this, _: &actions::MoveLeft, _, cx| {
-                this.move_horizontal(-1, cx);
-            }))
-            .on_action(cx.listener(|this, _: &actions::MoveRight, _, cx| {
-                this.move_horizontal(1, cx);
-            }))
-            .on_action(cx.listener(|this, _: &actions::GoParentDir, _, cx| {
-                if this.active_dir.is_some() {
-                    this.go_parent_dir(cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &actions::SelectAll, _, cx| {
-                this.select_all(cx);
-            }))
-            .on_action(cx.listener(|this, _: &actions::OpenSelected, _, cx| {
-                this.open_selected_entry(cx);
-            }))
+            .key_context(actions::GLOBAL_CONTEXT)
             .on_action(cx.listener(|this, _: &actions::FocusSearch, window, cx| {
                 this.search_input.update(cx, |s, cx| s.focus(window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &actions::OpenQuickTag, window, cx| {
-                if this.workspace.is_some() && !this.selected_or_focused_targets().is_empty() {
-                    this.open_modal(ModalKind::QuickTag, "", window, cx);
-                }
             }))
             .on_action(cx.listener(|this, _: &actions::OpenCommandPalette, window, cx| {
                 this.open_modal(ModalKind::CommandPalette, "", window, cx);
@@ -99,9 +70,6 @@ impl Render for TaggyApp {
                 };
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &actions::TogglePreview, _, cx| {
-                this.toggle_preview_drawer(cx);
-            }))
             .on_action(cx.listener(|this, _: &actions::NewFolder, window, cx| {
                 if this.workspace.is_some() {
                     this.open_modal(ModalKind::NewFolder, "", window, cx);
@@ -111,19 +79,6 @@ impl Render for TaggyApp {
                 if this.workspace.is_some() {
                     this.open_modal(ModalKind::NewTag(None), "", window, cx);
                 }
-            }))
-            .on_action(cx.listener(|this, _: &actions::RenameSelected, window, cx| {
-                if let Some(item) = this.focused_item() {
-                    let rel = item.rel_path.clone();
-                    let name = taggy_core::path::rel_name(&rel).to_string();
-                    this.open_modal(ModalKind::RenamePath(rel), &name, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &actions::TrashSelected, _, cx| {
-                this.trash_selected_entries(cx);
-            }))
-            .on_action(cx.listener(|this, _: &actions::CopySelectedPaths, _, cx| {
-                this.copy_selected_paths(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::RefreshReconcile, _, cx| {
                 this.reconcile_now(cx);
@@ -140,6 +95,60 @@ impl Render for TaggyApp {
             .child(views::topbar::render_topbar(self, cx))
             .child(
                 div()
+                    .id("workspace-pane")
+                    .track_focus(&self.focus_handle)
+                    .key_context(actions::CONTEXT)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &actions::MoveUp, _, cx| {
+                        this.move_vertical(-1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::MoveDown, _, cx| {
+                        this.move_vertical(1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::MoveLeft, _, cx| {
+                        this.move_horizontal(-1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::MoveRight, _, cx| {
+                        this.move_horizontal(1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::GoParentDir, _, cx| {
+                        if this.active_dir.is_some() {
+                            this.go_parent_dir(cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::SelectAll, _, cx| {
+                        this.select_all(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::OpenSelected, _, cx| {
+                        this.open_selected_entry(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::OpenQuickTag, window, cx| {
+                        if this.workspace.is_some() && !this.selected_or_focused_targets().is_empty()
+                        {
+                            this.open_modal(ModalKind::QuickTag, "", window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::TogglePreview, _, cx| {
+                        this.toggle_preview_drawer(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::RenameSelected, window, cx| {
+                        if let Some(item) = this.focused_item() {
+                            let rel = item.rel_path.clone();
+                            let name = taggy_core::path::rel_name(&rel).to_string();
+                            this.open_modal(ModalKind::RenamePath(rel), &name, window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::TrashSelected, _, cx| {
+                        this.trash_selected_entries(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::CopySelectedPaths, _, cx| {
+                        this.copy_selected_paths(cx);
+                    }))
                     .flex()
                     .flex_1()
                     .min_h_0()

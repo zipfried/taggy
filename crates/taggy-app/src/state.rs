@@ -234,6 +234,7 @@ impl TaggyApp {
         if let Some(path) = initial_path {
             app.open_workspace_path(&path, cx);
         }
+        app.focus_handle.focus(window, cx);
 
         app
     }

@@ -324,3 +324,41 @@ fn reorder_and_nudge_tags_update_sidebar_rows(cx: &mut TestAppContext) {
         assert_eq!(names, vec!["gamma", "beta", "alpha"]);
     });
 }
+
+#[gpui_kit::test]
+fn new_tag_modal_enter_does_not_open_selected_folder(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("drums")).unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            // Select the folder "drums" in the workspace list.
+            app.select_row(0, false, false, cx);
+            assert_eq!(
+                app.focused_item().map(|i| i.rel_path.as_str()),
+                Some("drums")
+            );
+            // Open the NewTag modal (same action as clicking the Tags + button).
+            app.open_modal(crate::model::ModalKind::NewTag(None), "kick", window, cx);
+        });
+    });
+
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    vcx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.modal, crate::model::ModalKind::None);
+        assert_eq!(app.active_dir, None, "Enter in modal must not open folder");
+        assert!(app.tags.iter().any(|t| t.name == "kick"));
+    });
+}
