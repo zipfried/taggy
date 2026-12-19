@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
@@ -10,6 +10,9 @@ use crate::config::WorkspaceConfig;
 use crate::error::Result;
 use crate::id::DeviceId;
 use crate::path::TAGGY_DIR;
+use crate::workspace_fs::{oplog_dir, snapshots_dir, taggy_dir};
+
+const MAX_WATCHED_DIRS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
@@ -17,8 +20,14 @@ pub enum WatchEvent {
     OplogChanged,
 }
 
+/// Scoped non-recursive filesystem watcher.
+/// Watches only `.taggy`, `.taggy/oplog`, `.taggy/snapshots` (if present), the workspace root,
+/// and the active/managed directories (capped at `MAX_WATCHED_DIRS`) so giant repositories
+/// never exhaust OS `inotify` watch limits or stall window startup.
 pub struct WorkspaceWatcher {
-    _watcher: RecommendedWatcher,
+    watcher: RecommendedWatcher,
+    fixed_dirs: HashSet<PathBuf>,
+    dynamic_dirs: HashSet<PathBuf>,
     stop_tx: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -28,6 +37,7 @@ impl WorkspaceWatcher {
         root: PathBuf,
         own_device_id: DeviceId,
         ignore_patterns: Vec<String>,
+        initial_dirs: Vec<PathBuf>,
         debounce: Duration,
     ) -> Result<(Self, Receiver<WatchEvent>)> {
         let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
@@ -37,7 +47,28 @@ impl WorkspaceWatcher {
         let mut watcher = notify::recommended_watcher(move |res| {
             let _ = raw_tx.send(res);
         })?;
-        watcher.watch(&root, RecursiveMode::Recursive)?;
+
+        let mut fixed_dirs = HashSet::new();
+        for dir in [
+            root.clone(),
+            taggy_dir(&root),
+            oplog_dir(&root),
+            snapshots_dir(&root),
+        ] {
+            if dir.is_dir() && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                fixed_dirs.insert(dir);
+            }
+        }
+
+        let mut dynamic_dirs = HashSet::new();
+        for dir in initial_dirs.into_iter().take(MAX_WATCHED_DIRS) {
+            if dir.is_dir()
+                && !fixed_dirs.contains(&dir)
+                && dynamic_dirs.insert(dir.clone())
+            {
+                let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+            }
+        }
 
         let own_oplog_name = format!("{own_device_id}.jsonl");
         let cfg = WorkspaceConfig {
@@ -95,12 +126,44 @@ impl WorkspaceWatcher {
 
         Ok((
             Self {
-                _watcher: watcher,
+                watcher,
+                fixed_dirs,
+                dynamic_dirs,
                 stop_tx: Some(stop_tx),
                 worker: Some(worker),
             },
             out_rx,
         ))
+    }
+
+    /// Incrementally update the dynamic non-recursive watched directory set
+    /// (e.g., when navigating to a new folder or tagging files in a new folder).
+    pub fn update_watched_dirs(&mut self, dirs: Vec<PathBuf>) {
+        let desired: HashSet<PathBuf> = dirs
+            .into_iter()
+            .filter(|d| d.is_dir() && !self.fixed_dirs.contains(d))
+            .take(MAX_WATCHED_DIRS)
+            .collect();
+
+        let to_remove: Vec<PathBuf> = self
+            .dynamic_dirs
+            .difference(&desired)
+            .cloned()
+            .collect();
+        for dir in to_remove {
+            let _ = self.watcher.unwatch(&dir);
+            self.dynamic_dirs.remove(&dir);
+        }
+
+        let to_add: Vec<PathBuf> = desired
+            .difference(&self.dynamic_dirs)
+            .cloned()
+            .collect();
+        for dir in to_add {
+            if self.watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                self.dynamic_dirs.insert(dir);
+            }
+        }
     }
 }
 
@@ -137,24 +200,20 @@ fn classify_path(root: &Path, path: &Path, own_oplog_name: &str, cfg: &Workspace
         return PathClass::Ignore;
     }
 
-    // Events inside root `.taggy/`
     if comps[0] == TAGGY_DIR {
         if comps.len() == 3
-            && comps[1] == "oplog"
-            && comps[2].ends_with(".jsonl")
-            && comps[2] != own_oplog_name
+            && ((comps[1] == "oplog" && comps[2].ends_with(".jsonl") && comps[2] != own_oplog_name)
+                || (comps[1] == "snapshots" && comps[2].ends_with(".jsonl")))
         {
             return PathClass::ForeignOplog;
         }
         return PathClass::Ignore;
     }
 
-    // Ignore temp/OS junk anywhere in path
     if comps.iter().any(|name| cfg.should_ignore_name(name)) {
         return PathClass::Ignore;
     }
 
-    // Ignore events inside nested `.taggy/` sub-workspaces
     if comps.iter().skip(1).any(|c| c == TAGGY_DIR) {
         return PathClass::Ignore;
     }
@@ -182,10 +241,11 @@ mod tests {
         let cfg = init_workspace(&root).unwrap();
         let own_dev = crate::workspace_fs::load_or_init_device_id(&root).unwrap();
 
-        let (_watcher, rx) = WorkspaceWatcher::start(
+        let (mut watcher, rx) = WorkspaceWatcher::start(
             root.clone(),
             own_dev,
             cfg.ignore_patterns,
+            Vec::new(),
             Duration::from_millis(80),
         )
         .unwrap();
@@ -218,5 +278,21 @@ mod tests {
             }
         }
         assert!(saw_fs, "expected FsChanged event for sample.wav");
+
+        // 4. Add dynamic watched subdir -> fires FsChanged for file inside it
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        watcher.update_watched_dirs(vec![sub.clone()]);
+        std::fs::write(sub.join("kick.wav"), b"kick").unwrap();
+        let mut saw_sub = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(400)) {
+            if let WatchEvent::FsChanged(paths) = ev
+                && paths.iter().any(|p| p.ends_with("kick.wav"))
+            {
+                saw_sub = true;
+                break;
+            }
+        }
+        assert!(saw_sub, "expected FsChanged event for sub/kick.wav");
     }
 }
