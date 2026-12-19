@@ -1567,6 +1567,30 @@ impl Workspace {
         Ok(dirs.into_iter().collect())
     }
 
+    /// Return deduplicated parent AND ancestor directories (up to workspace root) for all
+    /// present managed entries, sorted shallow-first so external ancestor renames are caught.
+    pub fn managed_watch_dirs(&self) -> Result<Vec<PathBuf>> {
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path FROM entries WHERE managed = 1 AND status = 'present'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let rel = row?;
+            let mut cur = crate::path::rel_parent(&rel);
+            while let Some(p) = cur {
+                let abs = join_rel_path(&self.root, p);
+                if abs.is_dir() && !dirs.insert(abs) {
+                    break;
+                }
+                cur = crate::path::rel_parent(p);
+            }
+        }
+        let mut out: Vec<PathBuf> = dirs.into_iter().collect();
+        out.sort_by_key(|p| (p.components().count(), p.as_os_str().len()));
+        Ok(out)
+    }
+
     /// Lookup map of `rel_path -> (EntryId, explicit_tags)` for all managed present entries.
     pub fn explicit_tags_by_path(&self) -> Result<HashMap<String, (EntryId, Vec<TagId>)>> {
         let mut map: HashMap<String, (EntryId, Vec<TagId>)> = HashMap::new();

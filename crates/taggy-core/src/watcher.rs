@@ -25,6 +25,7 @@ pub enum WatchEvent {
 /// and the active/managed directories (capped at `MAX_WATCHED_DIRS`) so giant repositories
 /// never exhaust OS `inotify` watch limits or stall window startup.
 pub struct WorkspaceWatcher {
+    root: PathBuf,
     watcher: RecommendedWatcher,
     fixed_dirs: HashSet<PathBuf>,
     dynamic_dirs: HashSet<PathBuf>,
@@ -61,11 +62,8 @@ impl WorkspaceWatcher {
         }
 
         let mut dynamic_dirs = HashSet::new();
-        for dir in initial_dirs.into_iter().take(MAX_WATCHED_DIRS) {
-            if dir.is_dir()
-                && !fixed_dirs.contains(&dir)
-                && dynamic_dirs.insert(dir.clone())
-            {
+        for dir in select_prioritized_dirs(initial_dirs, &fixed_dirs, MAX_WATCHED_DIRS) {
+            if dynamic_dirs.insert(dir.clone()) {
                 let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
             }
         }
@@ -75,6 +73,7 @@ impl WorkspaceWatcher {
             ignore_patterns,
             ..WorkspaceConfig::default()
         };
+        let worker_root = root.clone();
 
         let worker = thread::spawn(move || {
             let mut pending_fs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -92,7 +91,7 @@ impl WorkspaceWatcher {
                 match raw_rx.recv_timeout(timeout) {
                     Ok(Ok(event)) => {
                         for path in event.paths {
-                            match classify_path(&root, &path, &own_oplog_name, &cfg) {
+                            match classify_path(&worker_root, &path, &own_oplog_name, &cfg) {
                                 PathClass::Ignore => {}
                                 PathClass::ForeignOplog => {
                                     pending_oplog = true;
@@ -126,6 +125,7 @@ impl WorkspaceWatcher {
 
         Ok((
             Self {
+                root,
                 watcher,
                 fixed_dirs,
                 dynamic_dirs,
@@ -136,14 +136,22 @@ impl WorkspaceWatcher {
         ))
     }
 
-    /// Incrementally update the dynamic non-recursive watched directory set
-    /// (e.g., when navigating to a new folder or tagging files in a new folder).
+    /// Incrementally update the dynamic non-recursive watched directory set,
+    /// preserving caller priority order (so active dir is never evicted by the cap).
+    /// Also attaches watch on `.taggy/snapshots` if it was created after startup.
     pub fn update_watched_dirs(&mut self, dirs: Vec<PathBuf>) {
-        let desired: HashSet<PathBuf> = dirs
-            .into_iter()
-            .filter(|d| d.is_dir() && !self.fixed_dirs.contains(d))
-            .take(MAX_WATCHED_DIRS)
-            .collect();
+        let sdir = snapshots_dir(&self.root);
+        if !self.fixed_dirs.contains(&sdir)
+            && sdir.is_dir()
+            && self.watcher.watch(&sdir, RecursiveMode::NonRecursive).is_ok()
+        {
+            self.fixed_dirs.insert(sdir);
+        }
+
+        let desired: HashSet<PathBuf> =
+            select_prioritized_dirs(dirs, &self.fixed_dirs, MAX_WATCHED_DIRS)
+                .into_iter()
+                .collect();
 
         let to_remove: Vec<PathBuf> = self
             .dynamic_dirs
@@ -178,6 +186,24 @@ impl Drop for WorkspaceWatcher {
     }
 }
 
+fn select_prioritized_dirs(
+    dirs: Vec<PathBuf>,
+    fixed: &HashSet<PathBuf>,
+    cap: usize,
+) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        if out.len() >= cap {
+            break;
+        }
+        if dir.is_dir() && !fixed.contains(&dir) && seen.insert(dir.clone()) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathClass {
     Ignore,
@@ -201,6 +227,9 @@ fn classify_path(root: &Path, path: &Path, own_oplog_name: &str, cfg: &Workspace
     }
 
     if comps[0] == TAGGY_DIR {
+        if comps.len() == 2 && comps[1] == "snapshots" {
+            return PathClass::ForeignOplog;
+        }
         if comps.len() == 3
             && ((comps[1] == "oplog" && comps[2].ends_with(".jsonl") && comps[2] != own_oplog_name)
                 || (comps[1] == "snapshots" && comps[2].ends_with(".jsonl")))
@@ -294,5 +323,47 @@ mod tests {
             }
         }
         assert!(saw_sub, "expected FsChanged event for sub/kick.wav");
+    }
+
+    #[test]
+    fn watcher_detects_ancestor_dir_rename() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let deep = root.join("a/b/c");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("track.wav"), b"t").unwrap();
+
+        let mut ws = crate::workspace::Workspace::init_and_open(&root).unwrap();
+        let tag = ws.ensure_tag_path("music").unwrap();
+        ws.tag_path("a/b/c/track.wav", crate::oplog::EntryKind::File, tag)
+            .unwrap();
+
+        let watch_dirs = ws.managed_watch_dirs().unwrap();
+        assert!(watch_dirs.contains(&root.join("a")));
+        assert!(watch_dirs.contains(&root.join("a/b")));
+        assert!(watch_dirs.contains(&root.join("a/b/c")));
+
+        let (_watcher, rx) = WorkspaceWatcher::start(
+            root.clone(),
+            ws.device_id(),
+            ws.config().ignore_patterns.clone(),
+            watch_dirs,
+            Duration::from_millis(80),
+        )
+        .unwrap();
+
+        std::fs::rename(root.join("a/b"), root.join("a/b_renamed")).unwrap();
+        let mut saw_rename = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(500)) {
+            if let WatchEvent::FsChanged(paths) = ev
+                && paths
+                    .iter()
+                    .any(|p| p.ends_with("b") || p.ends_with("b_renamed"))
+            {
+                saw_rename = true;
+                break;
+            }
+        }
+        assert!(saw_rename, "expected FsChanged for ancestor rename");
     }
 }
