@@ -14,8 +14,8 @@ use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
 use crate::hlc::{Hlc, HlcClock};
 use crate::id::{DeviceId, EntryId, OpId, TagId};
 use crate::oplog::{
-    DeleteTagMode, EntryKind, EntryStatus, Op, OpKind, append_ops, has_pending_oplog_changes,
-    read_all_ops, replay_ops_into_db,
+    DeleteTagMode, EntryKind, EntryStatus, Op, OpKind, SnapshotHeader, append_ops,
+    has_pending_oplog_changes, read_all_ops, replay_ops_into_db,
 };
 use crate::os_id::OsFileId;
 use crate::path::{join_rel_path, normalize_rel_str, split_tag_path, validate_tag_name};
@@ -127,6 +127,301 @@ impl Workspace {
     pub fn replay_oplogs(&mut self) -> Result<()> {
         let (ops, sizes) = read_all_ops(&self.root)?;
         replay_ops_into_db(&mut self.conn, &mut self.clock, &ops, &sizes)?;
+        Ok(())
+    }
+
+    /// Export the current converged state as a portable atomic snapshot under
+    /// `.taggy/snapshots/<snapshot_hlc>.jsonl` so fresh devices rebuild quickly.
+    pub fn compact_snapshot(&mut self) -> Result<PathBuf> {
+        use std::io::Write;
+
+        self.sync_oplogs_if_needed()?;
+
+        // Record the latest HLC per device already converged into local DB.
+        let mut included_hlc: HashMap<String, Hlc> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT device_id, last_hlc FROM sync_cursors")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (dev, hlc_s) = row?;
+                if dev.starts_with("snapshot:") || hlc_s.is_empty() {
+                    continue;
+                }
+                if let Ok(h) = Hlc::from_str(&hlc_s) {
+                    included_hlc.insert(dev, h);
+                }
+            }
+        }
+
+        let snap_hlc = self.clock.now();
+        let header = SnapshotHeader {
+            snapshot_hlc: snap_hlc,
+            included_hlc,
+        };
+
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(serde_json::to_string(&header)?);
+
+        // Active tags in topological order (shallowest depth first).
+        struct SnapTag {
+            tag_id: TagId,
+            parent_id: Option<TagId>,
+            name: String,
+            color: Option<String>,
+            hlc: Hlc,
+        }
+        let tags: Vec<SnapTag> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.id, t.parent_id, t.name, t.color, t.updated_hlc,
+                        COALESCE((SELECT MAX(depth) FROM tag_closure tc WHERE tc.descendant_id = t.id), 0) AS lvl
+                 FROM tags t
+                 WHERE t.deleted = 0
+                 ORDER BY lvl ASC, t.id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let id_s: String = r.get(0)?;
+                let parent_s: Option<String> = r.get(1)?;
+                let name: String = r.get(2)?;
+                let color: Option<String> = r.get(3)?;
+                let hlc_s: String = r.get(4)?;
+                Ok(SnapTag {
+                    tag_id: TagId::from_str(&id_s).unwrap(),
+                    parent_id: parent_s.map(|s| TagId::from_str(&s).unwrap()),
+                    name,
+                    color,
+                    hlc: Hlc::from_str(&hlc_s).unwrap_or(snap_hlc),
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for t in tags {
+            let op = Op {
+                hlc: t.hlc,
+                op_id: OpId::new_v7(),
+                kind: OpKind::CreateTag {
+                    tag_id: t.tag_id,
+                    parent_id: t.parent_id,
+                    name: t.name,
+                    color: t.color,
+                },
+            };
+            lines.push(serde_json::to_string(&op)?);
+        }
+
+        // Managed entries.
+        struct SnapEntry {
+            id: EntryId,
+            kind: EntryKind,
+            rel_path: String,
+            size: Option<u64>,
+            mtime_ms: Option<i64>,
+            quick_hash: Option<String>,
+            content_hash: Option<String>,
+            dir_sig: Option<String>,
+            status: EntryStatus,
+            hlc: Hlc,
+        }
+        let entries: Vec<SnapEntry> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, kind, rel_path, size, mtime_ms, quick_hash, content_hash, dir_sig, status, updated_hlc
+                 FROM entries WHERE managed = 1 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let id_s: String = r.get(0)?;
+                let kind_s: String = r.get(1)?;
+                let rel_path: String = r.get(2)?;
+                let size: Option<i64> = r.get(3)?;
+                let mtime_ms: Option<i64> = r.get(4)?;
+                let quick_hash: Option<String> = r.get(5)?;
+                let content_hash: Option<String> = r.get(6)?;
+                let dir_sig: Option<String> = r.get(7)?;
+                let status_s: String = r.get(8)?;
+                let hlc_s: String = r.get(9)?;
+                Ok(SnapEntry {
+                    id: EntryId::from_str(&id_s).unwrap(),
+                    kind: EntryKind::parse(&kind_s),
+                    rel_path,
+                    size: size.map(|v| v.max(0) as u64),
+                    mtime_ms,
+                    quick_hash,
+                    content_hash,
+                    dir_sig,
+                    status: EntryStatus::parse(&status_s),
+                    hlc: Hlc::from_str(&hlc_s).unwrap_or(snap_hlc),
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for e in entries {
+            let op = Op {
+                hlc: e.hlc,
+                op_id: OpId::new_v7(),
+                kind: OpKind::UpsertEntry {
+                    entry_id: e.id,
+                    entry_kind: e.kind,
+                    rel_path: e.rel_path,
+                    size: e.size,
+                    mtime_ms: e.mtime_ms,
+                    quick_hash: e.quick_hash,
+                    content_hash: e.content_hash,
+                    dir_sig: e.dir_sig,
+                },
+            };
+            lines.push(serde_json::to_string(&op)?);
+            if e.status == EntryStatus::Missing {
+                let mop = Op {
+                    hlc: e.hlc,
+                    op_id: OpId::new_v7(),
+                    kind: OpKind::MarkMissing { entry_id: e.id },
+                };
+                lines.push(serde_json::to_string(&mop)?);
+            }
+        }
+
+        // Explicit entry_tags.
+        let etags: Vec<(EntryId, TagId, Hlc)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT entry_id, tag_id, updated_hlc FROM entry_tags ORDER BY entry_id, tag_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let es: String = r.get(0)?;
+                let ts: String = r.get(1)?;
+                let hs: String = r.get(2)?;
+                Ok((
+                    EntryId::from_str(&es).unwrap(),
+                    TagId::from_str(&ts).unwrap(),
+                    Hlc::from_str(&hs).unwrap_or(snap_hlc),
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (entry_id, tag_id, hlc) in etags {
+            let op = Op {
+                hlc,
+                op_id: OpId::new_v7(),
+                kind: OpKind::TagEntry { entry_id, tag_id },
+            };
+            lines.push(serde_json::to_string(&op)?);
+        }
+
+        let sdir = crate::workspace_fs::snapshots_dir(&self.root);
+        std::fs::create_dir_all(&sdir)?;
+        let stem = snap_hlc.to_string();
+        let final_path = sdir.join(format!("{stem}.jsonl"));
+        let tmp_path = sdir.join(format!("{stem}.tmp"));
+        {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            for line in lines {
+                f.write_all(line.as_bytes())?;
+                f.write_all(b"\n")?;
+            }
+            f.flush()?;
+            f.sync_data()?;
+        }
+        std::fs::rename(&tmp_path, &final_path)?;
+
+        let snap_size = std::fs::metadata(&final_path)?.len();
+        self.conn.execute(
+            "INSERT INTO sync_cursors (device_id, byte_offset, last_hlc)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET byte_offset = excluded.byte_offset, last_hlc = excluded.last_hlc",
+            params![format!("snapshot:{stem}"), snap_size as i64, stem],
+        )?;
+        Ok(final_path)
+    }
+
+    /// Merge `source` tag into `target` tag: reparents active children of `source` under
+    /// `target`, transfers all explicit `entry_tags`, re-canonicalizes antichains, and
+    /// soft-deletes `source`.
+    pub fn merge_tags(&mut self, source: TagId, target: TagId) -> Result<()> {
+        if source == target {
+            return Ok(());
+        }
+        self.get_tag(source)?;
+        self.get_tag(target)?;
+        if is_ancestor_or_self(&self.conn, source, target)? {
+            return Err(TaggyError::CycleDetected);
+        }
+
+        let children: Vec<(TagId, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, name FROM tags WHERE parent_id = ?1 AND deleted = 0",
+            )?;
+            let rows = stmt.query_map(params![source.to_string()], |r| {
+                Ok((
+                    TagId::from_str(&r.get::<_, String>(0)?).unwrap(),
+                    r.get::<_, String>(1)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (cid, cname) in &children {
+            self.ensure_no_sibling_collision(Some(target), cname, Some(*cid))?;
+        }
+
+        let entries: Vec<EntryId> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT entry_id FROM entry_tags WHERE tag_id = ?1")?;
+            let rows = stmt.query_map(params![source.to_string()], |r| {
+                Ok(EntryId::from_str(&r.get::<_, String>(0)?).unwrap())
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut ops = Vec::new();
+        for (cid, _) in &children {
+            ops.push(self.make_op(OpKind::MoveTag {
+                tag_id: *cid,
+                new_parent_id: Some(target),
+            }));
+        }
+        for eid in &entries {
+            ops.push(self.make_op(OpKind::TagEntry {
+                entry_id: *eid,
+                tag_id: target,
+            }));
+            ops.push(self.make_op(OpKind::UntagEntry {
+                entry_id: *eid,
+                tag_id: source,
+            }));
+        }
+        let del_op = self.make_op(OpKind::DeleteTag {
+            tag_id: source,
+            mode: DeleteTagMode::PromoteChildren,
+        });
+        let hlc_s = del_op.hlc.to_string();
+        ops.push(del_op);
+
+        let tx = self.conn.transaction()?;
+        for (cid, _) in &children {
+            tx.execute(
+                "UPDATE tags SET parent_id = ?1, parent_hlc = ?2, updated_hlc = ?2 WHERE id = ?3",
+                params![target.to_string(), hlc_s, cid.to_string()],
+            )?;
+        }
+        for eid in &entries {
+            tx.execute(
+                "INSERT OR REPLACE INTO entry_tags (entry_id, tag_id, updated_hlc) VALUES (?1, ?2, ?3)",
+                params![eid.to_string(), target.to_string(), hlc_s],
+            )?;
+            tx.execute(
+                "DELETE FROM entry_tags WHERE entry_id = ?1 AND tag_id = ?2",
+                params![eid.to_string(), source.to_string()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE tags SET deleted = 1, updated_hlc = ?1 WHERE id = ?2",
+            params![hlc_s, source.to_string()],
+        )?;
+        rebuild_tag_closure(&tx)?;
+        canonicalize_all_entry_tags(&tx)?;
+        tx.commit()?;
+        self.persist_ops_and_cursor(&ops)?;
         Ok(())
     }
 
@@ -966,5 +1261,65 @@ mod tests {
         assert_eq!(ws.entry_explicit_tags(d).unwrap(), vec![stem]);
         assert!(ws.entry_explicit_tags(f).unwrap().is_empty());
         assert!(ws.entry_effective_tags(f).unwrap().is_empty());
+    }
+
+    #[test]
+    fn compact_snapshot_rebuilds_deleted_local_db_with_delta_ops() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let foo = ws.ensure_tag_path("foo").unwrap();
+        let bar = ws.ensure_tag_path("foo/bar").unwrap();
+        let e1 = ws
+            .ensure_entry_for_path("a.wav", EntryKind::File, Some(10), None)
+            .unwrap();
+        ws.tag_entry(e1, bar).unwrap();
+
+        let snap = ws.compact_snapshot().unwrap();
+        assert!(snap.is_file());
+
+        // Add delta ops AFTER snapshot compaction.
+        let baz = ws.ensure_tag_path("baz").unwrap();
+        let e2 = ws
+            .ensure_entry_for_path("b.wav", EntryKind::File, Some(20), None)
+            .unwrap();
+        ws.tag_entry(e2, baz).unwrap();
+        drop(ws);
+
+        // Delete local SQLite index completely and rebuild from snapshot + delta oplog.
+        let db_path = crate::workspace_fs::index_db_path(dir.path());
+        std::fs::remove_file(&db_path).unwrap();
+
+        let ws2 = Workspace::open(dir.path()).unwrap();
+        assert_eq!(ws2.resolve_tag_path("foo").unwrap(), Some(foo));
+        assert_eq!(ws2.resolve_tag_path("foo/bar").unwrap(), Some(bar));
+        assert_eq!(ws2.resolve_tag_path("baz").unwrap(), Some(baz));
+        assert_eq!(ws2.entry_explicit_tags(e1).unwrap(), vec![bar]);
+        assert_eq!(ws2.entry_explicit_tags(e2).unwrap(), vec![baz]);
+    }
+
+    #[test]
+    fn merge_tags_transfers_entries_children_and_enforces_antichain() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let sfx = ws.ensure_tag_path("sfx").unwrap();
+        let sfx_dup = ws.ensure_tag_path("sfx_dup").unwrap();
+        let boom = ws.create_tag(Some(sfx_dup), "boom", None).unwrap();
+
+        let e1 = ws
+            .ensure_entry_for_path("hit.wav", EntryKind::File, Some(10), None)
+            .unwrap();
+        let e2 = ws
+            .ensure_entry_for_path("both.wav", EntryKind::File, Some(20), None)
+            .unwrap();
+        ws.tag_entry(e1, sfx_dup).unwrap();
+        ws.tag_entry(e2, sfx).unwrap();
+        ws.tag_entry(e2, sfx_dup).unwrap();
+
+        ws.merge_tags(sfx_dup, sfx).unwrap();
+
+        assert!(ws.get_tag(sfx_dup).is_err());
+        assert_eq!(ws.tag_full_path(boom).unwrap(), "sfx/boom");
+        assert_eq!(ws.entry_explicit_tags(e1).unwrap(), vec![sfx]);
+        assert_eq!(ws.entry_explicit_tags(e2).unwrap(), vec![sfx]);
     }
 }

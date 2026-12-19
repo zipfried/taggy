@@ -12,7 +12,14 @@ use crate::db::{
 use crate::error::Result;
 use crate::hlc::{Hlc, HlcClock};
 use crate::id::{DeviceId, EntryId, OpId, TagId};
-use crate::workspace_fs::{oplog_dir, oplog_file_path};
+use crate::workspace_fs::{oplog_dir, oplog_file_path, snapshots_dir};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotHeader {
+    pub snapshot_hlc: Hlc,
+    #[serde(default)]
+    pub included_hlc: HashMap<String, Hlc>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -155,42 +162,87 @@ pub fn append_ops(root: &Path, device_id: DeviceId, ops: &[Op]) -> Result<()> {
     Ok(())
 }
 
-/// Read all ops from every `oplog/*.jsonl` file, tolerating a truncated/malformed
-/// line (e.g., partial cloud sync) without crashing.
+/// Read all ops from the latest `.taggy/snapshots/*.jsonl` (if any) plus every
+/// newer op from `oplog/*.jsonl`, tolerating a truncated/malformed line cleanly.
 pub fn read_all_ops(root: &Path) -> Result<(Vec<Op>, HashMap<String, u64>)> {
-    let dir = oplog_dir(root);
     let mut ops = Vec::new();
     let mut file_sizes = HashMap::new();
-    if !dir.is_dir() {
-        return Ok((ops, file_sizes));
+    let mut included_hlc: HashMap<String, Hlc> = HashMap::new();
+
+    // Load lexicographically latest snapshot if present.
+    let sdir = snapshots_dir(root);
+    if sdir.is_dir() {
+        let mut snaps: Vec<_> = std::fs::read_dir(&sdir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .collect();
+        snaps.sort();
+        if let Some(latest) = snaps.last() {
+            let stem = latest
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let meta = std::fs::metadata(latest)?;
+            file_sizes.insert(format!("snapshot:{stem}"), meta.len());
+
+            let file = File::open(latest)?;
+            let reader = BufReader::new(file);
+            for (idx, line) in reader.lines().enumerate() {
+                let Ok(line) = line else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if idx == 0
+                    && let Ok(header) = serde_json::from_str::<SnapshotHeader>(trimmed)
+                {
+                    included_hlc = header.included_hlc;
+                    continue;
+                }
+                if let Ok(op) = serde_json::from_str::<Op>(trimmed) {
+                    ops.push(op);
+                }
+            }
+        }
     }
 
-    let mut files: Vec<_> = std::fs::read_dir(&dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
-        .collect();
-    files.sort();
+    let dir = oplog_dir(root);
+    if dir.is_dir() {
+        let mut files: Vec<_> = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .collect();
+        files.sort();
 
-    for path in files {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let meta = std::fs::metadata(&path)?;
-        file_sizes.insert(stem, meta.len());
+        for path in files {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let meta = std::fs::metadata(&path)?;
+            file_sizes.insert(stem.clone(), meta.len());
+            let cutoff = included_hlc.get(&stem).copied();
 
-        let file = File::open(&path)?;
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(op) = serde_json::from_str::<Op>(trimmed) {
-                ops.push(op);
+            let file = File::open(&path)?;
+            let reader = BufReader::new(file);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(op) = serde_json::from_str::<Op>(trimmed) {
+                    if let Some(c) = cutoff
+                        && op.hlc <= c
+                    {
+                        continue;
+                    }
+                    ops.push(op);
+                }
             }
         }
     }
@@ -669,12 +721,8 @@ pub fn replay_ops_into_db(
     Ok(())
 }
 
-/// Returns true if any device oplog file grew or appeared compared to `sync_cursors`.
+/// Returns true if any device oplog file or snapshot grew or appeared compared to `sync_cursors`.
 pub fn has_pending_oplog_changes(root: &Path, conn: &Connection) -> Result<bool> {
-    let dir = oplog_dir(root);
-    if !dir.is_dir() {
-        return Ok(false);
-    }
     let mut cursors: HashMap<String, u64> = HashMap::new();
     {
         let mut stmt = conn.prepare("SELECT device_id, byte_offset FROM sync_cursors")?;
@@ -683,6 +731,32 @@ pub fn has_pending_oplog_changes(root: &Path, conn: &Connection) -> Result<bool>
             let (dev, off) = row?;
             cursors.insert(dev, off.max(0) as u64);
         }
+    }
+
+    let sdir = snapshots_dir(root);
+    if sdir.is_dir() {
+        let mut snaps: Vec<_> = std::fs::read_dir(&sdir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .collect();
+        snaps.sort();
+        if let Some(latest) = snaps.last() {
+            let stem = latest
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let key = format!("snapshot:{stem}");
+            let len = std::fs::metadata(latest)?.len();
+            if cursors.get(&key).copied().unwrap_or(0) != len {
+                return Ok(true);
+            }
+        }
+    }
+
+    let dir = oplog_dir(root);
+    if !dir.is_dir() {
+        return Ok(false);
     }
 
     for entry in std::fs::read_dir(&dir)? {
