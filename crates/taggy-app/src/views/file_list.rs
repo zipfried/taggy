@@ -3,23 +3,26 @@ use std::path::PathBuf;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
     AppContext, Context, ExternalDragPayload, FileDragPaths, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
-    px, uniform_list,
+    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
+    img, prelude::FluentBuilder, px, uniform_list,
 };
 use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
 
-use crate::model::{DragEntries, format_bytes, shortest_display_tag_path};
+use crate::model::{DragEntries, ViewMode, format_bytes, shortest_display_tag_path};
 use crate::state::TaggyApp;
 use crate::theme::{
-    ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BORDER, ROW_H, TAG_PALETTE,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c, parse_hex_color,
+    ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H,
+    TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c, parse_hex_color,
 };
 
 pub fn render_main_pane(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     if app.workspace.is_none() {
         return render_empty_or_uninitialized(app, cx).into_any_element();
     }
-    render_file_list(app, cx).into_any_element()
+    match app.view_mode {
+        ViewMode::List => render_file_list(app, cx).into_any_element(),
+        ViewMode::Grid => render_thumbnail_grid(app, cx).into_any_element(),
+    }
 }
 
 fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
@@ -344,6 +347,171 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
             )
             .size_full()
             .track_scroll(&app.list_scroll),
+        )
+}
+
+fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+    app.request_thumbnails(cx);
+    let entity = cx.entity().clone();
+    let ws_root: Option<PathBuf> = app.workspace.as_ref().map(|w| w.root().to_path_buf());
+    let items: Vec<_> = app
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            let thumb = app.thumb_paths.get(&e.id).cloned();
+            let is_selected = app.selected_ids.contains(&e.id);
+            let is_focused = app.focused_index == Some(idx);
+            (idx, e.clone(), thumb, is_selected, is_focused)
+        })
+        .collect();
+
+    div()
+        .id("file-grid")
+        .flex()
+        .flex_wrap()
+        .content_start()
+        .flex_1()
+        .h_full()
+        .p_2()
+        .gap_2()
+        .bg(c(BG_BASE))
+        .overflow_y_scroll()
+        .children(
+            items
+                .into_iter()
+                .map(|(idx, entry, thumb, is_selected, is_focused)| {
+                    let eid = entry.id;
+                    let is_missing = entry.status == EntryStatus::Missing;
+                    let name = taggy_core::path::rel_name(&entry.rel_path).to_string();
+                    let drag_ids = if is_selected && !app.selected_ids.is_empty() {
+                        app.selected_or_focused_ids()
+                    } else {
+                        vec![eid]
+                    };
+                    let drag_payload = DragEntries {
+                        ids: drag_ids,
+                        label: name.clone(),
+                    };
+                    let drag_lookup = entity.clone();
+                    let root_for_drag = ws_root.clone();
+                    let dot_count = entry.explicit_tags.len().min(4);
+
+                    div()
+                        .id(SharedString::from(format!("gcard-{eid}")))
+                        .flex()
+                        .flex_col()
+                        .w(px(136.0))
+                        .h(px(144.0))
+                        .rounded(px(4.0))
+                        .bg(c(if is_selected { BG_SELECTED } else { BG_SURFACE }))
+                        .border_1()
+                        .border_color(c(if is_focused { ACCENT } else { BORDER }))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .hover(|s| {
+                            if is_selected {
+                                s
+                            } else {
+                                s.bg(c(BG_HOVER))
+                            }
+                        })
+                        .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .external_drag_payload(move |drag: &DragEntries, _, cx| {
+                            let root = root_for_drag.as_ref()?;
+                            let app_ref = drag_lookup.read(cx);
+                            let files: Vec<(PathBuf, bool)> = app_ref
+                                .entries
+                                .iter()
+                                .filter(|e| {
+                                    drag.ids.contains(&e.id) && e.status == EntryStatus::Present
+                                })
+                                .map(|e| {
+                                    (
+                                        join_rel_path(root, &e.rel_path),
+                                        e.kind == EntryKind::Dir,
+                                    )
+                                })
+                                .collect();
+                            if files.is_empty() {
+                                None
+                            } else {
+                                Some(ExternalDragPayload::Files(FileDragPaths::new(files)))
+                            }
+                        })
+                        .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _, cx| {
+                            let mods = ev.modifiers();
+                            if ev.click_count() >= 2 {
+                                this.select_row(idx, false, false, cx);
+                                this.open_selected_entry(cx);
+                            } else {
+                                this.select_row(idx, mods.shift, mods.platform || mods.control, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(108.0))
+                                .bg(c(BG_BASE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .when_some(thumb, |el, p| {
+                                    el.child(img(p).size_full().object_fit(ObjectFit::Cover))
+                                })
+                                .when(entry.kind == EntryKind::Dir && !app.thumb_paths.contains_key(&eid), |el| {
+                                    el.child(
+                                        Icon::new(IconName::Folder)
+                                            .with_size(Size::Large)
+                                            .text_color(c(ACCENT)),
+                                    )
+                                })
+                                .when(entry.kind == EntryKind::File && !app.thumb_paths.contains_key(&eid), |el| {
+                                    el.child(
+                                        Icon::new(if is_missing {
+                                            IconName::TriangleAlert
+                                        } else {
+                                            IconName::File
+                                        })
+                                        .with_size(Size::Large)
+                                        .text_color(c(if is_missing { WARNING } else { TEXT_MUTED })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .px(px(6.0))
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(c(if is_missing {
+                                            WARNING
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }))
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .child(
+                                    div().flex().items_center().gap(px(2.0)).children(
+                                        (0..dot_count).map(|ti| {
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .rounded(px(2.5))
+                                                .bg(c(TAG_PALETTE[ti % TAG_PALETTE.len()]))
+                                        }),
+                                    ),
+                                ),
+                        )
+                }),
         )
 }
 

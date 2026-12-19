@@ -18,6 +18,7 @@ use crate::model::{
     DirTreeRow, ModalKind, SidebarMode, TagFilterChip, TagTreeRow, ViewMode,
     build_dir_tree_rows, build_tag_paths, build_tag_tree_rows,
 };
+use crate::preview::{AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, load_preview};
 use crate::theme::SIDEBAR_DEFAULT_W;
 
 pub struct TaggyApp {
@@ -55,6 +56,12 @@ pub struct TaggyApp {
     pub sidebar_mode: SidebarMode,
     pub view_mode: ViewMode,
     pub preview_open: bool,
+    pub preview_entry_id: Option<EntryId>,
+    pub preview_data: Option<PreviewData>,
+    pub thumb_paths: HashMap<EntryId, PathBuf>,
+    pub pending_thumbs: HashSet<EntryId>,
+    pub audio_player: AudioPlayer,
+    pub auto_audition: bool,
     pub modal: ModalKind,
     pub modal_cursor: usize,
 
@@ -135,6 +142,12 @@ impl TaggyApp {
             sidebar_mode: SidebarMode::Tags,
             view_mode: ViewMode::List,
             preview_open: false,
+            preview_entry_id: None,
+            preview_data: None,
+            thumb_paths: HashMap::new(),
+            pending_thumbs: HashSet::new(),
+            audio_player: AudioPlayer::default(),
+            auto_audition: false,
             modal: ModalKind::None,
             modal_cursor: 0,
 
@@ -176,6 +189,11 @@ impl TaggyApp {
         self.anchor_index = None;
         self.expanded_tags.clear();
         self.expanded_dirs.clear();
+        self.preview_entry_id = None;
+        self.preview_data = None;
+        self.thumb_paths.clear();
+        self.pending_thumbs.clear();
+        self.audio_player.stop();
 
         if !is_workspace_root(path) {
             if path.is_dir() {
@@ -494,6 +512,7 @@ impl TaggyApp {
             self.anchor_index = Some(idx);
         }
         self.focused_index = Some(idx);
+        self.refresh_preview(cx);
         cx.notify();
     }
 
@@ -512,7 +531,140 @@ impl TaggyApp {
         self.anchor_index = Some(next);
         self.list_scroll
             .scroll_to_item(next, gpui_kit::ScrollStrategy::Nearest);
+        self.refresh_preview(cx);
         cx.notify();
+    }
+
+    pub fn toggle_preview_drawer(&mut self, cx: &mut Context<Self>) {
+        self.preview_open = !self.preview_open;
+        if self.preview_open {
+            self.refresh_preview(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_auto_audition(&mut self, cx: &mut Context<Self>) {
+        self.auto_audition = !self.auto_audition;
+        if !self.auto_audition {
+            self.audio_player.stop();
+        } else if let Some(PreviewData::Audio { ref path, .. }) = self.preview_data {
+            let p = path.clone();
+            self.audio_player.play(&p);
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.focused_entry().cloned() else {
+            self.preview_entry_id = None;
+            self.preview_data = None;
+            self.audio_player.stop();
+            return;
+        };
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let abs = taggy_core::path::join_rel_path(ws.root(), &entry.rel_path);
+        let is_dir = entry.kind == EntryKind::Dir;
+        let kind = PreviewKind::classify(&entry.rel_path, is_dir);
+
+        if self.auto_audition {
+            if kind == PreviewKind::Audio && entry.status == EntryStatus::Present {
+                self.audio_player.play(&abs);
+            } else {
+                self.audio_player.stop();
+            }
+        }
+
+        if !self.preview_open {
+            return;
+        }
+        if self.preview_entry_id == Some(entry.id) && self.preview_data.is_some() {
+            return;
+        }
+        self.preview_entry_id = Some(entry.id);
+        if entry.status == EntryStatus::Missing {
+            self.preview_data = Some(PreviewData::MetaOnly);
+            return;
+        }
+        let eid = entry.id;
+        let rel = entry.rel_path.clone();
+        self.preview_data = Some(PreviewData::MetaOnly);
+        cx.spawn(async move |this, cx| {
+            let data = cx
+                .background_executor()
+                .spawn(async move { load_preview(&abs, &rel, is_dir) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.preview_entry_id == Some(eid) {
+                    app.preview_data = Some(data);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn request_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        let jobs: Vec<(EntryId, PathBuf, String)> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.status == EntryStatus::Present
+                    && PreviewKind::classify(&e.rel_path, e.kind == EntryKind::Dir)
+                        == PreviewKind::Image
+                    && !self.thumb_paths.contains_key(&e.id)
+                    && !self.pending_thumbs.contains(&e.id)
+            })
+            .take(64)
+            .map(|e| {
+                let abs = taggy_core::path::join_rel_path(&root, &e.rel_path);
+                let key = format!(
+                    "{}_{}_{}",
+                    e.id,
+                    e.size.unwrap_or(0),
+                    e.mtime_ms.unwrap_or(0)
+                );
+                (e.id, abs, key)
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        for (eid, _, _) in &jobs {
+            self.pending_thumbs.insert(*eid);
+        }
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::with_capacity(jobs.len());
+                    for (eid, abs, key) in jobs {
+                        let thumb = ensure_thumbnail(&root, &abs, &key);
+                        out.push((eid, thumb));
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let mut changed = false;
+                for (eid, thumb) in results {
+                    app.pending_thumbs.remove(&eid);
+                    if let Some(p) = thumb {
+                        app.thumb_paths.insert(eid, p);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn focused_entry(&self) -> Option<&EntryRecord> {

@@ -20,6 +20,7 @@ use state::TaggyApp;
 impl Render for TaggyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar_visible = self.sidebar_visible;
+        let preview_open = self.preview_open;
         let overlay = views::overlays::render_overlay(self, cx);
 
         div()
@@ -56,8 +57,7 @@ impl Render for TaggyApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::TogglePreview, _, cx| {
-                this.preview_open = !this.preview_open;
-                cx.notify();
+                this.toggle_preview_drawer(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::RenameSelected, window, cx| {
                 if let Some(e) = this.focused_entry() {
@@ -94,7 +94,10 @@ impl Render for TaggyApp {
                     .when(sidebar_visible, |el| {
                         el.child(views::sidebar::render_sidebar(self, cx))
                     })
-                    .child(views::file_list::render_main_pane(self, cx)),
+                    .child(views::file_list::render_main_pane(self, cx))
+                    .when(preview_open, |el| {
+                        el.child(views::preview_drawer::render_preview_drawer(self, cx))
+                    }),
             )
             .child(views::statusbar::render_statusbar(self, cx))
             .when_some(overlay, |el, modal| el.child(modal))

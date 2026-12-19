@@ -298,13 +298,13 @@ fn spawn_player(path: &Path) -> Option<Child> {
                 return Some(c);
             }
         }
-        return Command::new("ffplay")
+        Command::new("ffplay")
             .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
             .arg(path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .ok();
+            .ok()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

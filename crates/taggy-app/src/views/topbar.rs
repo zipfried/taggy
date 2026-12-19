@@ -210,8 +210,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     IconName::Eye,
                     preview_open,
                     cx.listener(|this, _, _, cx| {
-                        this.preview_open = !this.preview_open;
-                        cx.notify();
+                        this.toggle_preview_drawer(cx);
                     }),
                 ))
                 .when(has_ws, |el| {
