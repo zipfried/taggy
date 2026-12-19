@@ -98,6 +98,20 @@ pub fn validate_tag_name(name: &str) -> Result<String> {
     Ok(trimmed.nfc().collect())
 }
 
+/// Validate and normalize a tag group name.
+pub fn validate_tag_group_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(TaggyError::InvalidTagGroupName(
+            "tag group name cannot be empty".into(),
+        ));
+    }
+    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err(TaggyError::InvalidTagGroupName(trimmed.to_string()));
+    }
+    Ok(trimmed.nfc().collect())
+}
+
 /// Split a full tag path like `foo/bar/baz` into validated segments.
 pub fn split_tag_path(path: &str) -> Result<Vec<String>> {
     let trimmed = path.trim().trim_matches('/');

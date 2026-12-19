@@ -41,6 +41,7 @@ macro_rules! define_id {
 }
 
 define_id!(TagId);
+define_id!(TagGroupId);
 define_id!(EntryId);
 define_id!(OpId);
 define_id!(DeviceId);

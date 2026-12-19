@@ -7,15 +7,30 @@ use crate::error::Result;
 use crate::id::TagId;
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS tag_groups (
+    id               TEXT PRIMARY KEY,
+    parent_tag_id    TEXT REFERENCES tags(id),
+    parent_group_id  TEXT REFERENCES tag_groups(id),
+    name             TEXT NOT NULL,
+    sort_order       INTEGER NOT NULL DEFAULT 0,
+    deleted          INTEGER NOT NULL DEFAULT 0,
+    name_hlc         TEXT NOT NULL DEFAULT '',
+    parent_group_hlc TEXT NOT NULL DEFAULT '',
+    sort_order_hlc   TEXT NOT NULL DEFAULT '',
+    updated_hlc      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tags (
-    id          TEXT PRIMARY KEY,
-    parent_id   TEXT REFERENCES tags(id),
-    name        TEXT NOT NULL,
-    color       TEXT,
+    id             TEXT PRIMARY KEY,
+    parent_id      TEXT REFERENCES tags(id),
+    group_id       TEXT REFERENCES tag_groups(id),
+    name           TEXT NOT NULL,
+    color          TEXT,
     sort_order     INTEGER NOT NULL DEFAULT 0,
     deleted        INTEGER NOT NULL DEFAULT 0,
     name_hlc       TEXT NOT NULL DEFAULT '',
     parent_hlc     TEXT NOT NULL DEFAULT '',
+    group_hlc      TEXT NOT NULL DEFAULT '',
     color_hlc      TEXT NOT NULL DEFAULT '',
     sort_order_hlc TEXT NOT NULL DEFAULT '',
     updated_hlc    TEXT NOT NULL
@@ -127,18 +142,22 @@ fn init_connection(conn: &Connection) -> Result<()> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
-    let has_sort_order_hlc: bool = {
+    let (has_sort_order_hlc, has_group_id, has_group_hlc) = {
         let mut stmt = conn.prepare("PRAGMA table_info(tags)")?;
         let mut rows = stmt.query([])?;
-        let mut found = false;
+        let mut sort_order_hlc = false;
+        let mut group_id = false;
+        let mut group_hlc = false;
         while let Some(row) = rows.next()? {
             let name: String = row.get(1)?;
-            if name == "sort_order_hlc" {
-                found = true;
-                break;
+            match name.as_str() {
+                "sort_order_hlc" => sort_order_hlc = true,
+                "group_id" => group_id = true,
+                "group_hlc" => group_hlc = true,
+                _ => {}
             }
         }
-        found
+        (sort_order_hlc, group_id, group_hlc)
     };
     if !has_sort_order_hlc {
         conn.execute(
@@ -146,6 +165,59 @@ fn init_connection(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !has_group_id {
+        conn.execute(
+            "ALTER TABLE tags ADD COLUMN group_id TEXT REFERENCES tag_groups(id)",
+            [],
+        )?;
+    }
+    if !has_group_hlc {
+        conn.execute(
+            "ALTER TABLE tags ADD COLUMN group_hlc TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    let (has_parent_tag_id, has_parent_group_id, has_parent_group_hlc) = {
+        let mut stmt = conn.prepare("PRAGMA table_info(tag_groups)")?;
+        let mut rows = stmt.query([])?;
+        let mut parent_tag_id = false;
+        let mut parent_group_id = false;
+        let mut parent_group_hlc = false;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            match name.as_str() {
+                "parent_tag_id" => parent_tag_id = true,
+                "parent_group_id" => parent_group_id = true,
+                "parent_group_hlc" => parent_group_hlc = true,
+                _ => {}
+            }
+        }
+        (parent_tag_id, parent_group_id, parent_group_hlc)
+    };
+    if !has_parent_tag_id {
+        conn.execute(
+            "ALTER TABLE tag_groups ADD COLUMN parent_tag_id TEXT REFERENCES tags(id)",
+            [],
+        )?;
+    }
+    if !has_parent_group_id {
+        conn.execute(
+            "ALTER TABLE tag_groups ADD COLUMN parent_group_id TEXT REFERENCES tag_groups(id)",
+            [],
+        )?;
+    }
+    if !has_parent_group_hlc {
+        conn.execute(
+            "ALTER TABLE tag_groups ADD COLUMN parent_group_hlc TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_tag_groups_unique_name;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_tag_groups_unique_scoped_name
+             ON tag_groups(COALESCE(parent_tag_id, ''), COALESCE(parent_group_id, ''), name COLLATE NOCASE)
+             WHERE deleted = 0;",
+    )?;
     Ok(())
 }
 
