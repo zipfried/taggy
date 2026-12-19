@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 
 use crate::model::{ContextMenuTarget, ModalKind};
-use crate::state::{QuickJumpItem, QuickTagCandidate, TaggyApp};
+use crate::state::{AssignGroupCandidate, QuickJumpItem, QuickTagCandidate, TaggyApp};
 use crate::theme::{
     ACCENT, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, DANGER, TAG_PALETTE,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
@@ -42,9 +42,26 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             320.0,
             div().text_xs().text_color(c(TEXT_MUTED)).child("/").into_any_element(),
         ),
-        ModalKind::NewTag(_) | ModalKind::RenameTag(_) | ModalKind::RecolorTag(_) => (
+        ModalKind::NewTag(_)
+        | ModalKind::NewTagInGroup(_)
+        | ModalKind::RenameTag(_)
+        | ModalKind::RecolorTag(_) => (
             320.0,
             div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
+        ),
+        ModalKind::NewTagGroup { .. } | ModalKind::RenameTagGroup(_) => (
+            320.0,
+            Icon::new(IconName::GalleryVerticalEnd)
+                .with_size(Size::XSmall)
+                .text_color(c(ACCENT))
+                .into_any_element(),
+        ),
+        ModalKind::AssignTagGroup(_) => (
+            340.0,
+            Icon::new(IconName::GalleryVerticalEnd)
+                .with_size(Size::XSmall)
+                .text_color(c(ACCENT))
+                .into_any_element(),
         ),
         ModalKind::MergeTag(_) | ModalKind::RelinkEntry(_) => (
             320.0,
@@ -291,9 +308,73 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                     })),
             )
             .into_any_element()),
+        ModalKind::AssignTagGroup(tag_id) => {
+            let candidates = app.assign_group_candidates(tag_id, &query);
+            let el = div()
+                .flex()
+                .flex_col()
+                .when(!candidates.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .max_h(px(260.0))
+                            .border_t_1()
+                            .border_color(c(BORDER))
+                            .children(candidates.into_iter().enumerate().map(|(i, cand)| {
+                                let (label, is_create, is_muted) = match &cand {
+                                    AssignGroupCandidate::Existing(_, name) => {
+                                        (name.clone(), false, false)
+                                    }
+                                    AssignGroupCandidate::Ungrouped => {
+                                        ("Ungrouped".to_string(), false, true)
+                                    }
+                                    AssignGroupCandidate::CreateNew(name) => {
+                                        (format!("+ {name}"), true, false)
+                                    }
+                                };
+                                div()
+                                    .id(SharedString::from(format!("ag-item-{i}")))
+                                    .flex()
+                                    .items_center()
+                                    .h(px(24.0))
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .bg(if i == cursor {
+                                        c(BG_SELECTED)
+                                    } else {
+                                        c(BG_SURFACE)
+                                    })
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .text_xs()
+                                    .text_color(c(if is_create {
+                                        ACCENT
+                                    } else if is_muted {
+                                        TEXT_MUTED
+                                    } else {
+                                        TEXT_PRIMARY
+                                    }))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_assign_group_candidate(
+                                            tag_id,
+                                            cand.clone(),
+                                            cx,
+                                        );
+                                        this.close_modal(window, cx);
+                                    }))
+                            })),
+                    )
+                })
+                .into_any_element();
+            Some(el)
+        }
         ModalKind::RenamePath(_)
         | ModalKind::NewFolder
         | ModalKind::NewTag(_)
+        | ModalKind::NewTagGroup { .. }
+        | ModalKind::RenameTagGroup(_)
+        | ModalKind::NewTagInGroup(_)
         | ModalKind::RenameTag(_)
         | ModalKind::MergeTag(_)
         | ModalKind::RelinkEntry(_) => None,
@@ -404,18 +485,10 @@ pub fn render_context_menu(
 
     let items: gpui_kit::AnyElement = match menu.target {
         ContextMenuTarget::Tag(tid) => {
-            let current_name = app
-                .tags
-                .iter()
-                .find(|t| t.id == tid)
-                .map(|t| t.name.clone())
-                .unwrap_or_default();
-            let current_color = app
-                .tags
-                .iter()
-                .find(|t| t.id == tid)
-                .and_then(|t| t.color.clone())
-                .unwrap_or_default();
+            let tag_opt = app.tags.iter().find(|t| t.id == tid);
+            let current_name = tag_opt.map(|t| t.name.clone()).unwrap_or_default();
+            let current_color = tag_opt.and_then(|t| t.color.clone()).unwrap_or_default();
+            let has_group = tag_opt.and_then(|t| t.group_id).is_some();
             div()
                 .flex()
                 .flex_col()
@@ -426,6 +499,23 @@ pub fn render_context_menu(
                     cx.listener(move |this, _, window, cx| {
                         this.close_context_menu(cx);
                         this.open_modal(ModalKind::NewTag(Some(tid)), "", window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-tag-child-grp",
+                    "New Child Group",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(
+                            ModalKind::NewTagGroup {
+                                parent_tag_id: Some(tid),
+                                parent_group_id: None,
+                            },
+                            "",
+                            window,
+                            cx,
+                        );
                     }),
                 ))
                 .child(menu_item(
@@ -446,6 +536,26 @@ pub fn render_context_menu(
                         this.open_modal(ModalKind::RecolorTag(tid), &current_color, window, cx);
                     }),
                 ))
+                .child(menu_item(
+                    "cm-tag-group",
+                    "Move to Group…",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(ModalKind::AssignTagGroup(tid), "", window, cx);
+                    }),
+                ))
+                .when(has_group, |el| {
+                    el.child(menu_item(
+                        "cm-tag-ungroup",
+                        "Ungroup",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            this.set_tag_group(tid, None, cx);
+                        }),
+                    ))
+                })
                 .child(menu_item(
                     "cm-tag-up",
                     "Move Up",
@@ -493,6 +603,130 @@ pub fn render_context_menu(
                 ))
                 .into_any_element()
         }
+        ContextMenuTarget::TagGroup(gid) => {
+            let group_opt = app.tag_groups.iter().find(|g| g.id == gid);
+            let current_name = group_opt.map(|g| g.name.clone()).unwrap_or_default();
+            let group_parent_tag = group_opt.and_then(|g| g.parent_tag_id);
+            let enclosing_group = group_opt.and_then(|g| g.parent_group_id);
+            let move_out_target = enclosing_group.and_then(|pgid| {
+                app.tag_groups
+                    .iter()
+                    .find(|g| g.id == pgid)
+                    .and_then(|g| g.parent_group_id)
+            });
+            div()
+                .flex()
+                .flex_col()
+                .child(menu_item(
+                    "cm-grp-new-tag",
+                    "New Tag",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(ModalKind::NewTagInGroup(gid), "", window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-grp-new-sub",
+                    "New Subgroup",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(
+                            ModalKind::NewTagGroup {
+                                parent_tag_id: group_parent_tag,
+                                parent_group_id: Some(gid),
+                            },
+                            "",
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-grp-rename",
+                    "Rename",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(
+                            ModalKind::RenameTagGroup(gid),
+                            &current_name,
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-grp-up",
+                    "Move Up",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.nudge_tag_group_order(gid, -1, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-grp-down",
+                    "Move Down",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.nudge_tag_group_order(gid, 1, cx);
+                    }),
+                ))
+                .when(enclosing_group.is_some(), |el| {
+                    el.child(menu_item(
+                        "cm-grp-unnest",
+                        "Move Out of Group",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            this.move_tag_group(gid, move_out_target, cx);
+                        }),
+                    ))
+                })
+                .child(menu_item(
+                    "cm-grp-del",
+                    "Delete Group",
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.delete_tag_group(gid, cx);
+                    }),
+                ))
+                .into_any_element()
+        }
+        ContextMenuTarget::TagSidebarEmpty => div()
+            .flex()
+            .flex_col()
+            .child(menu_item(
+                "cm-empty-new-tag",
+                "New Tag",
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.close_context_menu(cx);
+                    this.open_modal(ModalKind::NewTag(None), "", window, cx);
+                }),
+            ))
+            .child(menu_item(
+                "cm-empty-new-group",
+                "New Group",
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.close_context_menu(cx);
+                    this.open_modal(
+                        ModalKind::NewTagGroup {
+                            parent_tag_id: None,
+                            parent_group_id: None,
+                        },
+                        "",
+                        window,
+                        cx,
+                    );
+                }),
+            ))
+            .into_any_element(),
         ContextMenuTarget::Entry(entry) => {
             let rel = entry.rel_path.clone();
             let base = taggy_core::path::rel_name(&rel).to_string();

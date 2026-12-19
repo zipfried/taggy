@@ -7,14 +7,14 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
-    Hsla, PathPromptOptions, Pixels, SharedString, Subscription, UniformListScrollHandle, Window,
-    px,
+    Hsla, PathPromptOptions, Pixels, ScrollHandle, SharedString, Subscription,
+    UniformListScrollHandle, Window, px,
 };
 use rayon::prelude::*;
 use taggy_core::{
     BrowseItem, DeleteTagMode, DirScope, EntryId, EntryKind, EntryStatus, QuerySpec, ScannedItem,
-    SortOrder, TagCounts, TagId, TagRecord, TaggyError, Term, WatchEvent, Workspace,
-    WorkspaceWatcher, compute_entry_fingerprints, path::join_rel_path,
+    SidebarItemId, SortOrder, TagCounts, TagGroupId, TagGroupRecord, TagId, TagRecord, TaggyError,
+    Term, WatchEvent, Workspace, WorkspaceWatcher, compute_entry_fingerprints, path::join_rel_path,
     path::normalize_rel_path, plan_reconcile_missing, scan_workspace_parallel,
     workspace::MediaDimsCache, workspace::MediaDimsRow, workspace_fs::is_workspace_root,
 };
@@ -22,7 +22,8 @@ use taggy_core::{
 use crate::app_config::RecentWorkspaces;
 use crate::model::{
     ContextMenuState, ContextMenuTarget, DirTreeRow, ItemKey, ModalKind, SidebarMode,
-    TagFilterChip, TagTreeRow, ViewMode, build_dir_tree_rows, build_tag_paths, build_tag_tree_rows,
+    SidebarTagNode, SidebarTagRow, TagFilterChip, ViewMode, build_dir_tree_rows,
+    build_group_paths, build_sidebar_tag_tree, build_tag_paths, flatten_sidebar_tag_tree,
     shortest_display_tag_path,
 };
 use crate::preview::{
@@ -37,12 +38,15 @@ pub struct TaggyApp {
     pub watcher: Option<WorkspaceWatcher>,
     pub recent: RecentWorkspaces,
 
+    pub tag_groups: Vec<TagGroupRecord>,
+    pub collapsed_tag_groups: HashSet<TagGroupId>,
     pub tags: Vec<TagRecord>,
     pub tag_paths: HashMap<TagId, String>,
     pub display_tag_names: HashMap<TagId, String>,
     pub tag_colors: HashMap<TagId, Hsla>,
     pub tag_counts: HashMap<TagId, TagCounts>,
-    pub tag_rows: Vec<TagTreeRow>,
+    pub tag_tree: Vec<SidebarTagNode>,
+    pub tag_rows: Vec<SidebarTagRow>,
     pub expanded_tags: HashSet<TagId>,
 
     pub loaded_dir_children: HashMap<String, Vec<String>>,
@@ -101,7 +105,7 @@ pub struct TaggyApp {
     pub focus_handle: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
     pub grid_scroll: UniformListScrollHandle,
-    pub tag_scroll: UniformListScrollHandle,
+    pub tag_scroll: ScrollHandle,
     pub dir_scroll: UniformListScrollHandle,
     pub status_flash: Option<String>,
     watcher_epoch: usize,
@@ -169,11 +173,14 @@ impl TaggyApp {
             watcher: None,
             recent: RecentWorkspaces::load(),
 
+            tag_groups: Vec::new(),
+            collapsed_tag_groups: HashSet::new(),
             tags: Vec::new(),
             tag_paths: HashMap::new(),
             display_tag_names: HashMap::new(),
             tag_colors: HashMap::new(),
             tag_counts: HashMap::new(),
+            tag_tree: Vec::new(),
             tag_rows: Vec::new(),
             expanded_tags: HashSet::new(),
 
@@ -233,7 +240,7 @@ impl TaggyApp {
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
-            tag_scroll: UniformListScrollHandle::new(),
+            tag_scroll: ScrollHandle::new(),
             dir_scroll: UniformListScrollHandle::new(),
             status_flash: None,
             watcher_epoch: 0,
@@ -300,6 +307,7 @@ impl TaggyApp {
         self.focused_index = None;
         self.anchor_index = None;
         self.expanded_tags.clear();
+        self.collapsed_tag_groups.clear();
         self.expanded_dirs.clear();
         self.loaded_dir_children.clear();
         self.preview_rel_path = None;
@@ -325,7 +333,9 @@ impl TaggyApp {
                 self.workspace = None;
                 self.uninitialized_dir = Some(path.to_path_buf());
                 self.items.clear();
+                self.tag_groups.clear();
                 self.tags.clear();
+                self.tag_tree.clear();
                 self.tag_rows.clear();
                 self.dir_rows.clear();
                 self.missing_count = 0;
@@ -850,6 +860,7 @@ impl TaggyApp {
         let Some(ws) = &self.workspace else {
             return;
         };
+        self.tag_groups = ws.list_tag_groups().unwrap_or_default();
         self.tags = ws.list_tags().unwrap_or_default();
         self.tag_paths = build_tag_paths(&self.tags);
         self.display_tag_names = self
@@ -883,8 +894,15 @@ impl TaggyApp {
     }
 
     pub fn rebuild_tag_rows(&mut self) {
-        self.tag_rows =
-            build_tag_tree_rows(&self.tags, &self.tag_paths, &self.tag_counts, &self.expanded_tags);
+        self.tag_tree = build_sidebar_tag_tree(
+            &self.tag_groups,
+            &self.tags,
+            &self.tag_paths,
+            &self.tag_counts,
+            &self.expanded_tags,
+            &self.collapsed_tag_groups,
+        );
+        self.tag_rows = flatten_sidebar_tag_tree(&self.tag_tree);
     }
 
     pub fn rebuild_dir_rows(&mut self) {
@@ -1314,6 +1332,14 @@ impl TaggyApp {
     pub fn toggle_tag_expanded(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
         if !self.expanded_tags.remove(&tag_id) {
             self.expanded_tags.insert(tag_id);
+        }
+        self.rebuild_tag_rows();
+        cx.notify();
+    }
+
+    pub fn toggle_tag_group_expanded(&mut self, group_id: TagGroupId, cx: &mut Context<Self>) {
+        if !self.collapsed_tag_groups.remove(&group_id) {
+            self.collapsed_tag_groups.insert(group_id);
         }
         self.rebuild_tag_rows();
         cx.notify();
@@ -2011,6 +2037,7 @@ impl TaggyApp {
         cx.notify();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reorder_tag(
         &mut self,
         tag_id: TagId,
@@ -2034,6 +2061,269 @@ impl TaggyApp {
             }
         }
         cx.notify();
+    }
+
+    pub fn reorder_tag_in_container(
+        &mut self,
+        tag_id: TagId,
+        new_parent: Option<TagId>,
+        new_group: Option<TagGroupId>,
+        before: Option<SidebarItemId>,
+        after: Option<SidebarItemId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.reorder_tag_in_container(tag_id, new_parent, new_group, before, after) {
+            Ok(()) => {
+                if let Some(pid) = new_parent {
+                    self.expanded_tags.insert(pid);
+                }
+                if let Some(gid) = new_group {
+                    self.collapsed_tag_groups.remove(&gid);
+                }
+                self.refresh_all(cx);
+            }
+            Err(err) => {
+                self.status_flash = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn create_tag_group(&mut self, name: &str, cx: &mut Context<Self>) -> Option<TagGroupId> {
+        self.create_tag_group_in(None, None, name, cx)
+    }
+
+    pub fn create_tag_group_in(
+        &mut self,
+        parent_tag_id: Option<TagId>,
+        parent_group_id: Option<TagGroupId>,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<TagGroupId> {
+        let ws = self.workspace.as_mut()?;
+        match ws.create_tag_group_in(parent_tag_id, parent_group_id, name) {
+            Ok(gid) => {
+                if let Some(pid) = parent_tag_id {
+                    self.expanded_tags.insert(pid);
+                }
+                if let Some(pgid) = parent_group_id {
+                    self.collapsed_tag_groups.remove(&pgid);
+                }
+                self.collapsed_tag_groups.remove(&gid);
+                self.refresh_all(cx);
+                cx.notify();
+                Some(gid)
+            }
+            Err(err) => {
+                self.status_flash = Some(err.to_string());
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    pub fn rename_tag_group(
+        &mut self,
+        group_id: TagGroupId,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.rename_tag_group(group_id, new_name) {
+            Ok(()) => self.refresh_all(cx),
+            Err(err) => self.status_flash = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_tag_group(&mut self, group_id: TagGroupId, cx: &mut Context<Self>) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.delete_tag_group(group_id) {
+            Ok(()) => {
+                self.collapsed_tag_groups.remove(&group_id);
+                self.refresh_all(cx);
+            }
+            Err(err) => self.status_flash = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn move_tag_group(
+        &mut self,
+        group_id: TagGroupId,
+        new_parent_group_id: Option<TagGroupId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.move_tag_group(group_id, new_parent_group_id) {
+            Ok(()) => {
+                if let Some(pgid) = new_parent_group_id {
+                    self.collapsed_tag_groups.remove(&pgid);
+                }
+                self.refresh_all(cx);
+            }
+            Err(err) => self.status_flash = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn reorder_tag_group_in(
+        &mut self,
+        group_id: TagGroupId,
+        new_parent_group_id: Option<TagGroupId>,
+        before: Option<SidebarItemId>,
+        after: Option<SidebarItemId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.reorder_tag_group_in(group_id, new_parent_group_id, before, after) {
+            Ok(()) => {
+                if let Some(pgid) = new_parent_group_id {
+                    self.collapsed_tag_groups.remove(&pgid);
+                }
+                self.refresh_all(cx);
+            }
+            Err(err) => self.status_flash = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reorder_tag_group(
+        &mut self,
+        group_id: TagGroupId,
+        before: Option<TagGroupId>,
+        after: Option<TagGroupId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.reorder_tag_group(group_id, before, after) {
+            Ok(()) => self.refresh_all(cx),
+            Err(err) => self.status_flash = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn nudge_tag_group_order(
+        &mut self,
+        group_id: TagGroupId,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.nudge_tag_group_order(group_id, delta) {
+            Ok(()) => self.refresh_all(cx),
+            Err(err) => self.status_flash = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn set_tag_group(
+        &mut self,
+        tag_id: TagId,
+        group_id: Option<TagGroupId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.set_tag_group(tag_id, group_id) {
+            Ok(()) => {
+                if let Some(gid) = group_id {
+                    if let Some(g) = self.tag_groups.iter().find(|g| g.id == gid)
+                        && let Some(pid) = g.parent_tag_id
+                    {
+                        self.expanded_tags.insert(pid);
+                    }
+                    self.collapsed_tag_groups.remove(&gid);
+                }
+                self.refresh_all(cx);
+            }
+            Err(err) => self.status_flash = Some(err.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub fn assign_group_candidates(
+        &self,
+        tag_id: TagId,
+        raw: &str,
+    ) -> Vec<AssignGroupCandidate> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_lowercase();
+        let tag_parent_id = self
+            .tags
+            .iter()
+            .find(|t| t.id == tag_id)
+            .and_then(|t| t.parent_id);
+        let group_paths = build_group_paths(&self.tag_groups);
+        let scoped: Vec<(&TagGroupRecord, String)> = self
+            .tag_groups
+            .iter()
+            .filter(|g| g.parent_tag_id == tag_parent_id)
+            .map(|g| {
+                let path = group_paths.get(&g.id).cloned().unwrap_or_else(|| g.name.clone());
+                (g, path)
+            })
+            .collect();
+        let mut out: Vec<AssignGroupCandidate> = scoped
+            .iter()
+            .filter(|(g, path)| {
+                lower.is_empty()
+                    || g.name.to_lowercase().contains(&lower)
+                    || path.to_lowercase().contains(&lower)
+            })
+            .map(|(g, path)| AssignGroupCandidate::Existing(g.id, path.clone()))
+            .collect();
+        if lower.is_empty() || "ungrouped".contains(&lower) {
+            out.push(AssignGroupCandidate::Ungrouped);
+        }
+        let exact = !trimmed.is_empty()
+            && (scoped.iter().any(|(g, path)| {
+                g.name.eq_ignore_ascii_case(trimmed) || path.eq_ignore_ascii_case(trimmed)
+            }) || trimmed.eq_ignore_ascii_case("ungrouped"));
+        if !trimmed.is_empty() && !exact {
+            out.push(AssignGroupCandidate::CreateNew(trimmed.to_string()));
+        }
+        out
+    }
+
+    pub fn apply_assign_group_candidate(
+        &mut self,
+        tag_id: TagId,
+        cand: AssignGroupCandidate,
+        cx: &mut Context<Self>,
+    ) {
+        match cand {
+            AssignGroupCandidate::Existing(gid, _) => self.set_tag_group(tag_id, Some(gid), cx),
+            AssignGroupCandidate::Ungrouped => self.set_tag_group(tag_id, None, cx),
+            AssignGroupCandidate::CreateNew(name) => {
+                let parent_tag_id = self
+                    .tags
+                    .iter()
+                    .find(|t| t.id == tag_id)
+                    .and_then(|t| t.parent_id);
+                if let Some(gid) = self.create_tag_group_in(parent_tag_id, None, &name, cx) {
+                    self.set_tag_group(tag_id, Some(gid), cx);
+                }
+            }
+        }
     }
 
     pub fn nudge_tag_order(&mut self, tag_id: TagId, delta: isize, cx: &mut Context<Self>) {
@@ -2128,6 +2418,7 @@ impl TaggyApp {
         let query = self.modal_input.read(cx).value().to_string();
         match &self.modal {
             ModalKind::QuickTag => self.quick_tag_candidates(&query).len(),
+            ModalKind::AssignTagGroup(tid) => self.assign_group_candidates(*tid, &query).len(),
             ModalKind::CommandPalette => self.filtered_commands(query.trim()).len(),
             ModalKind::QuickJump => self.filtered_quick_jump(query.trim()).len(),
             _ => 0,
@@ -2290,6 +2581,52 @@ impl TaggyApp {
                 }
                 self.close_modal(window, cx);
             }
+            ModalKind::NewTagGroup {
+                parent_tag_id,
+                parent_group_id,
+            } => {
+                if !trimmed.is_empty() {
+                    self.create_tag_group_in(parent_tag_id, parent_group_id, &trimmed, cx);
+                }
+                self.close_modal(window, cx);
+            }
+            ModalKind::RenameTagGroup(group_id) => {
+                if !trimmed.is_empty() {
+                    self.rename_tag_group(group_id, &trimmed, cx);
+                }
+                self.close_modal(window, cx);
+            }
+            ModalKind::NewTagInGroup(group_id) => {
+                if !trimmed.is_empty()
+                    && let Some(ws) = &mut self.workspace
+                {
+                    let res = if trimmed.contains('/') {
+                        ws.ensure_tag_path_in_group(group_id, &trimmed)
+                    } else {
+                        ws.create_tag_in_group(Some(group_id), &trimmed, None)
+                    };
+                    match res {
+                        Ok(_) => {
+                            if let Some(g) = self.tag_groups.iter().find(|g| g.id == group_id)
+                                && let Some(pid) = g.parent_tag_id
+                            {
+                                self.expanded_tags.insert(pid);
+                            }
+                            self.collapsed_tag_groups.remove(&group_id);
+                            self.refresh_all(cx);
+                        }
+                        Err(err) => self.status_flash = Some(err.to_string()),
+                    }
+                }
+                self.close_modal(window, cx);
+            }
+            ModalKind::AssignTagGroup(tag_id) => {
+                let cands = self.assign_group_candidates(tag_id, &trimmed);
+                if let Some(cand) = cands.get(self.modal_cursor).or_else(|| cands.first()) {
+                    self.apply_assign_group_candidate(tag_id, cand.clone(), cx);
+                }
+                self.close_modal(window, cx);
+            }
             ModalKind::RenameTag(tag_id) => {
                 if !trimmed.is_empty() {
                     self.rename_tag(tag_id, &trimmed, cx);
@@ -2375,8 +2712,10 @@ impl TaggyApp {
             }
         }
         for row in &self.tag_rows {
-            if f.is_empty() || row.full_path.to_lowercase().contains(&f) {
-                out.push(QuickJumpItem::Tag(row.tag_id));
+            if let SidebarTagRow::Tag(tag_row) = row
+                && (f.is_empty() || tag_row.full_path.to_lowercase().contains(&f))
+            {
+                out.push(QuickJumpItem::Tag(tag_row.tag_id));
                 if out.len() >= 28 {
                     break;
                 }
@@ -2391,6 +2730,15 @@ impl TaggyApp {
             CommandId::InitWorkspace => self.init_current_dir(cx),
             CommandId::NewFolder => self.open_modal(ModalKind::NewFolder, "", window, cx),
             CommandId::NewTag => self.open_modal(ModalKind::NewTag(None), "", window, cx),
+            CommandId::NewTagGroup => self.open_modal(
+                ModalKind::NewTagGroup {
+                    parent_tag_id: None,
+                    parent_group_id: None,
+                },
+                "",
+                window,
+                cx,
+            ),
             CommandId::Reconcile => self.reconcile_now(cx),
             CommandId::ReplayOplogs => {
                 if let Some(ws) = &mut self.workspace {
@@ -2609,6 +2957,7 @@ pub enum CommandId {
     InitWorkspace,
     NewFolder,
     NewTag,
+    NewTagGroup,
     Reconcile,
     ReplayOplogs,
     FilterMissing,
@@ -2643,6 +2992,10 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::NewTag,
         label: "New Tag",
+    },
+    CommandItem {
+        id: CommandId::NewTagGroup,
+        label: "New Tag Group",
     },
     CommandItem {
         id: CommandId::Reconcile,
@@ -2698,6 +3051,13 @@ impl QuickTagCandidate {
             QuickTagCandidate::Existing(s) | QuickTagCandidate::CreateNew(s) => s,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignGroupCandidate {
+    Existing(TagGroupId, String),
+    Ungrouped,
+    CreateNew(String),
 }
 
 #[derive(Debug, Clone)]
