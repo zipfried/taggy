@@ -2,6 +2,8 @@ mod actions;
 mod app_config;
 mod model;
 mod state;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod views;
 
