@@ -63,6 +63,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                         div()
                             .id("btn-sidebar-add")
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_center()
                             .w(px(20.0))

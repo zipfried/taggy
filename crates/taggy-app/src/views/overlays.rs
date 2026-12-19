@@ -1,8 +1,8 @@
-use gpui_kit::component::Sizable;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 use crate::model::{ContextMenuTarget, ModalKind};
@@ -22,7 +22,45 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
     let trimmed = query.trim().to_lowercase();
     let cursor = app.modal_cursor;
 
-    let body = match modal.clone() {
+    let (modal_width, prefix): (f32, gpui_kit::AnyElement) = match &modal {
+        ModalKind::QuickTag => (
+            420.0,
+            div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
+        ),
+        ModalKind::CommandPalette => (
+            420.0,
+            div().text_xs().text_color(c(ACCENT)).child(">").into_any_element(),
+        ),
+        ModalKind::QuickJump => (
+            420.0,
+            Icon::new(IconName::Search)
+                .with_size(Size::XSmall)
+                .text_color(c(TEXT_MUTED))
+                .into_any_element(),
+        ),
+        ModalKind::NewFolder => (
+            320.0,
+            div().text_xs().text_color(c(TEXT_MUTED)).child("/").into_any_element(),
+        ),
+        ModalKind::NewTag(_) | ModalKind::RenameTag(_) | ModalKind::RecolorTag(_) => (
+            320.0,
+            div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
+        ),
+        ModalKind::MergeTag(_) | ModalKind::RelinkEntry(_) => (
+            320.0,
+            div().text_xs().text_color(c(ACCENT)).child("→").into_any_element(),
+        ),
+        ModalKind::RenamePath(_) => (
+            320.0,
+            Icon::new(IconName::File)
+                .with_size(Size::XSmall)
+                .text_color(c(TEXT_MUTED))
+                .into_any_element(),
+        ),
+        ModalKind::None => return None,
+    };
+
+    let body: Option<gpui_kit::AnyElement> = match modal.clone() {
         ModalKind::None => return None,
         ModalKind::QuickTag => {
             let candidates = app.quick_tag_candidates(&query);
@@ -42,7 +80,7 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 })
                 .unwrap_or_default();
 
-            div()
+            let el = div()
                 .flex()
                 .flex_col()
                 .when(!candidates.is_empty(), |el| {
@@ -130,11 +168,12 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                             })),
                     )
                 })
-                .into_any_element()
+                .into_any_element();
+            Some(el)
         }
         ModalKind::CommandPalette => {
             let cmds = app.filtered_commands(&trimmed);
-            div()
+            let el = div()
                 .flex()
                 .flex_col()
                 .border_t_1()
@@ -162,11 +201,12 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                             this.run_command(id, window, cx);
                         }))
                 }))
-                .into_any_element()
+                .into_any_element();
+            Some(el)
         }
         ModalKind::QuickJump => {
             let items = app.filtered_quick_jump(&trimmed);
-            div()
+            let el = div()
                 .flex()
                 .flex_col()
                 .max_h(px(300.0))
@@ -202,9 +242,10 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                             this.jump_to_quick_item(item.clone(), window, cx);
                         }))
                 }))
-                .into_any_element()
+                .into_any_element();
+            Some(el)
         }
-        ModalKind::RecolorTag(tag_id) => div()
+        ModalKind::RecolorTag(tag_id) => Some(div()
             .flex()
             .items_center()
             .gap_2()
@@ -249,21 +290,24 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                         this.close_modal(window, cx);
                     })),
             )
-            .into_any_element(),
+            .into_any_element()),
         ModalKind::RenamePath(_)
         | ModalKind::NewFolder
         | ModalKind::NewTag(_)
         | ModalKind::RenameTag(_)
         | ModalKind::MergeTag(_)
-        | ModalKind::RelinkEntry(_) => div().into_any_element(),
+        | ModalKind::RelinkEntry(_) => None,
     };
 
     Some(
         div()
             .id("modal-backdrop")
+            .occlude()
+            .cursor_default()
             .absolute()
             .inset_0()
             .flex()
+            .items_start()
             .justify_center()
             .pt(px(80.0))
             .bg(gpui_kit::rgba(0x00000066))
@@ -297,31 +341,54 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                     _ => {}
                 }
             }))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.close_modal(window, cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_modal(window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.close_modal(window, cx);
+                }),
+            )
             .child(
                 div()
                     .id("modal-card")
+                    .occlude()
+                    .cursor_default()
                     .flex()
                     .flex_col()
-                    .w(px(440.0))
-                    .h_auto()
+                    .w(px(modal_width))
                     .bg(c(BG_SURFACE))
                     .border_1()
-                    .border_color(c(BORDER))
-                    .rounded(px(4.0))
+                    .border_color(c(0x3a3e48))
+                    .rounded(px(6.0))
+                    .shadow_lg()
                     .overflow_hidden()
-                    .on_click(|_, _, cx| {
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .h(px(34.0))
                             .px_2()
-                            .py_1()
-                            .child(Input::new(&app.modal_input).appearance(false).small()),
+                            .gap_2()
+                            .child(prefix)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&app.modal_input).appearance(false).small()),
+                            ),
                     )
-                    .child(body),
+                    .when_some(body, |el, b| el.child(b)),
             )
             .into_any_element(),
     )
@@ -490,16 +557,18 @@ pub fn render_context_menu(
     Some(
         div()
             .id("context-menu-backdrop")
+            .occlude()
+            .cursor_default()
             .absolute()
             .inset_0()
             .on_mouse_down(
-                gpui_kit::MouseButton::Left,
+                MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.close_context_menu(cx);
                 }),
             )
             .on_mouse_down(
-                gpui_kit::MouseButton::Right,
+                MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     this.close_context_menu(cx);
                 }),
@@ -507,6 +576,8 @@ pub fn render_context_menu(
             .child(
                 div()
                     .id("context-menu-card")
+                    .occlude()
+                    .cursor_default()
                     .absolute()
                     .left(left)
                     .top(top)
@@ -514,9 +585,13 @@ pub fn render_context_menu(
                     .py_1()
                     .bg(c(BG_SURFACE))
                     .border_1()
-                    .border_color(c(BORDER))
+                    .border_color(c(0x3a3e48))
                     .rounded(px(4.0))
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(items),
