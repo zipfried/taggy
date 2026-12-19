@@ -1,6 +1,7 @@
 //! Taggy core domain engine (UI-agnostic).
 
 pub mod config;
+pub mod db;
 pub mod error;
 pub mod hlc;
 pub mod id;

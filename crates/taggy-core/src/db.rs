@@ -1,0 +1,369 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+
+use rusqlite::{Connection, Transaction, params};
+
+use crate::error::Result;
+use crate::id::TagId;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS tags (
+    id          TEXT PRIMARY KEY,
+    parent_id   TEXT REFERENCES tags(id),
+    name        TEXT NOT NULL,
+    color       TEXT,
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    name_hlc    TEXT NOT NULL DEFAULT '',
+    parent_hlc  TEXT NOT NULL DEFAULT '',
+    color_hlc   TEXT NOT NULL DEFAULT '',
+    updated_hlc TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_root_name
+    ON tags(name COLLATE NOCASE)
+    WHERE parent_id IS NULL AND deleted = 0;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_child_name
+    ON tags(parent_id, name COLLATE NOCASE)
+    WHERE parent_id IS NOT NULL AND deleted = 0;
+
+CREATE TABLE IF NOT EXISTS tag_closure (
+    ancestor_id   TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    descendant_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    depth         INTEGER NOT NULL,
+    PRIMARY KEY (ancestor_id, descendant_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tag_closure_descendant
+    ON tag_closure(descendant_id, ancestor_id);
+
+CREATE TABLE IF NOT EXISTS entries (
+    id           TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL CHECK (kind IN ('file', 'dir')),
+    rel_path     TEXT NOT NULL,
+    managed      INTEGER NOT NULL DEFAULT 0,
+    size         INTEGER,
+    mtime_ms     INTEGER,
+    quick_hash   TEXT,
+    content_hash TEXT,
+    dir_sig      TEXT,
+    status       TEXT NOT NULL DEFAULT 'present'
+                 CHECK (status IN ('present', 'missing')),
+    created_hlc  TEXT NOT NULL,
+    updated_hlc  TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_present_path
+    ON entries(rel_path)
+    WHERE status = 'present';
+
+CREATE INDEX IF NOT EXISTS idx_entries_content_hash
+    ON entries(content_hash)
+    WHERE content_hash IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_entries_quick_hash
+    ON entries(quick_hash)
+    WHERE quick_hash IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS entry_tags (
+    entry_id    TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    tag_id      TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    updated_hlc TEXT NOT NULL,
+    PRIMARY KEY (entry_id, tag_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entry_tags_tag
+    ON entry_tags(tag_id, entry_id);
+
+CREATE TABLE IF NOT EXISTS local_file_ids (
+    entry_id   TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+    volume_id  TEXT NOT NULL,
+    file_id    TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (volume_id, file_id)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+    entry_id UNINDEXED,
+    name,
+    rel_path,
+    tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS sync_cursors (
+    device_id   TEXT PRIMARY KEY,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    last_hlc    TEXT NOT NULL DEFAULT ''
+);
+"#;
+
+pub fn open_db(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    init_connection(&conn)?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+pub fn open_in_memory() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    init_connection(&conn)?;
+    Ok(conn)
+}
+
+fn init_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA journal_mode = WAL;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    conn.execute_batch(SCHEMA_SQL)?;
+    Ok(())
+}
+
+/// Rebuild `tag_closure` from all active (non-deleted) rows in `tags`.
+pub fn rebuild_tag_closure(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute("DELETE FROM tag_closure", [])?;
+    let mut children: HashMap<Option<String>, Vec<String>> = HashMap::new();
+    let mut active_ids: Vec<String> = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, parent_id FROM tags WHERE deleted = 0")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (id, parent_id) = row?;
+            active_ids.push(id.clone());
+            children.entry(parent_id).or_default().push(id);
+        }
+    }
+
+    let mut insert = tx.prepare(
+        "INSERT OR REPLACE INTO tag_closure (ancestor_id, descendant_id, depth) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut active_set: std::collections::HashSet<&str> =
+        active_ids.iter().map(String::as_str).collect();
+
+    // Build closure from every root (and any orphaned node whose parent is deleted).
+    let mut roots: Vec<String> = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, parent_id FROM tags WHERE deleted = 0")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (id, parent_id) = row?;
+            match parent_id {
+                None => roots.push(id),
+                Some(p) if !active_set.contains(p.as_str()) => roots.push(id),
+                _ => {}
+            }
+        }
+    }
+
+    let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
+    for root in roots {
+        queue.push_back((root, Vec::new()));
+    }
+
+    while let Some((node, ancestors)) = queue.pop_front() {
+        // Self row (depth 0)
+        insert.execute(params![node, node, 0_i64])?;
+        for (idx, anc) in ancestors.iter().rev().enumerate() {
+            insert.execute(params![anc, node, (idx + 1) as i64])?;
+        }
+        active_set.remove(node.as_str());
+        if let Some(kids) = children.get(&Some(node.clone())) {
+            let mut next_anc = ancestors;
+            next_anc.push(node);
+            for kid in kids {
+                queue.push_back((kid.clone(), next_anc.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Insert closure rows for a newly created active tag.
+pub fn insert_closure_for_new_tag(
+    tx: &Transaction<'_>,
+    tag_id: TagId,
+    parent_id: Option<TagId>,
+) -> Result<()> {
+    let tid = tag_id.to_string();
+    tx.execute(
+        "INSERT OR REPLACE INTO tag_closure (ancestor_id, descendant_id, depth) VALUES (?1, ?1, 0)",
+        params![tid],
+    )?;
+    if let Some(pid) = parent_id {
+        let p = pid.to_string();
+        tx.execute(
+            "INSERT OR REPLACE INTO tag_closure (ancestor_id, descendant_id, depth)
+             SELECT ancestor_id, ?1, depth + 1
+             FROM tag_closure
+             WHERE descendant_id = ?2",
+            params![tid, p],
+        )?;
+    }
+    Ok(())
+}
+
+/// Return true if `candidate_ancestor` is equal to or an ancestor of `node`.
+pub fn is_ancestor_or_self(
+    conn: &Connection,
+    candidate_ancestor: TagId,
+    node: TagId,
+) -> Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM tag_closure
+            WHERE ancestor_id = ?1 AND descendant_id = ?2
+        )",
+        params![candidate_ancestor.to_string(), node.to_string()],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// Enforce the canonical antichain invariant for a single entry inside `tx`:
+/// if an entry has both an ancestor and a strict descendant, delete the ancestor.
+pub fn canonicalize_entry_tags(tx: &Transaction<'_>, entry_id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM entry_tags
+         WHERE entry_id = ?1
+           AND tag_id IN (
+               SELECT tc.ancestor_id
+               FROM tag_closure tc
+               JOIN entry_tags et ON et.tag_id = tc.descendant_id
+               WHERE et.entry_id = ?1 AND tc.depth > 0
+           )",
+        params![entry_id],
+    )?;
+    Ok(())
+}
+
+/// Enforce canonical antichain across every entry in `tx`.
+pub fn canonicalize_all_entry_tags(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "DELETE FROM entry_tags
+         WHERE EXISTS (
+             SELECT 1
+             FROM tag_closure tc
+             JOIN entry_tags et2
+               ON et2.entry_id = entry_tags.entry_id
+              AND et2.tag_id = tc.descendant_id
+             WHERE tc.ancestor_id = entry_tags.tag_id
+               AND tc.depth > 0
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Refresh the FTS5 index row for an entry.
+pub fn upsert_fts_entry(tx: &Transaction<'_>, entry_id: &str, rel_path: &str) -> Result<()> {
+    tx.execute("DELETE FROM entries_fts WHERE entry_id = ?1", params![entry_id])?;
+    let name = crate::path::rel_name(rel_path);
+    tx.execute(
+        "INSERT INTO entries_fts (entry_id, name, rel_path) VALUES (?1, ?2, ?3)",
+        params![entry_id, name, rel_path],
+    )?;
+    Ok(())
+}
+
+pub fn delete_fts_entry(tx: &Transaction<'_>, entry_id: &str) -> Result<()> {
+    tx.execute("DELETE FROM entries_fts WHERE entry_id = ?1", params![entry_id])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_unique_index_enforces_root_and_allows_cross_level_dupes() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t1', NULL, 'foo', '1')",
+            [],
+        )
+        .unwrap();
+        // Case-insensitive duplicate root MUST fail
+        assert!(
+            conn.execute(
+                "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t2', NULL, 'FOO', '2')",
+                []
+            )
+            .is_err()
+        );
+        // Deleted root does not block reuse
+        conn.execute("UPDATE tags SET deleted = 1 WHERE id = 't1'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t2', NULL, 'foo', '3')",
+            [],
+        )
+        .unwrap();
+        // Root `bar` + `foo/bar` + `bar/foo` MUST all succeed
+        conn.execute(
+            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t3', NULL, 'bar', '4')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t4', 't2', 'bar', '5')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t5', 't3', 'foo', '6')",
+            [],
+        )
+        .unwrap();
+        // Duplicate sibling MUST fail
+        assert!(
+            conn.execute(
+                "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('t6', 't2', 'BAR', '7')",
+                []
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fts5_and_closure_work() {
+        let mut conn = open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('a', NULL, 'drums', '1')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tags (id, parent_id, name, updated_hlc) VALUES ('b', 'a', 'kick', '2')",
+            [],
+        )
+        .unwrap();
+        rebuild_tag_closure(&tx).unwrap();
+        upsert_fts_entry(&tx, "e1", "samples/kick_01.wav").unwrap();
+        tx.commit().unwrap();
+
+        let depth: i64 = conn
+            .query_row(
+                "SELECT depth FROM tag_closure WHERE ancestor_id = 'a' AND descendant_id = 'b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(depth, 1);
+
+        let matched: String = conn
+            .query_row(
+                "SELECT entry_id FROM entries_fts WHERE entries_fts MATCH 'kick*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched, "e1");
+    }
+}
