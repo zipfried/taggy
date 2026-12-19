@@ -195,6 +195,48 @@ pub fn load_preview_in_workspace(
     }
 }
 
+/// Fast header-only image dimension probe (never decodes pixels).
+/// Uses `jxl-oxide` header parsing for `.jxl`, `image::image_dimensions` for standard formats,
+/// and falls back to `ffprobe` / `magick identify` for `.avif`/`.heic`/`.heif`.
+pub fn probe_image_dimensions(abs_path: &Path) -> Option<(u32, u32)> {
+    init_decoders();
+    let ext = abs_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    if ext == "jxl" {
+        if let Ok(img) = jxl_oxide::JxlImage::builder().open(abs_path) {
+            return Some((img.width(), img.height()));
+        }
+        return None;
+    }
+    if let Ok(dims) = image::image_dimensions(abs_path) {
+        return Some(dims);
+    }
+    if matches!(ext.as_str(), "avif" | "heic" | "heif") {
+        if let Some(dims) = probe_video_meta(abs_path).1 {
+            return Some(dims);
+        }
+        if let Ok(out) = Command::new("magick")
+            .args(["identify", "-format", "%w %h"])
+            .arg(abs_path)
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut it = txt.split_whitespace();
+            if let (Some(w), Some(h)) = (it.next(), it.next())
+                && let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>())
+            {
+                return Some((w, h));
+            }
+        }
+    }
+    None
+}
+
 fn fnv1a_64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
@@ -928,6 +970,17 @@ mod tests {
         let fake_vid = dir.path().join("clip.mp4");
         let hit = ensure_video_thumbnail(dir.path(), &fake_vid, "vid_key", 256).unwrap();
         assert_eq!(hit, cached);
+    }
+
+    #[test]
+    fn probes_image_dimensions_landscape_and_portrait() {
+        let dir = tempdir().unwrap();
+        let wide = dir.path().join("wide.png");
+        let tall = dir.path().join("tall.png");
+        image::RgbImage::new(32, 16).save(&wide).unwrap();
+        image::RgbImage::new(16, 32).save(&tall).unwrap();
+        assert_eq!(probe_image_dimensions(&wide), Some((32, 16)));
+        assert_eq!(probe_image_dimensions(&tall), Some((16, 32)));
     }
 
     #[test]

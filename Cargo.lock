@@ -7429,6 +7429,7 @@ dependencies = [
  "image",
  "jxl-oxide",
  "open",
+ "rayon",
  "serde",
  "symphonia",
  "taggy-core",
