@@ -24,7 +24,10 @@ pub use id::{DeviceId, EntryId, OpId, TagId};
 pub use oplog::{DeleteTagMode, EntryKind, EntryStatus, Op, OpKind};
 pub use os_id::OsFileId;
 pub use query::{DirScope, QuerySpec, SortOrder, Term};
-pub use reconciler::{ReconcileReport, VerifyReport};
+pub use reconciler::{
+    ComputedFingerprint, MissingReconcileInput, ReconcilePlan, ReconcileReport, VerifyReport,
+    compute_entry_fingerprints, plan_reconcile_missing,
+};
 pub use scanner::{ScannedItem, scan_workspace_parallel};
 pub use watcher::{WatchEvent, WorkspaceWatcher};
 pub use workspace::{BrowseItem, EntryRecord, TagCounts, TagRecord, Workspace};
