@@ -1,36 +1,35 @@
 mod actions;
 mod app_config;
+mod model;
+mod state;
 mod theme;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::label::Label;
-use gpui_kit::prelude::*;
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{AppContext, Context, IntoElement, Render, Styled, TaskExt, Window, div};
+use state::TaggyApp;
 
-struct Taggy;
-
-impl Render for Taggy {
-    fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
-        let _ = (theme::BG_BASE, actions::CONTEXT, app_config::RecentWorkspaces::default());
-        gpui_kit::div()
+impl Render for TaggyApp {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
             .flex()
             .flex_col()
             .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(Label::new("Taggy"))
-            .child(Button::new("hello").primary().label("Open"))
+            .bg(theme::c(theme::BG_BASE))
+            .text_color(theme::c(theme::TEXT_PRIMARY))
     }
 }
 
 fn main() {
+    let initial_path = std::env::args().nth(1).map(std::path::PathBuf::from);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
             actions::bind_keys(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| Taggy)
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
+                let p = initial_path.clone();
+                cx.new(|cx| TaggyApp::new(p, window, cx))
             })
             .detach_and_log_err(cx);
         });
