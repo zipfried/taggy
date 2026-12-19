@@ -40,11 +40,7 @@ pub enum ModalKind {
     QuickJump,
     RenamePath(String),
     NewFolder,
-    NewTag {
-        parent_id: Option<TagId>,
-        is_group: bool,
-    },
-    AssignTagGroup(TagId),
+    NewTag(Option<TagId>),
     RenameTag(TagId),
     RecolorTag(TagId),
     MergeTag(TagId),
@@ -77,6 +73,7 @@ pub struct TagTreeRow {
     pub tag_id: TagId,
     pub parent_id: Option<TagId>,
     pub name: String,
+    pub depth: usize,
     pub has_children: bool,
     pub expanded: bool,
     pub color: Option<String>,
@@ -84,18 +81,15 @@ pub struct TagTreeRow {
 }
 
 #[derive(Debug, Clone)]
-pub enum SidebarTagNode {
-    Group {
-        group_id: TagId,
+pub enum SidebarTagRow {
+    Tag(TagTreeRow),
+    Divider {
+        divider_id: TagId,
         parent_id: Option<TagId>,
         name: String,
-        tag_count: usize,
-        expanded: bool,
-        children: Vec<SidebarTagNode>,
-    },
-    Tag {
-        row: TagTreeRow,
-        children: Vec<SidebarTagNode>,
+        depth: usize,
+        collapsed: bool,
+        section_count: usize,
     },
 }
 
@@ -132,7 +126,7 @@ impl Render for DragEntries {
 #[derive(Debug, Clone)]
 pub struct DragTag {
     pub tag_id: TagId,
-    pub is_group: bool,
+    pub is_divider: bool,
     pub label: String,
 }
 
@@ -144,19 +138,19 @@ impl Render for DragTag {
             .rounded(px(4.0))
             .bg(c(0x262930))
             .border_1()
-            .border_color(c(if self.is_group { ACCENT } else { BORDER }))
+            .border_color(c(if self.is_divider { ACCENT } else { BORDER }))
             .text_xs()
             .text_color(c(TEXT_PRIMARY))
             .child(self.label.clone())
     }
 }
 
-/// Build full canonical paths (`foo/bar/baz`) for every non-group tag, skipping group ancestors.
+/// Build full canonical paths (`foo/bar/baz`) for every non-divider tag.
 pub fn build_tag_paths(tags: &[TagRecord]) -> HashMap<TagId, String> {
     let by_id: HashMap<TagId, &TagRecord> = tags.iter().map(|t| (t.id, t)).collect();
     let mut paths = HashMap::new();
     for tag in tags {
-        if tag.is_group {
+        if tag.is_divider {
             continue;
         }
         let mut parts = vec![tag.name.as_str()];
@@ -168,7 +162,7 @@ pub fn build_tag_paths(tags: &[TagRecord]) -> HashMap<TagId, String> {
             }
             guard += 1;
             if let Some(p) = by_id.get(&pid) {
-                if !p.is_group {
+                if !p.is_divider {
                     parts.push(p.name.as_str());
                 }
                 cur = p.parent_id;
@@ -182,7 +176,7 @@ pub fn build_tag_paths(tags: &[TagRecord]) -> HashMap<TagId, String> {
     paths
 }
 
-/// Show leaf name if unique across non-group tags; otherwise return full path for disambiguation.
+/// Show leaf name if unique across non-divider tags; otherwise return full path for disambiguation.
 pub fn shortest_display_tag_path(
     tag_id: TagId,
     tags: &[TagRecord],
@@ -193,14 +187,14 @@ pub fn shortest_display_tag_path(
     };
     let Some(leaf) = tags
         .iter()
-        .find(|t| t.id == tag_id && !t.is_group)
+        .find(|t| t.id == tag_id && !t.is_divider)
         .map(|t| &t.name)
     else {
         return full.clone();
     };
     let dup_count = tags
         .iter()
-        .filter(|t| !t.is_group && t.name.eq_ignore_ascii_case(leaf))
+        .filter(|t| !t.is_divider && t.name.eq_ignore_ascii_case(leaf))
         .count();
     if dup_count <= 1 {
         leaf.clone()
@@ -209,48 +203,22 @@ pub fn shortest_display_tag_path(
     }
 }
 
-/// Build display paths (`"Parent / Child"`) for groups scoped under their enclosing semantic tag.
-pub fn build_group_paths(tags: &[TagRecord]) -> HashMap<TagId, String> {
-    let by_id: HashMap<TagId, &TagRecord> = tags.iter().map(|t| (t.id, t)).collect();
-    let mut paths = HashMap::new();
-    for g in tags {
-        if !g.is_group {
-            continue;
-        }
-        let mut parts = vec![g.name.as_str()];
-        let mut cur = g.parent_id;
-        let mut guard = 0;
-        while let Some(pid) = cur {
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
-            if let Some(p) = by_id.get(&pid)
-                && p.is_group
-            {
-                parts.push(p.name.as_str());
-                cur = p.parent_id;
-            } else {
-                break;
-            }
-        }
-        parts.reverse();
-        paths.insert(g.id, parts.join(" / "));
-    }
-    paths
-}
-
-/// Build the unified recursive sidebar tree from a single `TagRecord` slice.
-pub fn build_sidebar_tag_tree(
+/// Flatten tags and flat sibling dividers into virtualizable sidebar rows.
+/// Collapsing a divider hides following sibling tags under the same parent until the next divider.
+pub fn build_sidebar_tag_rows(
     tags: &[TagRecord],
     counts: &HashMap<TagId, TagCounts>,
     expanded_tags: &HashSet<TagId>,
-    collapsed_groups: &HashSet<TagId>,
-) -> Vec<SidebarTagNode> {
-    let active_ids: HashSet<TagId> = tags.iter().map(|t| t.id).collect();
+    collapsed_dividers: &HashSet<TagId>,
+) -> Vec<SidebarTagRow> {
+    let active_tag_ids: HashSet<TagId> = tags
+        .iter()
+        .filter(|t| !t.is_divider)
+        .map(|t| t.id)
+        .collect();
     let mut children_by_parent: HashMap<Option<TagId>, Vec<&TagRecord>> = HashMap::new();
     for t in tags {
-        let eff_parent = t.parent_id.filter(|pid| active_ids.contains(pid));
+        let eff_parent = t.parent_id.filter(|pid| active_tag_ids.contains(pid));
         children_by_parent.entry(eff_parent).or_default().push(t);
     }
     for list in children_by_parent.values_mut() {
@@ -262,102 +230,79 @@ pub fn build_sidebar_tag_tree(
         });
     }
 
-    fn count_group_tags(
-        gid: TagId,
-        children_by_parent: &HashMap<Option<TagId>, Vec<&TagRecord>>,
-        visited: &mut HashSet<TagId>,
-    ) -> usize {
-        if !visited.insert(gid) {
-            return 0;
-        }
-        let mut total = 0;
-        if let Some(kids) = children_by_parent.get(&Some(gid)) {
-            for kid in kids {
-                if kid.is_group {
-                    total += count_group_tags(kid.id, children_by_parent, visited);
-                } else {
-                    total += 1;
-                }
-            }
-        }
-        total
-    }
-
     fn visit(
         parent_id: Option<TagId>,
+        depth: usize,
         children_by_parent: &HashMap<Option<TagId>, Vec<&TagRecord>>,
         counts: &HashMap<TagId, TagCounts>,
         expanded_tags: &HashSet<TagId>,
-        collapsed_groups: &HashSet<TagId>,
-    ) -> Vec<SidebarTagNode> {
-        let Some(entries) = children_by_parent.get(&parent_id) else {
-            return Vec::new();
+        collapsed_dividers: &HashSet<TagId>,
+        out: &mut Vec<SidebarTagRow>,
+    ) {
+        let Some(siblings) = children_by_parent.get(&parent_id) else {
+            return;
         };
-        let mut out = Vec::with_capacity(entries.len());
-        for t in entries {
-            if t.is_group {
-                let expanded = !collapsed_groups.contains(&t.id);
-                let mut visited = HashSet::new();
-                let tag_count = count_group_tags(t.id, children_by_parent, &mut visited);
-                let children = if expanded {
-                    visit(
-                        Some(t.id),
-                        children_by_parent,
-                        counts,
-                        expanded_tags,
-                        collapsed_groups,
-                    )
-                } else {
-                    Vec::new()
-                };
-                out.push(SidebarTagNode::Group {
-                    group_id: t.id,
+        let mut hidden_by_divider = false;
+        for (idx, t) in siblings.iter().enumerate() {
+            if t.is_divider {
+                let section_count = siblings[idx + 1..]
+                    .iter()
+                    .take_while(|next| !next.is_divider)
+                    .count();
+                let collapsed = collapsed_dividers.contains(&t.id);
+                out.push(SidebarTagRow::Divider {
+                    divider_id: t.id,
                     parent_id,
                     name: t.name.clone(),
-                    tag_count,
-                    expanded,
-                    children,
+                    depth,
+                    collapsed,
+                    section_count,
                 });
+                hidden_by_divider = collapsed;
             } else {
+                if hidden_by_divider {
+                    continue;
+                }
                 let has_children = children_by_parent
                     .get(&Some(t.id))
                     .is_some_and(|v| !v.is_empty());
                 let expanded = expanded_tags.contains(&t.id);
-                let children = if has_children && expanded {
+                out.push(SidebarTagRow::Tag(TagTreeRow {
+                    tag_id: t.id,
+                    parent_id,
+                    name: t.name.clone(),
+                    depth,
+                    has_children,
+                    expanded,
+                    color: t.color.clone(),
+                    counts: counts.get(&t.id).copied().unwrap_or_default(),
+                }));
+                if has_children && expanded {
                     visit(
                         Some(t.id),
+                        depth + 1,
                         children_by_parent,
                         counts,
                         expanded_tags,
-                        collapsed_groups,
-                    )
-                } else {
-                    Vec::new()
-                };
-                out.push(SidebarTagNode::Tag {
-                    row: TagTreeRow {
-                        tag_id: t.id,
-                        parent_id,
-                        name: t.name.clone(),
-                        has_children,
-                        expanded,
-                        color: t.color.clone(),
-                        counts: counts.get(&t.id).copied().unwrap_or_default(),
-                    },
-                    children,
-                });
+                        collapsed_dividers,
+                        out,
+                    );
+                }
             }
         }
-        out
     }
 
+    let mut out = Vec::new();
     visit(
         None,
+        0,
         &children_by_parent,
         counts,
         expanded_tags,
-        collapsed_groups,
-    )
+        collapsed_dividers,
+        &mut out,
+    );
+    out
 }
 
 /// Flatten lazily-loaded directory children (`""` = workspace root) according to `expanded`.

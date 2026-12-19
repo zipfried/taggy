@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
-    Hsla, PathPromptOptions, Pixels, ScrollHandle, SharedString, Subscription,
-    UniformListScrollHandle, Window, px,
+    Hsla, PathPromptOptions, Pixels, SharedString, Subscription, UniformListScrollHandle, Window,
+    px,
 };
 use rayon::prelude::*;
 use taggy_core::{
@@ -22,8 +22,8 @@ use taggy_core::{
 use crate::app_config::RecentWorkspaces;
 use crate::model::{
     ContextMenuState, ContextMenuTarget, DirTreeRow, ItemKey, ModalKind, SidebarMode,
-    SidebarTagNode, TagFilterChip, ViewMode, build_dir_tree_rows, build_group_paths,
-    build_sidebar_tag_tree, build_tag_paths, shortest_display_tag_path,
+    SidebarTagRow, TagFilterChip, ViewMode, build_dir_tree_rows, build_sidebar_tag_rows,
+    build_tag_paths, shortest_display_tag_path,
 };
 use crate::preview::{
     AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, ensure_video_thumbnail, fnv1a_64,
@@ -91,13 +91,13 @@ pub struct TaggyApp {
     pub watcher: Option<WorkspaceWatcher>,
     pub recent: RecentWorkspaces,
 
-    pub collapsed_tag_groups: HashSet<TagId>,
+    pub collapsed_dividers: HashSet<TagId>,
     pub tags: Vec<TagRecord>,
     pub tag_paths: HashMap<TagId, String>,
     pub display_tag_names: HashMap<TagId, String>,
     pub tag_colors: HashMap<TagId, Hsla>,
     pub tag_counts: HashMap<TagId, TagCounts>,
-    pub tag_tree: Vec<SidebarTagNode>,
+    pub tag_rows: Vec<SidebarTagRow>,
     pub expanded_tags: HashSet<TagId>,
 
     pub loaded_dir_children: HashMap<String, Vec<String>>,
@@ -145,7 +145,7 @@ pub struct TaggyApp {
     pub focus_handle: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
     pub grid_scroll: UniformListScrollHandle,
-    pub tag_scroll: ScrollHandle,
+    pub tag_scroll: UniformListScrollHandle,
     pub dir_scroll: UniformListScrollHandle,
     pub status_flash: Option<String>,
     watcher_epoch: usize,
@@ -212,13 +212,13 @@ impl TaggyApp {
             watcher: None,
             recent: RecentWorkspaces::load(),
 
-            collapsed_tag_groups: HashSet::new(),
+            collapsed_dividers: HashSet::new(),
             tags: Vec::new(),
             tag_paths: HashMap::new(),
             display_tag_names: HashMap::new(),
             tag_colors: HashMap::new(),
             tag_counts: HashMap::new(),
-            tag_tree: Vec::new(),
+            tag_rows: Vec::new(),
             expanded_tags: HashSet::new(),
 
             loaded_dir_children: HashMap::new(),
@@ -266,7 +266,7 @@ impl TaggyApp {
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
-            tag_scroll: ScrollHandle::new(),
+            tag_scroll: UniformListScrollHandle::new(),
             dir_scroll: UniformListScrollHandle::new(),
             status_flash: None,
             watcher_epoch: 0,
@@ -333,7 +333,7 @@ impl TaggyApp {
         self.focused_index = None;
         self.anchor_index = None;
         self.expanded_tags.clear();
-        self.collapsed_tag_groups.clear();
+        self.collapsed_dividers.clear();
         self.expanded_dirs.clear();
         self.loaded_dir_children.clear();
         self.preview.reset();
@@ -348,7 +348,7 @@ impl TaggyApp {
                 self.uninitialized_dir = Some(path.to_path_buf());
                 self.items.clear();
                 self.tags.clear();
-                self.tag_tree.clear();
+                self.tag_rows.clear();
                 self.dir_rows.clear();
                 self.missing_count = 0;
                 self.status_flash = None;
@@ -374,11 +374,11 @@ impl TaggyApp {
                 self.reload_root_dirs();
                 self.refresh_all(cx);
                 for t in &self.tags {
-                    if t.parent_id.is_none() && !t.is_group {
+                    if t.parent_id.is_none() && !t.is_divider {
                         self.expanded_tags.insert(t.id);
                     }
                 }
-                self.rebuild_tag_tree();
+                self.rebuild_tag_rows();
                 self.start_watcher(cx);
                 if !verify.stale_hashes.is_empty() {
                     self.spawn_fingerprint_job(verify.stale_hashes, cx);
@@ -855,7 +855,7 @@ impl TaggyApp {
         self.display_tag_names = self
             .tags
             .iter()
-            .filter(|t| !t.is_group)
+            .filter(|t| !t.is_divider)
             .map(|t| {
                 (
                     t.id,
@@ -866,7 +866,7 @@ impl TaggyApp {
         self.tag_colors = self
             .tags
             .iter()
-            .filter(|t| !t.is_group)
+            .filter(|t| !t.is_divider)
             .enumerate()
             .map(|(i, t)| {
                 let col = t
@@ -879,17 +879,17 @@ impl TaggyApp {
             .collect();
         self.tag_counts = ws.tag_counts().clone();
         self.missing_count = ws.missing_count();
-        self.rebuild_tag_tree();
+        self.rebuild_tag_rows();
         self.rebuild_dir_rows();
         self.refresh_items(cx);
     }
 
-    pub fn rebuild_tag_tree(&mut self) {
-        self.tag_tree = build_sidebar_tag_tree(
+    pub fn rebuild_tag_rows(&mut self) {
+        self.tag_rows = build_sidebar_tag_rows(
             &self.tags,
             &self.tag_counts,
             &self.expanded_tags,
-            &self.collapsed_tag_groups,
+            &self.collapsed_dividers,
         );
     }
 
@@ -1090,15 +1090,15 @@ impl TaggyApp {
         if !self.expanded_tags.remove(&tag_id) {
             self.expanded_tags.insert(tag_id);
         }
-        self.rebuild_tag_tree();
+        self.rebuild_tag_rows();
         cx.notify();
     }
 
-    pub fn toggle_tag_group_expanded(&mut self, group_id: TagId, cx: &mut Context<Self>) {
-        if !self.collapsed_tag_groups.remove(&group_id) {
-            self.collapsed_tag_groups.insert(group_id);
+    pub fn toggle_divider_collapsed(&mut self, divider_id: TagId, cx: &mut Context<Self>) {
+        if !self.collapsed_dividers.remove(&divider_id) {
+            self.collapsed_dividers.insert(divider_id);
         }
-        self.rebuild_tag_tree();
+        self.rebuild_tag_rows();
         cx.notify();
     }
 
@@ -1765,23 +1765,24 @@ impl TaggyApp {
         cx.notify();
     }
 
-    pub fn create_group(
+    pub fn create_divider(
         &mut self,
         parent_id: Option<TagId>,
-        name: &str,
+        after: Option<TagId>,
         cx: &mut Context<Self>,
     ) -> Option<TagId> {
         let ws = self.workspace.as_mut()?;
-        match ws.create_group(parent_id, name) {
-            Ok(gid) => {
+        match ws.create_divider(parent_id, "") {
+            Ok(did) => {
+                if let Some(after_id) = after {
+                    let _ = ws.reorder_tag(did, parent_id, None, Some(after_id));
+                }
                 if let Some(pid) = parent_id {
                     self.expanded_tags.insert(pid);
-                    self.collapsed_tag_groups.remove(&pid);
                 }
-                self.collapsed_tag_groups.remove(&gid);
                 self.refresh_all(cx);
                 cx.notify();
-                Some(gid)
+                Some(did)
             }
             Err(err) => {
                 self.status_flash = Some(err.to_string());
@@ -1799,7 +1800,6 @@ impl TaggyApp {
             Ok(()) => {
                 if let Some(pid) = new_parent {
                     self.expanded_tags.insert(pid);
-                    self.collapsed_tag_groups.remove(&pid);
                 }
                 self.refresh_all(cx);
             }
@@ -1825,7 +1825,6 @@ impl TaggyApp {
             Ok(()) => {
                 if let Some(pid) = new_parent {
                     self.expanded_tags.insert(pid);
-                    self.collapsed_tag_groups.remove(&pid);
                 }
                 self.refresh_all(cx);
             }
@@ -1854,75 +1853,12 @@ impl TaggyApp {
         match ws.delete_tag(tag_id, mode) {
             Ok(()) => {
                 self.filter_chips.retain(|c| c.tag_id != tag_id);
-                self.collapsed_tag_groups.remove(&tag_id);
+                self.collapsed_dividers.remove(&tag_id);
                 self.refresh_all(cx);
             }
             Err(err) => self.status_flash = Some(err.to_string()),
         }
         cx.notify();
-    }
-
-    pub fn assign_group_candidates(&self, tag_id: TagId, raw: &str) -> Vec<AssignGroupCandidate> {
-        let Some(ws) = &self.workspace else {
-            return Vec::new();
-        };
-        let trimmed = raw.trim();
-        let lower = trimmed.to_lowercase();
-        let sem_parent = ws.semantic_parent_tag(tag_id);
-        let group_paths = build_group_paths(&self.tags);
-        let scoped: Vec<(&TagRecord, String)> = self
-            .tags
-            .iter()
-            .filter(|t| t.is_group && t.id != tag_id && ws.semantic_parent_tag(t.id) == sem_parent)
-            .map(|g| {
-                let path = group_paths
-                    .get(&g.id)
-                    .cloned()
-                    .unwrap_or_else(|| g.name.clone());
-                (g, path)
-            })
-            .collect();
-        let mut out: Vec<AssignGroupCandidate> = scoped
-            .iter()
-            .filter(|(g, path)| {
-                lower.is_empty()
-                    || g.name.to_lowercase().contains(&lower)
-                    || path.to_lowercase().contains(&lower)
-            })
-            .map(|(g, path)| AssignGroupCandidate::Existing(g.id, path.clone()))
-            .collect();
-        if lower.is_empty() || "ungrouped".contains(&lower) {
-            out.push(AssignGroupCandidate::Ungrouped);
-        }
-        let exact = !trimmed.is_empty()
-            && (scoped.iter().any(|(g, path)| {
-                g.name.eq_ignore_ascii_case(trimmed) || path.eq_ignore_ascii_case(trimmed)
-            }) || trimmed.eq_ignore_ascii_case("ungrouped"));
-        if !trimmed.is_empty() && !exact {
-            out.push(AssignGroupCandidate::CreateNew(trimmed.to_string()));
-        }
-        out
-    }
-
-    pub fn apply_assign_group_candidate(
-        &mut self,
-        tag_id: TagId,
-        cand: AssignGroupCandidate,
-        cx: &mut Context<Self>,
-    ) {
-        let sem_parent = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.semantic_parent_tag(tag_id));
-        match cand {
-            AssignGroupCandidate::Existing(gid, _) => self.move_tag(tag_id, Some(gid), cx),
-            AssignGroupCandidate::Ungrouped => self.move_tag(tag_id, sem_parent, cx),
-            AssignGroupCandidate::CreateNew(name) => {
-                if let Some(gid) = self.create_group(sem_parent, &name, cx) {
-                    self.move_tag(tag_id, Some(gid), cx);
-                }
-            }
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -1985,7 +1921,6 @@ impl TaggyApp {
         let query = self.modal_input.read(cx).value().to_string();
         match &self.modal {
             ModalKind::QuickTag => self.quick_tag_candidates(&query).len(),
-            ModalKind::AssignTagGroup(tid) => self.assign_group_candidates(*tid, &query).len(),
             ModalKind::CommandPalette => self.filtered_commands(query.trim()).len(),
             ModalKind::QuickJump => self.filtered_quick_jump(query.trim()).len(),
             _ => 0,
@@ -2125,42 +2060,30 @@ impl TaggyApp {
                 }
                 self.close_modal(window, cx);
             }
-            ModalKind::NewTag {
-                parent_id,
-                is_group,
-            } => {
-                if !trimmed.is_empty() {
-                    if is_group {
-                        self.create_group(parent_id, &trimmed, cx);
-                    } else if let Some(ws) = &mut self.workspace {
-                        let res = if trimmed.contains('/') {
-                            ws.ensure_tag_path_under(parent_id, &trimmed)
-                        } else {
-                            ws.create_tag(parent_id, &trimmed, None)
-                        };
-                        match res {
-                            Ok(_) => {
-                                if let Some(pid) = parent_id {
-                                    self.expanded_tags.insert(pid);
-                                    self.collapsed_tag_groups.remove(&pid);
-                                }
-                                self.refresh_all(cx);
+            ModalKind::NewTag(parent_id) => {
+                if !trimmed.is_empty()
+                    && let Some(ws) = &mut self.workspace
+                {
+                    let res = if trimmed.contains('/') {
+                        ws.ensure_tag_path_under(parent_id, &trimmed)
+                    } else {
+                        ws.create_tag(parent_id, &trimmed, None)
+                    };
+                    match res {
+                        Ok(_) => {
+                            if let Some(pid) = parent_id {
+                                self.expanded_tags.insert(pid);
                             }
-                            Err(err) => self.status_flash = Some(err.to_string()),
+                            self.refresh_all(cx);
                         }
+                        Err(err) => self.status_flash = Some(err.to_string()),
                     }
                 }
                 self.close_modal(window, cx);
             }
-            ModalKind::AssignTagGroup(tag_id) => {
-                let cands = self.assign_group_candidates(tag_id, &trimmed);
-                if let Some(cand) = cands.get(self.modal_cursor).or_else(|| cands.first()) {
-                    self.apply_assign_group_candidate(tag_id, cand.clone(), cx);
-                }
-                self.close_modal(window, cx);
-            }
             ModalKind::RenameTag(tag_id) => {
-                if !trimmed.is_empty() {
+                let is_divider = self.tags.iter().any(|t| t.id == tag_id && t.is_divider);
+                if is_divider || !trimmed.is_empty() {
                     self.rename_tag(tag_id, &trimmed, cx);
                 }
                 self.close_modal(window, cx);
@@ -2245,7 +2168,7 @@ impl TaggyApp {
             }
         }
         for tag in &self.tags {
-            if tag.is_group {
+            if tag.is_divider {
                 continue;
             }
             if let Some(full_path) = self.tag_paths.get(&tag.id)
@@ -2265,24 +2188,10 @@ impl TaggyApp {
             CommandId::OpenWorkspace => self.prompt_open_workspace(cx),
             CommandId::InitWorkspace => self.init_current_dir(cx),
             CommandId::NewFolder => self.open_modal(ModalKind::NewFolder, "", window, cx),
-            CommandId::NewTag => self.open_modal(
-                ModalKind::NewTag {
-                    parent_id: None,
-                    is_group: false,
-                },
-                "",
-                window,
-                cx,
-            ),
-            CommandId::NewTagGroup => self.open_modal(
-                ModalKind::NewTag {
-                    parent_id: None,
-                    is_group: true,
-                },
-                "",
-                window,
-                cx,
-            ),
+            CommandId::NewTag => self.open_modal(ModalKind::NewTag(None), "", window, cx),
+            CommandId::NewDivider => {
+                self.create_divider(None, None, cx);
+            }
             CommandId::Reconcile => self.reconcile_now(cx),
             CommandId::ReplayOplogs => {
                 if let Some(ws) = &mut self.workspace {
@@ -2375,7 +2284,7 @@ pub enum CommandId {
     InitWorkspace,
     NewFolder,
     NewTag,
-    NewTagGroup,
+    NewDivider,
     Reconcile,
     ReplayOplogs,
     FilterMissing,
@@ -2411,8 +2320,8 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
         label: "New Tag",
     },
     CommandItem {
-        id: CommandId::NewTagGroup,
-        label: "New Tag Group",
+        id: CommandId::NewDivider,
+        label: "New Divider",
     },
     CommandItem {
         id: CommandId::Reconcile,
@@ -2464,13 +2373,6 @@ impl QuickTagCandidate {
             QuickTagCandidate::Existing(s) | QuickTagCandidate::CreateNew(s) => s,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssignGroupCandidate {
-    Existing(TagId, String),
-    Ungrouped,
-    CreateNew(String),
 }
 
 #[derive(Debug, Clone)]

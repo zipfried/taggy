@@ -5,33 +5,20 @@ use gpui_kit::{
     px, uniform_list,
 };
 
-use crate::model::{ContextMenuTarget, DragEntries, DragTag, ModalKind, SidebarMode, SidebarTagNode};
+use crate::model::{ContextMenuTarget, DragEntries, DragTag, ModalKind, SidebarMode, SidebarTagRow};
 use crate::state::TaggyApp;
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H,
     TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, parse_hex_color,
 };
 
-const GROUP_BORDER: u32 = 0x363a45;
-const GROUP_DIVIDER: u32 = 0x2d313b;
-const GROUP_BG_EVEN: u32 = 0x22252c;
-const GROUP_BG_ODD: u32 = 0x1f2228;
-
 pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let mode = app.sidebar_mode;
     let width = app.sidebar_width;
+    let tag_count = app.tag_rows.len();
     let dir_count = app.dir_rows.len();
     let has_ws = app.workspace.is_some();
     let has_active_drag = cx.has_active_drag();
-
-    let tag_nodes: Vec<AnyElement> = if mode == SidebarMode::Tags {
-        app.tag_tree
-            .iter()
-            .map(|node| render_sidebar_node(node, 0, has_active_drag, app, cx))
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     div()
         .id("sidebar")
@@ -75,7 +62,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                     el.when(mode == SidebarMode::Tags, |el| {
                         el.child(
                             div()
-                                .id("btn-sidebar-add-group")
+                                .id("btn-sidebar-add-divider")
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
@@ -84,21 +71,16 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                 .h(px(20.0))
                                 .rounded(px(3.0))
                                 .cursor_pointer()
-                                .text_color(c(TEXT_MUTED))
-                                .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                                .hover(|s| s.bg(c(BG_HOVER)))
                                 .child(
-                                    Icon::new(IconName::GalleryVerticalEnd).with_size(Size::XSmall),
+                                    div()
+                                        .w(px(10.0))
+                                        .h(px(1.5))
+                                        .rounded(px(1.0))
+                                        .bg(c(TEXT_MUTED)),
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_modal(
-                                        ModalKind::NewTag {
-                                            parent_id: None,
-                                            is_group: true,
-                                        },
-                                        "",
-                                        window,
-                                        cx,
-                                    );
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.create_divider(None, None, cx);
                                 })),
                         )
                     })
@@ -118,15 +100,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                             .child(Icon::new(IconName::Plus).with_size(Size::XSmall))
                             .on_click(cx.listener(|this, _, window, cx| match this.sidebar_mode {
                                 SidebarMode::Tags => {
-                                    this.open_modal(
-                                        ModalKind::NewTag {
-                                            parent_id: None,
-                                            is_group: false,
-                                        },
-                                        "",
-                                        window,
-                                        cx,
-                                    );
+                                    this.open_modal(ModalKind::NewTag(None), "", window, cx);
                                 }
                                 SidebarMode::Dirs => {
                                     this.open_modal(ModalKind::NewFolder, "", window, cx);
@@ -145,43 +119,58 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                 .py_1()
                 .when(mode == SidebarMode::Tags, |el| {
                     el.child(
+                        div().flex_1().min_h_0().w_full().child(
+                            uniform_list(
+                                "tag-tree",
+                                tag_count,
+                                cx.processor(
+                                    move |this: &mut TaggyApp,
+                                          range: std::ops::Range<usize>,
+                                          _,
+                                          cx| {
+                                        let mut out = Vec::with_capacity(range.len());
+                                        for idx in range {
+                                            let Some(row) = this.tag_rows.get(idx).cloned() else {
+                                                continue;
+                                            };
+                                            out.push(render_tag_row(
+                                                row,
+                                                has_active_drag,
+                                                this,
+                                                cx,
+                                            ));
+                                        }
+                                        out
+                                    },
+                                ),
+                            )
+                            .size_full()
+                            .track_scroll(&app.tag_scroll),
+                        ),
+                    )
+                    .child(
                         div()
-                            .id("tag-tree")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
+                            .id("tag-root-drop")
                             .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&app.tag_scroll)
-                            .px(px(4.0))
-                            .py(px(2.0))
-                            .gap(px(1.0))
-                            .children(tag_nodes)
-                            .child(
-                                div()
-                                    .id("tag-root-drop")
-                                    .w_full()
-                                    .h(px(36.0))
-                                    .flex_shrink_0()
-                                    .drag_over::<DragTag>(|s, _, _, _| s.bg(c(0x23262e)))
-                                    .on_drop(cx.listener(|this, drag: &DragTag, _, cx| {
-                                        this.move_tag(drag.tag_id, None, cx);
-                                    }))
-                                    .when(has_ws, |el| {
-                                        el.on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                this.open_context_menu(
-                                                    ContextMenuTarget::TagSidebarEmpty,
-                                                    ev.position,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
+                            .h(px(32.0))
+                            .flex_shrink_0()
+                            .drag_over::<DragTag>(|s, _, _, _| s.bg(c(0x23262e)))
+                            .on_drop(cx.listener(|this, drag: &DragTag, _, cx| {
+                                this.move_tag(drag.tag_id, None, cx);
+                            }))
+                            .when(has_ws, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_context_menu(
+                                            ContextMenuTarget::TagSidebarEmpty,
+                                            ev.position,
+                                            cx,
+                                        );
                                     }),
-                            ),
+                                )
+                            }),
                     )
                 })
                 .when(mode == SidebarMode::Dirs, |el| {
@@ -330,7 +319,7 @@ fn render_drop_zones(
     prefix: &'static str,
     target_id: taggy_core::TagId,
     target_parent: Option<taggy_core::TagId>,
-    edge_h: f32,
+    allow_nest: bool,
     cx: &mut Context<TaggyApp>,
 ) -> AnyElement {
     div()
@@ -342,7 +331,8 @@ fn render_drop_zones(
             div()
                 .id(SharedString::from(format!("{prefix}-before-{target_id}")))
                 .w_full()
-                .h(px(edge_h))
+                .when(allow_nest, |el| el.h(px(6.0)))
+                .when(!allow_nest, |el| el.flex_1())
                 .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
                     if drag.tag_id != target_id {
                         s.border_t_2().border_color(c(ACCENT))
@@ -357,30 +347,33 @@ fn render_drop_zones(
                     }
                 })),
         )
-        .child(
-            div()
-                .id(SharedString::from(format!("{prefix}-in-{target_id}")))
-                .w_full()
-                .flex_1()
-                .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
-                    if drag.tag_id != target_id {
-                        s.bg(c(ACCENT_SUBTLE)).border_1().border_color(c(ACCENT))
-                    } else {
-                        s
-                    }
-                })
-                .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                    cx.stop_propagation();
-                    if drag.tag_id != target_id {
-                        this.move_tag(drag.tag_id, Some(target_id), cx);
-                    }
-                })),
-        )
+        .when(allow_nest, |el| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-in-{target_id}")))
+                    .w_full()
+                    .flex_1()
+                    .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
+                        if drag.tag_id != target_id {
+                            s.bg(c(ACCENT_SUBTLE)).border_1().border_color(c(ACCENT))
+                        } else {
+                            s
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
+                        cx.stop_propagation();
+                        if drag.tag_id != target_id {
+                            this.move_tag(drag.tag_id, Some(target_id), cx);
+                        }
+                    })),
+            )
+        })
         .child(
             div()
                 .id(SharedString::from(format!("{prefix}-after-{target_id}")))
                 .w_full()
-                .h(px(edge_h))
+                .when(allow_nest, |el| el.h(px(6.0)))
+                .when(!allow_nest, |el| el.flex_1())
                 .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
                     if drag.tag_id != target_id {
                         s.border_b_2().border_color(c(ACCENT))
@@ -398,68 +391,56 @@ fn render_drop_zones(
         .into_any_element()
 }
 
-fn render_sidebar_node(
-    node: &SidebarTagNode,
-    group_nesting: usize,
+fn render_tag_row(
+    entry: SidebarTagRow,
     has_active_drag: bool,
     app: &TaggyApp,
     cx: &mut Context<TaggyApp>,
 ) -> AnyElement {
-    match node {
-        SidebarTagNode::Group {
-            group_id,
+    match entry {
+        SidebarTagRow::Divider {
+            divider_id,
             parent_id,
             name,
-            tag_count,
-            expanded,
-            children,
+            depth,
+            collapsed,
+            section_count,
         } => {
-            let gid = *group_id;
-            let parent = *parent_id;
-            let is_expanded = *expanded;
-            let bg_hex = if group_nesting.is_multiple_of(2) {
-                GROUP_BG_EVEN
-            } else {
-                GROUP_BG_ODD
-            };
+            let indent = px((depth as f32) * 12.0 + 6.0);
             let drag_payload = DragTag {
-                tag_id: gid,
-                is_group: true,
-                label: name.clone(),
+                tag_id: divider_id,
+                is_divider: true,
+                label: if name.is_empty() {
+                    "divider".to_string()
+                } else {
+                    name.clone()
+                },
             };
-            let child_elements: Vec<AnyElement> = if is_expanded {
-                children
-                    .iter()
-                    .map(|ch| render_sidebar_node(ch, group_nesting + 1, has_active_drag, app, cx))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            let header = div()
-                .id(SharedString::from(format!("tag-group-hdr-{gid}")))
+            let has_name = !name.is_empty();
+            div()
+                .id(SharedString::from(format!("tag-div-{divider_id}")))
                 .relative()
                 .flex()
                 .items_center()
                 .w_full()
-                .h(px(22.0))
-                .px(px(6.0))
-                .gap_1()
+                .h(px(ROW_H))
+                .pl(indent)
+                .pr_2()
+                .gap(px(5.0))
                 .cursor_pointer()
-                .when(is_expanded, |el| {
-                    el.border_b_1().border_color(c(GROUP_DIVIDER))
-                })
                 .hover(|s| s.bg(c(BG_HOVER)))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.open_context_menu(ContextMenuTarget::Tag(gid), ev.position, cx);
+                        this.open_context_menu(ContextMenuTarget::Tag(divider_id), ev.position, cx);
                     }),
                 )
                 .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 .when(has_active_drag, |el| {
-                    el.child(render_drop_zones("grp-drop", gid, parent, 5.0, cx))
+                    el.child(render_drop_zones(
+                        "div-drop", divider_id, parent_id, false, cx,
+                    ))
                 })
                 .child(
                     div()
@@ -470,128 +451,41 @@ fn render_sidebar_node(
                         .h(px(14.0))
                         .text_color(c(TEXT_MUTED))
                         .child(
-                            Icon::new(if is_expanded {
-                                IconName::ChevronDown
-                            } else {
+                            Icon::new(if collapsed {
                                 IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
                             })
                             .with_size(Size::XSmall),
                         ),
                 )
-                .child(
-                    Icon::new(IconName::GalleryVerticalEnd)
-                        .with_size(Size::XSmall)
-                        .text_color(c(TEXT_MUTED)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(c(if is_expanded {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_SECONDARY
-                        }))
-                        .truncate()
-                        .child(name.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(c(TEXT_MUTED))
-                        .child(format!("{tag_count}")),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_tag_group_expanded(gid, cx);
-                }));
-
-            div()
-                .id(SharedString::from(format!("tag-group-{gid}")))
-                .relative()
-                .flex()
-                .flex_col()
-                .w_full()
-                .my(px(2.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(c(GROUP_BORDER))
-                .bg(c(bg_hex))
-                .overflow_hidden()
-                .child(header)
-                .when(is_expanded, |el| {
-                    if !child_elements.is_empty() {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .px(px(3.0))
-                                .py(px(2.0))
-                                .gap(px(1.0))
-                                .children(child_elements),
-                        )
-                        .when(has_active_drag, |el| {
-                            el.child(
-                                div()
-                                    .id(SharedString::from(format!("grp-box-drop-after-{gid}")))
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .h(px(5.0))
-                                    .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
-                                        if drag.tag_id != gid {
-                                            s.border_b_2().border_color(c(ACCENT))
-                                        } else {
-                                            s
-                                        }
-                                    })
-                                    .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                                        cx.stop_propagation();
-                                        if drag.tag_id != gid {
-                                            this.reorder_tag(
-                                                drag.tag_id,
-                                                parent,
-                                                None,
-                                                Some(gid),
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                        })
-                    } else {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("grp-empty-{gid}")))
-                                .flex()
-                                .items_center()
-                                .h(px(20.0))
-                                .px(px(10.0))
-                                .text_xs()
-                                .text_color(c(TEXT_MUTED))
-                                .drag_over::<DragTag>(move |s, drag: &DragTag, _, _| {
-                                    if drag.tag_id != gid {
-                                        s.bg(c(ACCENT_SUBTLE))
-                                    } else {
-                                        s
-                                    }
-                                })
-                                .on_drop(cx.listener(move |this, drag: &DragTag, _, cx| {
-                                    cx.stop_propagation();
-                                    if drag.tag_id != gid {
-                                        this.move_tag(drag.tag_id, Some(gid), cx);
-                                    }
-                                }))
-                                .child("empty"),
-                        )
-                    }
+                .when(has_name, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(c(TEXT_MUTED))
+                            .truncate()
+                            .child(name),
+                    )
                 })
+                .child(div().flex_1().h(px(1.0)).bg(c(BORDER)))
+                .when(collapsed && section_count > 0, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(c(TEXT_MUTED))
+                            .child(format!("{section_count}")),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_divider_collapsed(divider_id, cx);
+                }))
                 .into_any_element()
         }
-        SidebarTagNode::Tag { row, children } => {
+        SidebarTagRow::Tag(row) => {
             let tid = row.tag_id;
             let row_parent = row.parent_id;
+            let indent = px((row.depth as f32) * 12.0 + 6.0);
             let is_active = app.filter_chips.iter().any(|c| c.tag_id == tid);
             let is_direct = app
                 .filter_chips
@@ -610,20 +504,20 @@ fn render_sidebar_node(
                 .unwrap_or_else(|| row.name.clone());
             let drag_payload = DragTag {
                 tag_id: tid,
-                is_group: false,
+                is_divider: false,
                 label,
             };
 
-            let tag_row_el = div()
+            div()
                 .id(SharedString::from(format!("tag-row-{tid}")))
                 .relative()
                 .flex()
                 .items_center()
                 .w_full()
                 .h(px(ROW_H))
-                .px(px(4.0))
+                .pl(indent)
+                .pr_2()
                 .gap_1()
-                .rounded(px(3.0))
                 .cursor_pointer()
                 .when(is_active, |el| el.bg(c(BG_SELECTED)))
                 .hover(|s| s.bg(c(BG_HOVER)))
@@ -640,7 +534,7 @@ fn render_sidebar_node(
                     this.tag_dragged_items(&drag.items, tid, cx);
                 }))
                 .when(has_active_drag, |el| {
-                    el.child(render_drop_zones("tag-drop", tid, row_parent, 6.0, cx))
+                    el.child(render_drop_zones("tag-drop", tid, row_parent, true, cx))
                 })
                 .child(
                     div()
@@ -678,7 +572,7 @@ fn render_sidebar_node(
                             TEXT_SECONDARY
                         }))
                         .truncate()
-                        .child(row.name.clone()),
+                        .child(row.name),
                 )
                 .when(
                     row.counts.direct > 0 && row.counts.direct != row.counts.subtree,
@@ -709,30 +603,8 @@ fn render_sidebar_node(
                     let shift = ev.modifiers().shift;
                     let alt = ev.modifiers().alt;
                     this.set_tag_filter(tid, shift, alt, cx);
-                }));
-
-            if children.is_empty() {
-                tag_row_el.into_any_element()
-            } else {
-                let child_elements: Vec<AnyElement> = children
-                    .iter()
-                    .map(|ch| render_sidebar_node(ch, group_nesting, has_active_drag, app, cx))
-                    .collect();
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .child(tag_row_el)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .pl(px(12.0))
-                            .gap(px(1.0))
-                            .children(child_elements),
-                    )
-                    .into_any_element()
-            }
+                }))
+                .into_any_element()
         }
     }
 }

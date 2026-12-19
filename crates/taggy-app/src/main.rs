@@ -77,15 +77,7 @@ impl Render for TaggyApp {
             }))
             .on_action(cx.listener(|this, _: &actions::NewTag, window, cx| {
                 if this.workspace.is_some() {
-                    this.open_modal(
-                        ModalKind::NewTag {
-                            parent_id: None,
-                            is_group: false,
-                        },
-                        "",
-                        window,
-                        cx,
-                    );
+                    this.open_modal(ModalKind::NewTag(None), "", window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::RefreshReconcile, _, cx| {
