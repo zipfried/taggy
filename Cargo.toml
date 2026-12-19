@@ -1,0 +1,7 @@
+[package]
+name = "taggy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = "1.0.0"
