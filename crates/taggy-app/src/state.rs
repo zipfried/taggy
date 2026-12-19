@@ -88,6 +88,8 @@ pub struct TaggyApp {
     pub focus_handle: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
     pub grid_scroll: UniformListScrollHandle,
+    pub tag_scroll: UniformListScrollHandle,
+    pub dir_scroll: UniformListScrollHandle,
     pub status_flash: Option<String>,
     watcher_epoch: usize,
     scan_epoch: usize,
@@ -207,6 +209,8 @@ impl TaggyApp {
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
+            tag_scroll: UniformListScrollHandle::new(),
+            dir_scroll: UniformListScrollHandle::new(),
             status_flash: None,
             watcher_epoch: 0,
             scan_epoch: 0,
@@ -1577,6 +1581,42 @@ impl TaggyApp {
         self.sync_watcher_dirs();
         if !fp_jobs.is_empty() {
             self.spawn_fingerprint_job(fp_jobs, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn move_dragged_items(
+        &mut self,
+        targets: &[(Option<EntryId>, String, EntryKind)],
+        dest_dir: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut moved = Vec::new();
+        let mut last_err = None;
+        if let Some(ws) = &mut self.workspace {
+            for (_, rel, _) in targets {
+                match ws.move_path(rel, dest_dir) {
+                    Ok(new_rel) => {
+                        if new_rel != *rel {
+                            moved.push((rel.clone(), new_rel));
+                        }
+                    }
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        if !moved.is_empty() {
+            for (old_rel, new_rel) in &moved {
+                self.patch_path_index_rename(old_rel, new_rel);
+            }
+            self.reload_active_dir_children();
+            self.refresh_all(cx);
+            self.sync_watcher_dirs();
+            self.status_flash = Some(format!("moved ({})", moved.len()));
+        } else if let Some(err) = last_err {
+            self.status_flash = Some(err);
         }
         cx.notify();
     }
