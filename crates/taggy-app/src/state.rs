@@ -25,7 +25,8 @@ use crate::model::{
     shortest_display_tag_path,
 };
 use crate::preview::{
-    AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, load_preview_in_workspace,
+    AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, ensure_video_thumbnail,
+    load_preview_in_workspace,
 };
 use crate::theme::{SIDEBAR_DEFAULT_W, TAG_PALETTE, c, parse_hex_color};
 
@@ -80,6 +81,7 @@ pub struct TaggyApp {
     pub preview_data: Option<PreviewData>,
     pub thumb_paths: HashMap<String, PathBuf>,
     pub pending_thumbs: HashSet<String>,
+    pub failed_thumbs: HashSet<String>,
     thumb_cancel: Arc<AtomicBool>,
     thumb_epoch: usize,
     pub audio_player: AudioPlayer,
@@ -206,6 +208,7 @@ impl TaggyApp {
             preview_data: None,
             thumb_paths: HashMap::new(),
             pending_thumbs: HashSet::new(),
+            failed_thumbs: HashSet::new(),
             thumb_cancel: Arc::new(AtomicBool::new(false)),
             thumb_epoch: 0,
             audio_player: AudioPlayer::default(),
@@ -286,6 +289,7 @@ impl TaggyApp {
         self.preview_data = None;
         self.thumb_paths.clear();
         self.pending_thumbs.clear();
+        self.failed_thumbs.clear();
         self.thumb_cancel.store(true, Ordering::Relaxed);
         self.thumb_cancel = Arc::new(AtomicBool::new(false));
         self.thumb_epoch += 1;
@@ -648,6 +652,7 @@ impl TaggyApp {
         }
         self.reload_active_dir_children();
         self.refresh_all(cx);
+        self.failed_thumbs.clear();
         self.sync_watcher_dirs();
         self.spawn_background_scan(cx);
         cx.notify();
@@ -1428,27 +1433,43 @@ impl TaggyApp {
         };
         const MAX_THUMB_CACHE: usize = 1_500;
         let root = ws.root().to_path_buf();
-        let mut jobs: Vec<(String, PathBuf, Option<u64>, Option<i64>)> = Vec::new();
+        struct ThumbJob {
+            rel: String,
+            abs: PathBuf,
+            kind: PreviewKind,
+            size: Option<u64>,
+            mtime: Option<i64>,
+        }
+        let mut jobs: Vec<ThumbJob> = Vec::new();
         for idx in indices {
             let Some(item) = self.items.get(idx) else {
                 continue;
             };
-            if item.status != EntryStatus::Present
-                || PreviewKind::classify(&item.rel_path, item.kind == EntryKind::Dir)
-                    != PreviewKind::Image
+            if item.status != EntryStatus::Present {
+                continue;
+            }
+            let pkind = PreviewKind::classify(&item.rel_path, item.kind == EntryKind::Dir);
+            if !matches!(pkind, PreviewKind::Image | PreviewKind::Video)
                 || self.thumb_paths.contains_key(&item.rel_path)
                 || self.pending_thumbs.contains(&item.rel_path)
+                || self.failed_thumbs.contains(&item.rel_path)
             {
                 continue;
             }
             let abs = join_rel_path(&root, &item.rel_path);
-            jobs.push((item.rel_path.clone(), abs, item.size, item.mtime_ms));
+            jobs.push(ThumbJob {
+                rel: item.rel_path.clone(),
+                abs,
+                kind: pkind,
+                size: item.size,
+                mtime: item.mtime_ms,
+            });
         }
         if jobs.is_empty() {
             return;
         }
-        for (rel, _, _, _) in &jobs {
-            self.pending_thumbs.insert(rel.clone());
+        for job in &jobs {
+            self.pending_thumbs.insert(job.rel.clone());
         }
         let cancel = self.thumb_cancel.clone();
         let epoch = self.thumb_epoch;
@@ -1457,13 +1478,13 @@ impl TaggyApp {
                 .background_executor()
                 .spawn(async move {
                     let mut out = Vec::with_capacity(jobs.len());
-                    for (rel, abs, size_opt, mtime_opt) in jobs {
+                    for job in jobs {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        let (sz, mt) = match (size_opt, mtime_opt) {
+                        let (sz, mt) = match (job.size, job.mtime) {
                             (Some(s), Some(m)) => (s, m),
-                            _ => match std::fs::symlink_metadata(&abs) {
+                            _ => match std::fs::symlink_metadata(&job.abs) {
                                 Ok(meta) => {
                                     let m = meta
                                         .modified()
@@ -1471,15 +1492,20 @@ impl TaggyApp {
                                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                                         .map(|d| d.as_millis() as i64)
                                         .unwrap_or(0);
-                                    (size_opt.unwrap_or(meta.len()), mtime_opt.unwrap_or(m))
+                                    (job.size.unwrap_or(meta.len()), job.mtime.unwrap_or(m))
                                 }
-                                Err(_) => (size_opt.unwrap_or(0), mtime_opt.unwrap_or(0)),
+                                Err(_) => (job.size.unwrap_or(0), job.mtime.unwrap_or(0)),
                             },
                         };
-                        let hash = blake3_short(&rel);
+                        let hash = blake3_short(&job.rel);
                         let key = format!("{hash}_{sz}_{mt}");
-                        let thumb = ensure_thumbnail(&root, &abs, &key);
-                        out.push((rel, thumb));
+                        let thumb = match job.kind {
+                            PreviewKind::Video => {
+                                ensure_video_thumbnail(&root, &job.abs, &key, 256)
+                            }
+                            _ => ensure_thumbnail(&root, &job.abs, &key),
+                        };
+                        out.push((job.rel, thumb));
                     }
                     out
                 })
@@ -1497,6 +1523,8 @@ impl TaggyApp {
                     if let Some(p) = thumb {
                         app.thumb_paths.insert(rel, p);
                         changed = true;
+                    } else {
+                        app.failed_thumbs.insert(rel);
                     }
                 }
                 if changed {

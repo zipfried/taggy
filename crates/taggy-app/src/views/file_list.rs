@@ -10,6 +10,7 @@ use gpui_kit::{
 use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
 
 use crate::model::{ContextMenuTarget, DragEntries, ItemKey, ViewMode, format_bytes};
+use crate::preview::PreviewKind;
 use crate::state::TaggyApp;
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H,
@@ -188,6 +189,8 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                             IconName::TriangleAlert
                         } else if kind == EntryKind::Dir {
                             IconName::Folder
+                        } else if PreviewKind::classify(&rel, false) == PreviewKind::Video {
+                            IconName::Play
                         } else if is_text_like(&rel) {
                             IconName::FileText
                         } else {
@@ -517,6 +520,8 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                             let name = taggy_core::path::rel_name(&rel).to_string();
                             let thumb = this.thumb_paths.get(&rel).cloned();
                             let has_thumb = thumb.is_some();
+                            let is_video = PreviewKind::classify(&rel, item.kind == EntryKind::Dir)
+                                == PreviewKind::Video;
                             let dot_colors: Vec<_> = item
                                 .explicit_tags
                                 .iter()
@@ -610,6 +615,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                     ))
                                     .child(
                                         div()
+                                            .relative()
                                             .w_full()
                                             .h(px(108.0))
                                             .bg(c(BG_BASE))
@@ -620,6 +626,26 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                             .when_some(thumb, |el, p| {
                                                 el.child(
                                                     img(p).size_full().object_fit(ObjectFit::Cover),
+                                                )
+                                            })
+                                            .when(has_thumb && is_video, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .right(px(4.0))
+                                                        .bottom(px(4.0))
+                                                        .w(px(18.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(9.0))
+                                                        .bg(gpui_kit::rgba(0x000000aa))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::new(IconName::Play)
+                                                                .with_size(Size::XSmall)
+                                                                .text_color(c(TEXT_PRIMARY)),
+                                                        ),
                                                 )
                                             })
                                             .when(!has_thumb && item.kind == EntryKind::Dir, |el| {
@@ -635,6 +661,8 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                     el.child(
                                                         Icon::new(if is_missing {
                                                             IconName::TriangleAlert
+                                                        } else if is_video {
+                                                            IconName::Play
                                                         } else {
                                                             IconName::File
                                                         })
