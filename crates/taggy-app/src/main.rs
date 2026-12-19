@@ -36,7 +36,7 @@ impl Render for TaggyApp {
         let avail = (vp_w - sb_w - pv_w - 16.0).max(160.0);
         self.grid_cols = ((avail / 160.0).floor() as usize).clamp(2, 10);
         let overlay = views::overlays::render_overlay(self, cx);
-        let context_menu = views::overlays::render_context_menu(self, cx);
+        let context_menu = views::overlays::render_context_menu(self, window.viewport_size(), cx);
 
         div()
             .id("root")

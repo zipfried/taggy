@@ -475,13 +475,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
 
 pub fn render_context_menu(
     app: &mut TaggyApp,
+    viewport: gpui_kit::Size<gpui_kit::Pixels>,
     cx: &mut Context<TaggyApp>,
 ) -> Option<gpui_kit::AnyElement> {
     let menu = app.context_menu.clone()?;
-    let left = menu.pos.x;
-    let top = menu.pos.y;
-
-    let items: gpui_kit::AnyElement = match menu.target {
+    let (item_count, items): (usize, gpui_kit::AnyElement) = match menu.target {
         ContextMenuTarget::Tag(tid) => {
             let tag_opt = app.tags.iter().find(|t| t.id == tid);
             let is_group = tag_opt.is_some_and(|t| t.is_group);
@@ -499,7 +497,8 @@ pub fn render_context_menu(
             });
 
             if is_group {
-                div()
+                let count = 6 + usize::from(in_group);
+                let el = div()
                     .flex()
                     .flex_col()
                     .child(menu_item(
@@ -583,13 +582,15 @@ pub fn render_context_menu(
                             this.delete_tag(tid, taggy_core::DeleteTagMode::PromoteChildren, cx);
                         }),
                     ))
-                    .into_any_element()
+                    .into_any_element();
+                (count, el)
             } else {
+                let count = 10 + usize::from(in_group);
                 let sem_parent = app
                     .workspace
                     .as_ref()
                     .and_then(|ws| ws.semantic_parent_tag(tid));
-                div()
+                let el = div()
                     .flex()
                     .flex_col()
                     .child(menu_item(
@@ -709,10 +710,13 @@ pub fn render_context_menu(
                             this.delete_tag(tid, taggy_core::DeleteTagMode::Cascade, cx);
                         }),
                     ))
-                    .into_any_element()
+                    .into_any_element();
+                (count, el)
             }
         }
-        ContextMenuTarget::TagSidebarEmpty => div()
+        ContextMenuTarget::TagSidebarEmpty => (
+            2,
+            div()
             .flex()
             .flex_col()
             .child(menu_item(
@@ -750,12 +754,14 @@ pub fn render_context_menu(
                 }),
             ))
             .into_any_element(),
+        ),
         ContextMenuTarget::Entry(entry) => {
             let rel = entry.rel_path.clone();
             let base = taggy_core::path::rel_name(&rel).to_string();
             let is_missing = entry.status == taggy_core::EntryStatus::Missing;
             let eid = entry.entry_id;
-            div()
+            let count = 4 + if is_missing && eid.is_some() { 2 } else { 0 };
+            let el = div()
                 .flex()
                 .flex_col()
                 .child(menu_item(
@@ -825,9 +831,18 @@ pub fn render_context_menu(
                         this.trash_selected_entries(cx);
                     }),
                 ))
-                .into_any_element()
+                .into_any_element();
+            (count, el)
         }
     };
+
+    let vp_w: f32 = viewport.width.into();
+    let vp_h: f32 = viewport.height.into();
+    let menu_h = (item_count as f32) * 22.0 + 10.0;
+    let raw_x: f32 = menu.pos.x.into();
+    let raw_y: f32 = menu.pos.y.into();
+    let left = px(raw_x.clamp(4.0, (vp_w - 152.0).max(4.0)));
+    let top = px(raw_y.clamp(4.0, (vp_h - menu_h - 4.0).max(4.0)));
 
     Some(
         div()
