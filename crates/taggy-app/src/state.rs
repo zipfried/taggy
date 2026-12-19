@@ -1794,6 +1794,46 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub fn reorder_tag(
+        &mut self,
+        tag_id: TagId,
+        new_parent: Option<TagId>,
+        before: Option<TagId>,
+        after: Option<TagId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.reorder_tag(tag_id, new_parent, before, after) {
+            Ok(()) => {
+                if let Some(pid) = new_parent {
+                    self.expanded_tags.insert(pid);
+                }
+                self.refresh_all(cx);
+            }
+            Err(err) => {
+                self.status_flash = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn nudge_tag_order(&mut self, tag_id: TagId, delta: isize, cx: &mut Context<Self>) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        match ws.nudge_tag_order(tag_id, delta) {
+            Ok(()) => {
+                self.refresh_all(cx);
+            }
+            Err(err) => {
+                self.status_flash = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     pub fn delete_tag(&mut self, tag_id: TagId, mode: DeleteTagMode, cx: &mut Context<Self>) {
         let Some(ws) = &mut self.workspace else {
             return;

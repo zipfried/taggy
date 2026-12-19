@@ -296,3 +296,31 @@ fn orphan_crdt_tag_renders_at_root_and_sort_order_applies(cx: &mut TestAppContex
         assert_eq!(by_sz, vec!["zeta.wav", "alpha.wav"]);
     });
 }
+
+#[gpui_kit::test]
+fn reorder_and_nudge_tags_update_sidebar_rows(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+
+    let (a, b, c) = app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        let a = ws.create_tag(None, "alpha", None).unwrap();
+        let b = ws.create_tag(None, "beta", None).unwrap();
+        let c = ws.create_tag(None, "gamma", None).unwrap();
+        app.refresh_all(cx);
+        let names: Vec<_> = app.tag_rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta", "gamma"]);
+        (a, b, c)
+    });
+
+    app.update(cx, |app, cx| {
+        app.reorder_tag(c, None, Some(a), None, cx);
+        let names: Vec<_> = app.tag_rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["gamma", "alpha", "beta"]);
+
+        app.nudge_tag_order(b, -1, cx);
+        let names: Vec<_> = app.tag_rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["gamma", "beta", "alpha"]);
+    });
+}

@@ -70,6 +70,7 @@ pub struct TagFilterChip {
 #[derive(Debug, Clone)]
 pub struct TagTreeRow {
     pub tag_id: TagId,
+    pub parent_id: Option<TagId>,
     pub name: String,
     pub full_path: String,
     pub depth: usize,
@@ -218,6 +219,7 @@ pub fn build_tag_tree_rows(
             let is_expanded = expanded.contains(&tag.id);
             out.push(TagTreeRow {
                 tag_id: tag.id,
+                parent_id: parent,
                 name: tag.name.clone(),
                 full_path: paths.get(&tag.id).cloned().unwrap_or_else(|| tag.name.clone()),
                 depth,

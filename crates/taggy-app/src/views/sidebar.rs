@@ -8,8 +8,8 @@ use gpui_kit::{
 use crate::model::{ContextMenuTarget, DragEntries, DragTag, ModalKind, SidebarMode};
 use crate::state::TaggyApp;
 use crate::theme::{
-    ACCENT, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H, TAG_PALETTE,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, parse_hex_color,
+    ACCENT, ACCENT_SUBTLE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H,
+    TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, parse_hex_color,
 };
 
 pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
@@ -112,6 +112,8 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                 continue;
                                             };
                                             let tid = row.tag_id;
+                                            let row_parent = row.parent_id;
+                                            let has_active_drag = cx.has_active_drag();
                                             let is_active =
                                                 this.filter_chips.iter().any(|c| c.tag_id == tid);
                                             let is_direct = this
@@ -136,6 +138,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                     .id(SharedString::from(format!(
                                                         "tag-row-{tid}"
                                                     )))
+                                                    .relative()
                                                     .flex()
                                                     .items_center()
                                                     .w_full()
@@ -181,20 +184,158 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                             );
                                                         },
                                                     ))
-                                                    .drag_over::<DragTag>(|s, _, _, _| {
-                                                        s.border_b_2().border_color(c(ACCENT))
+                                                    .when(has_active_drag, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .inset_0()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "tag-drop-before-{tid}"
+                                                                            ),
+                                                                        ))
+                                                                        .w_full()
+                                                                        .h(px(6.0))
+                                                                        .drag_over::<DragTag>(
+                                                                            move |s,
+                                                                                  drag: &DragTag,
+                                                                                  _,
+                                                                                  _| {
+                                                                                if drag.tag_id
+                                                                                    != tid
+                                                                                {
+                                                                                    s.border_t_2()
+                                                                                        .border_color(
+                                                                                            c(
+                                                                                                ACCENT,
+                                                                                            ),
+                                                                                        )
+                                                                                } else {
+                                                                                    s
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .on_drop(cx.listener(
+                                                                            move |this,
+                                                                                  drag: &DragTag,
+                                                                                  _,
+                                                                                  cx| {
+                                                                                cx.stop_propagation();
+                                                                                if drag.tag_id
+                                                                                    != tid
+                                                                                {
+                                                                                    this.reorder_tag(
+                                                                                        drag.tag_id,
+                                                                                        row_parent,
+                                                                                        Some(tid),
+                                                                                        None,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "tag-drop-in-{tid}"
+                                                                            ),
+                                                                        ))
+                                                                        .w_full()
+                                                                        .flex_1()
+                                                                        .drag_over::<DragTag>(
+                                                                            move |s,
+                                                                                  drag: &DragTag,
+                                                                                  _,
+                                                                                  _| {
+                                                                                if drag.tag_id
+                                                                                    != tid
+                                                                                {
+                                                                                    s.bg(c(
+                                                                                        ACCENT_SUBTLE,
+                                                                                    ))
+                                                                                    .border_1()
+                                                                                    .border_color(
+                                                                                        c(ACCENT),
+                                                                                    )
+                                                                                } else {
+                                                                                    s
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .on_drop(cx.listener(
+                                                                            move |this,
+                                                                                  drag: &DragTag,
+                                                                                  _,
+                                                                                  cx| {
+                                                                                cx.stop_propagation();
+                                                                                if drag.tag_id
+                                                                                    != tid
+                                                                                {
+                                                                                    this.move_tag(
+                                                                                        drag.tag_id,
+                                                                                        Some(tid),
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "tag-drop-after-{tid}"
+                                                                            ),
+                                                                        ))
+                                                                        .w_full()
+                                                                        .h(px(6.0))
+                                                                        .drag_over::<DragTag>(
+                                                                            move |s,
+                                                                                  drag: &DragTag,
+                                                                                  _,
+                                                                                  _| {
+                                                                                if drag.tag_id
+                                                                                    != tid
+                                                                                {
+                                                                                    s.border_b_2()
+                                                                                        .border_color(
+                                                                                            c(
+                                                                                                ACCENT,
+                                                                                            ),
+                                                                                        )
+                                                                                } else {
+                                                                                    s
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .on_drop(cx.listener(
+                                                                            move |this,
+                                                                                  drag: &DragTag,
+                                                                                  _,
+                                                                                  cx| {
+                                                                                cx.stop_propagation();
+                                                                                if drag.tag_id
+                                                                                    != tid
+                                                                                {
+                                                                                    this.reorder_tag(
+                                                                                        drag.tag_id,
+                                                                                        row_parent,
+                                                                                        None,
+                                                                                        Some(tid),
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
                                                     })
-                                                    .on_drop(cx.listener(
-                                                        move |this, drag: &DragTag, _, cx| {
-                                                            if drag.tag_id != tid {
-                                                                this.move_tag(
-                                                                    drag.tag_id,
-                                                                    Some(tid),
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        },
-                                                    ))
                                                     .child(
                                                         div()
                                                             .id(SharedString::from(format!(

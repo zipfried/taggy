@@ -447,6 +447,24 @@ pub fn render_context_menu(
                     }),
                 ))
                 .child(menu_item(
+                    "cm-tag-up",
+                    "Move Up",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.nudge_tag_order(tid, -1, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-tag-down",
+                    "Move Down",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.nudge_tag_order(tid, 1, cx);
+                    }),
+                ))
+                .child(menu_item(
                     "cm-tag-merge",
                     "Merge…",
                     false,
