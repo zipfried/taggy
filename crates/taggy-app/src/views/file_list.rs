@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
     AppContext, Context, ExternalDragPayload, FileDragPaths, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
-    img, prelude::FluentBuilder, px, uniform_list,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px,
+    uniform_list,
 };
 use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
 
-use crate::model::{DragEntries, ItemKey, ViewMode, format_bytes};
+use crate::model::{ContextMenuTarget, DragEntries, ItemKey, ViewMode, format_bytes};
 use crate::state::TaggyApp;
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H,
@@ -252,6 +253,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                             rel.clone()
                         };
 
+                        let item_for_menu = item.clone();
                         let row = div()
                             .id(SharedString::from(format!("row-{rel}")))
                             .flex()
@@ -268,6 +270,21 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                             })
                             .when(is_focused, |el| el.border_l_2().border_color(c(ACCENT)))
                             .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let k = ItemKey::from_browse(&item_for_menu);
+                                    if !this.selected_keys.contains(&k) {
+                                        this.select_row(idx, false, false, cx);
+                                    }
+                                    this.open_context_menu(
+                                        ContextMenuTarget::Entry(item_for_menu.clone()),
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                             .external_drag_payload(move |drag: &DragEntries, _, _| {
                                 let root = root_for_drag.as_ref()?;
@@ -345,13 +362,41 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                 .on_click(cx.listener(
                                                     move |this, ev: &gpui_kit::ClickEvent, _, cx| {
                                                         cx.stop_propagation();
-                                                        if ev.modifiers().shift {
-                                                            this.promote_entry_tag(tag_eid, tid, cx);
-                                                        } else {
-                                                            this.untag_entry(tag_eid, tid, cx);
-                                                        }
+                                                        let mods = ev.modifiers();
+                                                        this.set_tag_filter(
+                                                            tid,
+                                                            mods.shift,
+                                                            mods.alt,
+                                                            cx,
+                                                        );
                                                     },
-                                                )),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "epill-x-{tag_eid}-{tid}"
+                                                        )))
+                                                        .text_color(c(TEXT_MUTED))
+                                                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                                                        .child("×")
+                                                        .on_click(cx.listener(
+                                                            move |this,
+                                                                  ev: &gpui_kit::ClickEvent,
+                                                                  _,
+                                                                  cx| {
+                                                                cx.stop_propagation();
+                                                                if ev.modifiers().shift {
+                                                                    this.promote_entry_tag(
+                                                                        tag_eid, tid, cx,
+                                                                    );
+                                                                } else {
+                                                                    this.untag_entry(
+                                                                        tag_eid, tid, cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )),
+                                                ),
                                         )
                                     })),
                             )
@@ -494,6 +539,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                 label: name.clone(),
                             };
                             let root_for_drag = ws_root.clone();
+                            let item_for_menu = item.clone();
 
                             cards.push(
                                 div()
@@ -510,6 +556,21 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                     .overflow_hidden()
                                     .cursor_pointer()
                                     .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let k = ItemKey::from_browse(&item_for_menu);
+                                            if !this.selected_keys.contains(&k) {
+                                                this.select_row(idx, false, false, cx);
+                                            }
+                                            this.open_context_menu(
+                                                ContextMenuTarget::Entry(item_for_menu.clone()),
+                                                ev.position,
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     .on_drag(drag_payload, |drag, _, _, cx| {
                                         cx.new(|_| drag.clone())
                                     })

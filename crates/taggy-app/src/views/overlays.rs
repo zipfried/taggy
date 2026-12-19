@@ -5,11 +5,11 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
-use crate::model::ModalKind;
+use crate::model::{ContextMenuTarget, ModalKind};
 use crate::state::{QuickJumpItem, QuickTagCandidate, TaggyApp};
 use crate::theme::{
-    ACCENT, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, c,
+    ACCENT, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, DANGER, TAG_PALETTE,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
 };
 
 pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<gpui_kit::AnyElement> {
@@ -204,9 +204,56 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 }))
                 .into_any_element()
         }
+        ModalKind::RecolorTag(tag_id) => div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .border_t_1()
+            .border_color(c(BORDER))
+            .children(TAG_PALETTE.iter().enumerate().map(|(i, &hex)| {
+                let hex_str = format!("#{hex:06x}");
+                div()
+                    .id(SharedString::from(format!("swatch-{i}")))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .bg(c(hex))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .hover(|s| s.border_color(c(TEXT_PRIMARY)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.recolor_tag(tag_id, Some(hex_str.clone()), cx);
+                        this.close_modal(window, cx);
+                    }))
+            }))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("swatch-clear")
+                    .px_2()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .bg(c(BG_ELEVATED))
+                    .text_xs()
+                    .text_color(c(TEXT_SECONDARY))
+                    .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                    .child("clear")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.recolor_tag(tag_id, None, cx);
+                        this.close_modal(window, cx);
+                    })),
+            )
+            .into_any_element(),
         ModalKind::RenamePath(_)
         | ModalKind::NewFolder
         | ModalKind::NewTag(_)
+        | ModalKind::RenameTag(_)
         | ModalKind::MergeTag(_)
         | ModalKind::RelinkEntry(_) => div().into_any_element(),
     };
@@ -278,4 +325,222 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             )
             .into_any_element(),
     )
+}
+
+pub fn render_context_menu(
+    app: &mut TaggyApp,
+    cx: &mut Context<TaggyApp>,
+) -> Option<gpui_kit::AnyElement> {
+    let menu = app.context_menu.clone()?;
+    let left = menu.pos.x;
+    let top = menu.pos.y;
+
+    let items: gpui_kit::AnyElement = match menu.target {
+        ContextMenuTarget::Tag(tid) => {
+            let current_name = app
+                .tags
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.name.clone())
+                .unwrap_or_default();
+            let current_color = app
+                .tags
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.color.clone())
+                .unwrap_or_default();
+            div()
+                .flex()
+                .flex_col()
+                .child(menu_item(
+                    "cm-tag-child",
+                    "New Child",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(ModalKind::NewTag(Some(tid)), "", window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-tag-rename",
+                    "Rename",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(ModalKind::RenameTag(tid), &current_name, window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-tag-color",
+                    "Color",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(ModalKind::RecolorTag(tid), &current_color, window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-tag-merge",
+                    "Merge…",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(ModalKind::MergeTag(tid), "", window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-tag-del",
+                    "Delete",
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.delete_tag(tid, taggy_core::DeleteTagMode::PromoteChildren, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-tag-del-sub",
+                    "Delete Subtree",
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.delete_tag(tid, taggy_core::DeleteTagMode::Cascade, cx);
+                    }),
+                ))
+                .into_any_element()
+        }
+        ContextMenuTarget::Entry(entry) => {
+            let rel = entry.rel_path.clone();
+            let base = taggy_core::path::rel_name(&rel).to_string();
+            let is_missing = entry.status == taggy_core::EntryStatus::Missing;
+            let eid = entry.entry_id;
+            div()
+                .flex()
+                .flex_col()
+                .child(menu_item(
+                    "cm-ent-tag",
+                    "Tag…",
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(ModalKind::QuickTag, "", window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-ent-rename",
+                    "Rename",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(ModalKind::RenamePath(rel.clone()), &base, window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-ent-copy",
+                    "Copy Path",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.copy_selected_paths(cx);
+                    }),
+                ))
+                .when(is_missing && eid.is_some(), |el| {
+                    let missing_id = eid.unwrap();
+                    let rel_relink = entry.rel_path.clone();
+                    el.child(menu_item(
+                        "cm-ent-relink",
+                        "Relink…",
+                        false,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.open_modal(
+                                ModalKind::RelinkEntry(missing_id),
+                                &rel_relink,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cm-ent-purge",
+                        "Purge",
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            if let Some(ws) = &mut this.workspace {
+                                let _ = ws.purge_missing(missing_id);
+                                this.refresh_all(cx);
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .child(menu_item(
+                    "cm-ent-trash",
+                    "Trash",
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.trash_selected_entries(cx);
+                    }),
+                ))
+                .into_any_element()
+        }
+    };
+
+    Some(
+        div()
+            .id("context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_context_menu(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("context-menu-card")
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(px(148.0))
+                    .py_1()
+                    .bg(c(BG_SURFACE))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .rounded(px(4.0))
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(items),
+            )
+            .into_any_element(),
+    )
+}
+
+fn menu_item(
+    id: &'static str,
+    label: &'static str,
+    danger: bool,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(22.0))
+        .px_2()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(c(if danger { DANGER } else { TEXT_PRIMARY }))
+        .hover(|s| s.bg(c(BG_HOVER)))
+        .child(label)
+        .on_click(on_click)
 }

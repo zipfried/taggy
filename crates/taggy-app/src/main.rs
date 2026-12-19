@@ -36,6 +36,7 @@ impl Render for TaggyApp {
         let avail = (vp_w - sb_w - pv_w - 16.0).max(160.0);
         self.grid_cols = ((avail / 160.0).floor() as usize).clamp(2, 10);
         let overlay = views::overlays::render_overlay(self, cx);
+        let context_menu = views::overlays::render_context_menu(self, cx);
 
         div()
             .id("root")
@@ -153,6 +154,7 @@ impl Render for TaggyApp {
             )
             .child(views::statusbar::render_statusbar(self, cx))
             .when_some(overlay, |el, modal| el.child(modal))
+            .when_some(context_menu, |el, menu| el.child(menu))
             .when(window.is_window_active(), |el| el)
     }
 }

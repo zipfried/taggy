@@ -20,8 +20,9 @@ use taggy_core::{
 
 use crate::app_config::RecentWorkspaces;
 use crate::model::{
-    DirTreeRow, ItemKey, ModalKind, SidebarMode, TagFilterChip, TagTreeRow, ViewMode,
-    build_dir_tree_rows, build_tag_paths, build_tag_tree_rows, shortest_display_tag_path,
+    ContextMenuState, ContextMenuTarget, DirTreeRow, ItemKey, ModalKind, SidebarMode,
+    TagFilterChip, TagTreeRow, ViewMode, build_dir_tree_rows, build_tag_paths, build_tag_tree_rows,
+    shortest_display_tag_path,
 };
 use crate::preview::{
     AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, load_preview_in_workspace,
@@ -86,6 +87,8 @@ pub struct TaggyApp {
     pub modal: ModalKind,
     pub modal_cursor: usize,
     pub modal_cursor_moved: bool,
+    pub context_menu: Option<ContextMenuState>,
+    pub sort_order: SortOrder,
 
     pub focus_handle: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
@@ -210,6 +213,8 @@ impl TaggyApp {
             modal: ModalKind::None,
             modal_cursor: 0,
             modal_cursor_moved: false,
+            context_menu: None,
+            sort_order: SortOrder::NameAsc,
 
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
@@ -265,6 +270,7 @@ impl TaggyApp {
         self.pending_clear_search = true;
 
         self.modal = ModalKind::None;
+        self.context_menu = None;
         self.filter_chips.clear();
         self.special_terms.clear();
         self.display_tag_names.clear();
@@ -870,7 +876,7 @@ impl TaggyApp {
         // Case 1: Pure lazy directory browse (instant single-level read_dir + DB tags).
         if self.filter_chips.is_empty() && self.special_terms.is_empty() && search_text.is_empty() {
             self.items = ws
-                .read_dir_merged(self.active_dir.as_deref(), SortOrder::NameAsc)
+                .read_dir_merged(self.active_dir.as_deref(), self.sort_order)
                 .unwrap_or_default();
             self.clamp_selection();
             return;
@@ -882,6 +888,7 @@ impl TaggyApp {
         } else {
             ws.parse_query(&search_text).unwrap_or_default()
         };
+        spec.sort = self.sort_order;
         for chip in &self.filter_chips {
             let term = match (chip.negated, chip.direct_only) {
                 (false, false) => Term::TagSubtree(chip.tag_id),
@@ -1014,8 +1021,56 @@ impl TaggyApp {
             }
         }
 
+        taggy_core::workspace::sort_browse_items(&mut out, self.sort_order);
         self.items = out;
         self.clamp_selection();
+    }
+
+    pub fn cycle_sort_order(&mut self, cx: &mut Context<Self>) {
+        self.sort_order = match self.sort_order {
+            SortOrder::NameAsc => SortOrder::NameDesc,
+            SortOrder::NameDesc => SortOrder::SizeDesc,
+            SortOrder::SizeDesc => SortOrder::ModifiedDesc,
+            SortOrder::ModifiedDesc => SortOrder::NameAsc,
+        };
+        self.refresh_items_cx(cx);
+        cx.notify();
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        pos: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenuState { pos, target });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn rename_tag(&mut self, tag_id: TagId, new_name: &str, cx: &mut Context<Self>) {
+        if let Some(ws) = &mut self.workspace {
+            match ws.rename_tag(tag_id, new_name) {
+                Ok(()) => self.refresh_all(cx),
+                Err(err) => self.status_flash = Some(err.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn recolor_tag(&mut self, tag_id: TagId, color: Option<String>, cx: &mut Context<Self>) {
+        if let Some(ws) = &mut self.workspace {
+            match ws.recolor_tag(tag_id, color) {
+                Ok(()) => self.refresh_all(cx),
+                Err(err) => self.status_flash = Some(err.to_string()),
+            }
+        }
+        cx.notify();
     }
 
     fn clamp_selection(&mut self) {
@@ -1739,6 +1794,7 @@ impl TaggyApp {
         cx: &mut Context<Self>,
     ) {
         self.modal = kind;
+        self.context_menu = None;
         self.modal_cursor = 0;
         self.modal_cursor_moved = false;
         let val = initial.to_string();
@@ -1750,6 +1806,10 @@ impl TaggyApp {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() && self.modal == ModalKind::None {
+            cx.notify();
+            return;
+        }
         self.modal = ModalKind::None;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -1943,6 +2003,21 @@ impl TaggyApp {
                         Err(err) => self.status_flash = Some(err.to_string()),
                     }
                 }
+                self.close_modal(window, cx);
+            }
+            ModalKind::RenameTag(tag_id) => {
+                if !trimmed.is_empty() {
+                    self.rename_tag(tag_id, &trimmed, cx);
+                }
+                self.close_modal(window, cx);
+            }
+            ModalKind::RecolorTag(tag_id) => {
+                let color = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                self.recolor_tag(tag_id, color, cx);
                 self.close_modal(window, cx);
             }
             ModalKind::MergeTag(source_id) => {

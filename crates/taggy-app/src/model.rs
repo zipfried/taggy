@@ -41,8 +41,22 @@ pub enum ModalKind {
     RenamePath(String),
     NewFolder,
     NewTag(Option<TagId>),
+    RenameTag(TagId),
+    RecolorTag(TagId),
     MergeTag(TagId),
     RelinkEntry(EntryId),
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextMenuTarget {
+    Tag(TagId),
+    Entry(taggy_core::BrowseItem),
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub pos: gpui_kit::Point<gpui_kit::Pixels>,
+    pub target: ContextMenuTarget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

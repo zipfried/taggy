@@ -4,7 +4,7 @@ use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use taggy_core::Term;
+use taggy_core::{SortOrder, Term};
 
 use crate::model::{ModalKind, ViewMode};
 use crate::state::TaggyApp;
@@ -17,11 +17,20 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
     let ws_name = app.workspace_name();
     let has_ws = app.workspace.is_some();
     let view_mode = app.view_mode;
+    let sort_order = app.sort_order;
     let sidebar_visible = app.sidebar_visible;
     let preview_open = app.preview_open;
     let chips = app.filter_chips.clone();
     let special_terms = app.special_terms.clone();
     let active_dir = app.active_dir.clone();
+    let dir_recursive = app.dir_recursive;
+    let is_filtering = !app.is_browse_mode(cx);
+    let sort_label = match sort_order {
+        SortOrder::NameAsc => "A-Z",
+        SortOrder::NameDesc => "Z-A",
+        SortOrder::SizeDesc => "Size",
+        SortOrder::ModifiedDesc => "Date",
+    };
 
     div()
         .id("topbar")
@@ -64,7 +73,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     this.prompt_open_workspace(cx);
                 })),
         )
-        // Unified filter bar (chips + borderless input)
+        // Unified filter bar (clickable breadcrumbs + chips + borderless input)
         .child(
             div()
                 .flex()
@@ -84,23 +93,66 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         .text_color(c(TEXT_MUTED)),
                 )
                 .when_some(active_dir, |el, dir| {
+                    let segs: Vec<(String, String)> = dir
+                        .split('/')
+                        .scan(String::new(), |acc, seg| {
+                            if !acc.is_empty() {
+                                acc.push('/');
+                            }
+                            acc.push_str(seg);
+                            Some((seg.to_string(), acc.clone()))
+                        })
+                        .collect();
+                    let last_idx = segs.len().saturating_sub(1);
                     el.child(
                         div()
-                            .id("chip-active-dir")
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(2.0))
                             .px(px(5.0))
                             .h(px(18.0))
                             .rounded(px(3.0))
                             .bg(c(0x28323e))
                             .text_xs()
                             .text_color(c(TEXT_SECONDARY))
-                            .cursor_pointer()
-                            .child(format!("{dir}/"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_active_dir(None, cx);
-                            })),
+                            .children(segs.into_iter().enumerate().map(|(i, (seg, full))| {
+                                let target = if i == last_idx {
+                                    None
+                                } else {
+                                    Some(full)
+                                };
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("bc-{i}")))
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                                            .child(seg)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_active_dir(target.clone(), cx);
+                                            })),
+                                    )
+                                    .child(div().text_color(c(TEXT_MUTED)).child("/"))
+                            }))
+                            .when(is_filtering, |bc| {
+                                bc.child(
+                                    div()
+                                        .id("btn-bc-rec")
+                                        .px(px(2.0))
+                                        .cursor_pointer()
+                                        .text_color(c(if dir_recursive { ACCENT } else { TEXT_MUTED }))
+                                        .hover(|s| s.text_color(c(ACCENT)))
+                                        .child(if dir_recursive { "**" } else { "*" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dir_recursive = !this.dir_recursive;
+                                            this.refresh_items_cx(cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                 })
                 .children(chips.into_iter().map(|chip| {
@@ -190,6 +242,25 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .flex()
                 .items_center()
                 .gap_1()
+                .when(has_ws, |el| {
+                    el.child(
+                        div()
+                            .id("btn-sort-order")
+                            .flex()
+                            .items_center()
+                            .px(px(6.0))
+                            .h(px(24.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(c(TEXT_SECONDARY))
+                            .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                            .child(sort_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_sort_order(cx);
+                            })),
+                    )
+                })
                 .child(icon_btn(
                     "btn-view-mode",
                     match view_mode {

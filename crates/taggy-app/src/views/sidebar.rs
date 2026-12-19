@@ -1,10 +1,11 @@
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AppContext, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, uniform_list,
+    AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px, uniform_list,
 };
 
-use crate::model::{DragEntries, DragTag, ModalKind, SidebarMode};
+use crate::model::{ContextMenuTarget, DragEntries, DragTag, ModalKind, SidebarMode};
 use crate::state::TaggyApp;
 use crate::theme::{
     ACCENT, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H, TAG_PALETTE,
@@ -16,7 +17,6 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
     let width = app.sidebar_width;
     let tag_count = app.tag_rows.len();
     let dir_count = app.dir_rows.len();
-    let dir_recursive = app.dir_recursive;
     let has_ws = app.workspace.is_some();
 
     div()
@@ -59,25 +59,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                 ))
                 .child(div().flex_1())
                 .when(has_ws, |el| {
-                    el.when(mode == SidebarMode::Dirs, |el| {
-                        el.child(
-                            div()
-                                .id("btn-dir-recursive")
-                                .px_1()
-                                .rounded(px(3.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(c(if dir_recursive { ACCENT } else { TEXT_MUTED }))
-                                .hover(|s| s.bg(c(BG_HOVER)))
-                                .child(if dir_recursive { "/**" } else { "/*" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dir_recursive = !this.dir_recursive;
-                                    this.refresh_items_cx(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
+                    el.child(
                         div()
                             .id("btn-sidebar-add")
                             .flex()
@@ -167,6 +149,22 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                         c(BG_SURFACE)
                                                     })
                                                     .hover(|s| s.bg(c(BG_HOVER)))
+                                                    .on_mouse_down(
+                                                        MouseButton::Right,
+                                                        cx.listener(
+                                                            move |this,
+                                                                  ev: &MouseDownEvent,
+                                                                  _,
+                                                                  cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_context_menu(
+                                                                    ContextMenuTarget::Tag(tid),
+                                                                    ev.position,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ),
+                                                    )
                                                     .on_drag(drag_payload, |drag, _, _, cx| {
                                                         cx.new(|_| drag.clone())
                                                     })
