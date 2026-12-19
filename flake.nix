@@ -26,6 +26,7 @@
         ];
         packages = [
           fenix.packages.${system}.stable.toolchain
+          pkgs.ffmpeg
         ];
         buildInputs = [
           pkgs.fontconfig

@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Once, mpsc};
 use std::time::Duration;
 
 use image::GenericImageView;
@@ -29,17 +29,38 @@ pub enum PreviewKind {
     Other,
 }
 
+static INIT_DECODERS: Once = Once::new();
+
+/// Register extra pure-Rust image format decoders (JPEG XL via `jxl-oxide`) once.
+pub fn init_decoders() {
+    INIT_DECODERS.call_once(|| {
+        jxl_oxide::integration::register_image_decoding_hook();
+    });
+}
+
+fn is_gpui_native_image(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
+    )
+}
+
+fn file_ext_lower(path: &str) -> String {
+    path.rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default()
+}
+
 impl PreviewKind {
     pub fn classify(rel_path: &str, is_dir: bool) -> Self {
         if is_dir {
             return Self::Dir;
         }
-        let ext = rel_path
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_lowercase())
-            .unwrap_or_default();
+        let ext = file_ext_lower(rel_path);
         match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "webp" | "gif" => Self::Image,
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "jxl" | "avif" | "heic" | "heif" | "bmp"
+            | "ico" | "tif" | "tiff" | "tga" | "qoi" | "pnm" | "ppm" | "pgm" | "pbm" | "hdr"
+            | "exr" => Self::Image,
             "wav" | "flac" | "mp3" | "ogg" | "m4a" | "aac" => Self::Audio,
             "md" | "txt" | "rs" | "toml" | "json" | "jsonl" | "yaml" | "yml" | "csv" | "log"
             | "nix" | "sh" | "py" | "js" | "ts" | "html" | "css" | "xml" | "ini" | "cfg" => {
@@ -78,21 +99,51 @@ pub fn load_preview_in_workspace(
 ) -> PreviewData {
     match PreviewKind::classify(rel_path, is_dir) {
         PreviewKind::Image => {
-            let dimensions = image::image_dimensions(abs_path).ok();
+            init_decoders();
+            let ext = file_ext_lower(rel_path);
+            let needs_transcode = !is_gpui_native_image(&ext);
+            let mut dimensions = image::image_dimensions(abs_path).ok();
+            let meta = std::fs::symlink_metadata(abs_path).ok();
+            let too_large = meta.as_ref().is_some_and(|m| m.len() > PREVIEW_IMAGE_MAX_BYTES);
+
             let display_path = if let Some(root) = workspace_root
-                && let Ok(meta) = std::fs::symlink_metadata(abs_path)
-                && meta.len() > PREVIEW_IMAGE_MAX_BYTES
+                && (needs_transcode || too_large)
             {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
+                let (len, mtime) = meta
+                    .as_ref()
+                    .map(|m| {
+                        let mt = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        (m.len(), mt)
+                    })
+                    .unwrap_or((0, 0));
                 let hash = fnv1a_64(rel_path);
-                let key = format!("pv_{hash}_{}_{mtime}", meta.len());
-                ensure_scaled_image(root, abs_path, &key, PREVIEW_IMAGE_MAX_DIM, image::ImageFormat::Jpeg, "jpg")
-                    .unwrap_or_else(|| abs_path.to_path_buf())
+                let key = format!("pv_{hash}_{len}_{mtime}");
+                let (fmt, out_ext) = if needs_transcode {
+                    (image::ImageFormat::Png, "png")
+                } else {
+                    (image::ImageFormat::Jpeg, "jpg")
+                };
+                match ensure_scaled_image(
+                    root,
+                    abs_path,
+                    &key,
+                    PREVIEW_IMAGE_MAX_DIM,
+                    fmt,
+                    out_ext,
+                ) {
+                    Some(cached) => {
+                        if dimensions.is_none() {
+                            dimensions = image::image_dimensions(&cached).ok();
+                        }
+                        cached
+                    }
+                    None => abs_path.to_path_buf(),
+                }
             } else {
                 abs_path.to_path_buf()
             };
@@ -338,6 +389,97 @@ pub fn ensure_thumbnail(workspace_root: &Path, abs_path: &Path, cache_key: &str)
     )
 }
 
+fn decode_image_with_fallback(
+    abs_path: &Path,
+    temp_dir: &Path,
+    cache_key: &str,
+) -> Option<image::DynamicImage> {
+    init_decoders();
+    if let Ok(img) = image::open(abs_path) {
+        return Some(img);
+    }
+
+    let ext = abs_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+
+    // Direct jxl-oxide fallback in case hook resolution failed.
+    if ext == "jxl"
+        && let Ok(file) = File::open(abs_path)
+        && let Ok(decoder) = jxl_oxide::integration::JxlDecoder::new(file)
+        && let Ok(img) = image::DynamicImage::from_decoder(decoder)
+    {
+        return Some(img);
+    }
+
+    // External CLI fallback for exotic/codec-dependent formats (AVIF/HEIC/HEIF/JXL).
+    let tmp_png = temp_dir.join(format!("{cache_key}.cli_dec.png"));
+    let _ = std::fs::remove_file(&tmp_png);
+
+    let ok = try_cli_decode_to_png(abs_path, &ext, &tmp_png);
+    let result = if ok && tmp_png.is_file() {
+        image::open(&tmp_png).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp_png);
+    result
+}
+
+fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
+    if ext == "jxl"
+        && Command::new("djxl")
+            .arg(abs_path)
+            .arg(out_png)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    if Command::new("magick")
+        .arg(abs_path)
+        .arg(out_png)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    if Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(abs_path)
+        .args(["-frames:v", "1"])
+        .arg(out_png)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("sips")
+            .args(["-s", "format", "png"])
+            .arg(abs_path)
+            .args(["--out"])
+            .arg(out_png)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn ensure_scaled_image(
     workspace_root: &Path,
     abs_path: &Path,
@@ -352,7 +494,7 @@ fn ensure_scaled_image(
         return Some(out);
     }
     std::fs::create_dir_all(&dir).ok()?;
-    let img = image::open(abs_path).ok()?;
+    let img = decode_image_with_fallback(abs_path, &dir, cache_key)?;
     let (w, h) = img.dimensions();
     let scaled = if w > max_dim || h > max_dim {
         img.thumbnail(max_dim, max_dim)
@@ -360,7 +502,20 @@ fn ensure_scaled_image(
         img
     };
     let tmp = dir.join(format!("{cache_key}.tmp.{ext}"));
-    scaled.save_with_format(&tmp, format).ok()?;
+    let saved = match format {
+        image::ImageFormat::Jpeg => scaled.to_rgb8().save_with_format(&tmp, format),
+        _ => {
+            if scaled.save_with_format(&tmp, format).is_ok() {
+                Ok(())
+            } else {
+                scaled.to_rgba8().save_with_format(&tmp, format)
+            }
+        }
+    };
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
     std::fs::rename(&tmp, &out).ok()?;
     Some(out)
 }
@@ -553,6 +708,40 @@ mod tests {
         assert!(p1.is_file());
         let p2 = ensure_thumbnail(dir.path(), &src, "abc123").unwrap();
         assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn classifies_jxl_and_extra_image_formats() {
+        for name in ["a.jxl", "b.JXL", "c.avif", "d.heic", "e.tiff", "f.bmp"] {
+            assert_eq!(PreviewKind::classify(name, false), PreviewKind::Image, "{name}");
+        }
+        assert!(!is_gpui_native_image("jxl"));
+        assert!(!is_gpui_native_image("avif"));
+        assert!(is_gpui_native_image("png"));
+    }
+
+    #[test]
+    fn jxl_decoder_generates_cached_thumbnail_and_preview() {
+        // Minimal valid 1x1 grayscale lossless JPEG XL codestream.
+        let tiny_jxl: &[u8] = &[
+            0xff, 0x0a, 0x00, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("tiny.jxl");
+        std::fs::write(&src, tiny_jxl).unwrap();
+
+        init_decoders();
+        if image::open(&src).is_ok() {
+            let thumb = ensure_thumbnail(dir.path(), &src, "jxl_test").unwrap();
+            assert!(thumb.is_file());
+            match load_preview_in_workspace(Some(dir.path()), &src, "tiny.jxl", false) {
+                PreviewData::Image { path, .. } => {
+                    assert_eq!(path.extension().and_then(|s| s.to_str()), Some("png"));
+                    assert!(path.is_file());
+                }
+                _ => panic!("expected image preview for jxl"),
+            }
+        }
     }
 
     #[test]

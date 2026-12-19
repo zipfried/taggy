@@ -160,6 +160,7 @@ impl Render for TaggyApp {
 }
 
 fn main() {
+    preview::init_decoders();
     let initial_path = std::env::args().nth(1).map(std::path::PathBuf::from);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
