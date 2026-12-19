@@ -1,0 +1,959 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{
+    canonicalize_all_entry_tags, delete_fts_entry, rebuild_tag_closure, upsert_fts_entry,
+};
+use crate::error::Result;
+use crate::hlc::{Hlc, HlcClock};
+use crate::id::{DeviceId, EntryId, OpId, TagId};
+use crate::workspace_fs::{oplog_dir, oplog_file_path};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteTagMode {
+    PromoteChildren,
+    Cascade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    File,
+    Dir,
+}
+
+impl EntryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EntryKind::File => "file",
+            EntryKind::Dir => "dir",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "dir" => EntryKind::Dir,
+            _ => EntryKind::File,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    Present,
+    Missing,
+}
+
+impl EntryStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EntryStatus::Present => "present",
+            EntryStatus::Missing => "missing",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "missing" => EntryStatus::Missing,
+            _ => EntryStatus::Present,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Op {
+    pub hlc: Hlc,
+    pub op_id: OpId,
+    #[serde(flatten)]
+    pub kind: OpKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OpKind {
+    CreateTag {
+        tag_id: TagId,
+        parent_id: Option<TagId>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    RenameTag {
+        tag_id: TagId,
+        name: String,
+    },
+    MoveTag {
+        tag_id: TagId,
+        new_parent_id: Option<TagId>,
+    },
+    RecolorTag {
+        tag_id: TagId,
+        color: Option<String>,
+    },
+    DeleteTag {
+        tag_id: TagId,
+        mode: DeleteTagMode,
+    },
+    UpsertEntry {
+        entry_id: EntryId,
+        entry_kind: EntryKind,
+        rel_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtime_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quick_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir_sig: Option<String>,
+    },
+    MoveEntry {
+        entry_id: EntryId,
+        rel_path: String,
+    },
+    MarkMissing {
+        entry_id: EntryId,
+    },
+    DeleteEntry {
+        entry_id: EntryId,
+    },
+    TagEntry {
+        entry_id: EntryId,
+        tag_id: TagId,
+    },
+    UntagEntry {
+        entry_id: EntryId,
+        tag_id: TagId,
+    },
+}
+
+/// Append a batch of ops to this device's own append-only JSONL oplog file.
+pub fn append_ops(root: &Path, device_id: DeviceId, ops: &[Op]) -> Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let dir = oplog_dir(root);
+    std::fs::create_dir_all(&dir)?;
+    let path = oplog_file_path(root, device_id);
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    for op in ops {
+        let mut line = serde_json::to_string(op)?;
+        line.push('\n');
+        file.write_all(line.as_bytes())?;
+    }
+    file.flush()?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Read all ops from every `oplog/*.jsonl` file, tolerating a truncated/malformed
+/// line (e.g., partial cloud sync) without crashing.
+pub fn read_all_ops(root: &Path) -> Result<(Vec<Op>, HashMap<String, u64>)> {
+    let dir = oplog_dir(root);
+    let mut ops = Vec::new();
+    let mut file_sizes = HashMap::new();
+    if !dir.is_dir() {
+        return Ok((ops, file_sizes));
+    }
+
+    let mut files: Vec<_> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+
+    for path in files {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let meta = std::fs::metadata(&path)?;
+        file_sizes.insert(stem, meta.len());
+
+        let file = File::open(&path)?;
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(op) = serde_json::from_str::<Op>(trimmed) {
+                ops.push(op);
+            }
+        }
+    }
+
+    ops.sort_by(|a, b| (a.hlc, a.op_id).cmp(&(b.hlc, b.op_id)));
+    Ok((ops, file_sizes))
+}
+
+#[derive(Debug, Clone)]
+struct TagState {
+    id: TagId,
+    parent_id: Option<TagId>,
+    name: String,
+    color: Option<String>,
+    deleted: bool,
+    name_hlc: Hlc,
+    parent_hlc: Hlc,
+    color_hlc: Hlc,
+    updated_hlc: Hlc,
+}
+
+#[derive(Debug, Clone)]
+struct EntryState {
+    id: EntryId,
+    kind: EntryKind,
+    rel_path: String,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    quick_hash: Option<String>,
+    content_hash: Option<String>,
+    dir_sig: Option<String>,
+    status: EntryStatus,
+    deleted: bool,
+    created_hlc: Hlc,
+    updated_hlc: Hlc,
+    path_hlc: Hlc,
+    status_hlc: Hlc,
+}
+
+fn would_create_cycle(
+    tags: &HashMap<TagId, TagState>,
+    tag_id: TagId,
+    new_parent_id: Option<TagId>,
+) -> bool {
+    let mut cur = new_parent_id;
+    let mut visited = HashSet::new();
+    while let Some(pid) = cur {
+        if pid == tag_id || !visited.insert(pid) {
+            return true;
+        }
+        cur = tags.get(&pid).filter(|t| !t.deleted).and_then(|t| t.parent_id);
+    }
+    false
+}
+
+fn collect_descendants(tags: &HashMap<TagId, TagState>, root_id: TagId) -> Vec<TagId> {
+    let mut result = vec![root_id];
+    let mut i = 0;
+    while i < result.len() {
+        let cur = result[i];
+        i += 1;
+        for t in tags.values() {
+            if !t.deleted && t.parent_id == Some(cur) {
+                result.push(t.id);
+            }
+        }
+    }
+    result
+}
+
+/// Deterministic conflict-free replay of all ops into the local SQLite database.
+/// Preserves local-only `local_file_ids` and unmanaged disk entries.
+pub fn replay_ops_into_db(
+    conn: &mut Connection,
+    clock: &mut HlcClock,
+    ops: &[Op],
+    file_sizes: &HashMap<String, u64>,
+) -> Result<()> {
+    let mut sorted: Vec<&Op> = ops.iter().collect();
+    sorted.sort_by(|a, b| (a.hlc, a.op_id).cmp(&(b.hlc, b.op_id)));
+
+    let mut tags: HashMap<TagId, TagState> = HashMap::new();
+    let mut entries: HashMap<EntryId, EntryState> = HashMap::new();
+    let mut entry_tags: HashMap<(EntryId, TagId), (bool, Hlc)> = HashMap::new();
+    let mut last_hlc_per_device: HashMap<String, Hlc> = HashMap::new();
+
+    for op in &sorted {
+        clock.observe(&op.hlc);
+        let dev = op.hlc.device_id.to_string();
+        last_hlc_per_device
+            .entry(dev)
+            .and_modify(|h| {
+                if op.hlc > *h {
+                    *h = op.hlc;
+                }
+            })
+            .or_insert(op.hlc);
+
+        match &op.kind {
+            OpKind::CreateTag {
+                tag_id,
+                parent_id,
+                name,
+                color,
+            } => {
+                tags.entry(*tag_id).or_insert_with(|| TagState {
+                    id: *tag_id,
+                    parent_id: *parent_id,
+                    name: name.clone(),
+                    color: color.clone(),
+                    deleted: false,
+                    name_hlc: op.hlc,
+                    parent_hlc: op.hlc,
+                    color_hlc: op.hlc,
+                    updated_hlc: op.hlc,
+                });
+            }
+            OpKind::RenameTag { tag_id, name } => {
+                if let Some(t) = tags.get_mut(tag_id)
+                    && op.hlc >= t.name_hlc
+                {
+                    t.name = name.clone();
+                    t.name_hlc = op.hlc;
+                    t.updated_hlc = t.updated_hlc.max(op.hlc);
+                }
+            }
+            OpKind::MoveTag {
+                tag_id,
+                new_parent_id,
+            } => {
+                if let Some(t) = tags.get(tag_id)
+                    && op.hlc >= t.parent_hlc
+                    && !would_create_cycle(&tags, *tag_id, *new_parent_id)
+                    && let Some(t) = tags.get_mut(tag_id)
+                {
+                    t.parent_id = *new_parent_id;
+                    t.parent_hlc = op.hlc;
+                    t.updated_hlc = t.updated_hlc.max(op.hlc);
+                }
+            }
+            OpKind::RecolorTag { tag_id, color } => {
+                if let Some(t) = tags.get_mut(tag_id)
+                    && op.hlc >= t.color_hlc
+                {
+                    t.color = color.clone();
+                    t.color_hlc = op.hlc;
+                    t.updated_hlc = t.updated_hlc.max(op.hlc);
+                }
+            }
+            OpKind::DeleteTag { tag_id, mode } => {
+                if tags.contains_key(tag_id) {
+                    match mode {
+                        DeleteTagMode::PromoteChildren => {
+                            let parent_of_deleted = tags.get(tag_id).and_then(|t| t.parent_id);
+                            for t in tags.values_mut() {
+                                if !t.deleted && t.parent_id == Some(*tag_id) {
+                                    t.parent_id = parent_of_deleted;
+                                    t.parent_hlc = t.parent_hlc.max(op.hlc);
+                                    t.updated_hlc = t.updated_hlc.max(op.hlc);
+                                }
+                            }
+                            if let Some(t) = tags.get_mut(tag_id) {
+                                t.deleted = true;
+                                t.updated_hlc = t.updated_hlc.max(op.hlc);
+                            }
+                        }
+                        DeleteTagMode::Cascade => {
+                            for id in collect_descendants(&tags, *tag_id) {
+                                if let Some(t) = tags.get_mut(&id) {
+                                    t.deleted = true;
+                                    t.updated_hlc = t.updated_hlc.max(op.hlc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::UpsertEntry {
+                entry_id,
+                entry_kind,
+                rel_path,
+                size,
+                mtime_ms,
+                quick_hash,
+                content_hash,
+                dir_sig,
+            } => {
+                entries
+                    .entry(*entry_id)
+                    .and_modify(|e| {
+                        if op.hlc >= e.path_hlc {
+                            e.rel_path = rel_path.clone();
+                            e.path_hlc = op.hlc;
+                        }
+                        if op.hlc >= e.status_hlc {
+                            e.status = EntryStatus::Present;
+                            e.deleted = false;
+                            e.status_hlc = op.hlc;
+                        }
+                        if op.hlc >= e.updated_hlc {
+                            e.kind = *entry_kind;
+                            if size.is_some() {
+                                e.size = *size;
+                            }
+                            if mtime_ms.is_some() {
+                                e.mtime_ms = *mtime_ms;
+                            }
+                            if quick_hash.is_some() {
+                                e.quick_hash = quick_hash.clone();
+                            }
+                            if content_hash.is_some() {
+                                e.content_hash = content_hash.clone();
+                            }
+                            if dir_sig.is_some() {
+                                e.dir_sig = dir_sig.clone();
+                            }
+                            e.updated_hlc = op.hlc;
+                        }
+                    })
+                    .or_insert_with(|| EntryState {
+                        id: *entry_id,
+                        kind: *entry_kind,
+                        rel_path: rel_path.clone(),
+                        size: *size,
+                        mtime_ms: *mtime_ms,
+                        quick_hash: quick_hash.clone(),
+                        content_hash: content_hash.clone(),
+                        dir_sig: dir_sig.clone(),
+                        status: EntryStatus::Present,
+                        deleted: false,
+                        created_hlc: op.hlc,
+                        updated_hlc: op.hlc,
+                        path_hlc: op.hlc,
+                        status_hlc: op.hlc,
+                    });
+            }
+            OpKind::MoveEntry { entry_id, rel_path } => {
+                if let Some(e) = entries.get_mut(entry_id)
+                    && op.hlc >= e.path_hlc
+                {
+                    e.rel_path = rel_path.clone();
+                    e.path_hlc = op.hlc;
+                    if op.hlc >= e.status_hlc {
+                        e.status = EntryStatus::Present;
+                        e.deleted = false;
+                        e.status_hlc = op.hlc;
+                    }
+                    e.updated_hlc = e.updated_hlc.max(op.hlc);
+                }
+            }
+            OpKind::MarkMissing { entry_id } => {
+                if let Some(e) = entries.get_mut(entry_id)
+                    && op.hlc >= e.status_hlc
+                {
+                    e.status = EntryStatus::Missing;
+                    e.status_hlc = op.hlc;
+                    e.updated_hlc = e.updated_hlc.max(op.hlc);
+                }
+            }
+            OpKind::DeleteEntry { entry_id } => {
+                if let Some(e) = entries.get_mut(entry_id)
+                    && op.hlc >= e.status_hlc
+                {
+                    e.deleted = true;
+                    e.status_hlc = op.hlc;
+                    e.updated_hlc = e.updated_hlc.max(op.hlc);
+                }
+            }
+            OpKind::TagEntry { entry_id, tag_id } => {
+                let key = (*entry_id, *tag_id);
+                let accept = entry_tags
+                    .get(&key)
+                    .map(|(_, h)| op.hlc >= *h)
+                    .unwrap_or(true);
+                if accept {
+                    entry_tags.insert(key, (true, op.hlc));
+                }
+            }
+            OpKind::UntagEntry { entry_id, tag_id } => {
+                let key = (*entry_id, *tag_id);
+                let accept = entry_tags
+                    .get(&key)
+                    .map(|(_, h)| op.hlc >= *h)
+                    .unwrap_or(true);
+                if accept {
+                    entry_tags.insert(key, (false, op.hlc));
+                }
+            }
+        }
+    }
+
+    // Deterministic sibling name collision resolution for offline concurrent creates/renames.
+    resolve_sibling_name_collisions(&mut tags);
+
+    // Ensure no two present entries claim the same rel_path (keep latest updated_hlc as present;
+    // downgrade the older colliding entry to missing so tags are never lost).
+    let mut path_winner: HashMap<String, (EntryId, Hlc)> = HashMap::new();
+    let mut entry_ids: Vec<EntryId> = entries.keys().copied().collect();
+    entry_ids.sort_by_key(|id| {
+        let e = &entries[id];
+        (e.path_hlc, e.id)
+    });
+    for id in entry_ids {
+        let (rel_path, path_hlc) = {
+            let e = &entries[&id];
+            if e.deleted || e.status != EntryStatus::Present {
+                continue;
+            }
+            (e.rel_path.clone(), e.path_hlc)
+        };
+        if let Some((prev_id, prev_hlc)) = path_winner.get(&rel_path).copied() {
+            if path_hlc >= prev_hlc {
+                if let Some(prev) = entries.get_mut(&prev_id) {
+                    prev.status = EntryStatus::Missing;
+                }
+                path_winner.insert(rel_path, (id, path_hlc));
+            } else if let Some(cur) = entries.get_mut(&id) {
+                cur.status = EntryStatus::Missing;
+            }
+        } else {
+            path_winner.insert(rel_path, (id, path_hlc));
+        }
+    }
+
+    let tx = conn.transaction()?;
+
+    // Save local_file_ids for managed entries before refreshing managed rows.
+    let mut saved_file_ids: HashMap<String, (String, String, i64)> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT entry_id, volume_id, file_id, updated_at FROM local_file_ids")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (eid, vol, fid, ts) = row?;
+            saved_file_ids.insert(eid, (vol, fid, ts));
+        }
+    }
+
+    // Remove unmanaged local entries that collide with incoming managed present paths.
+    for e in entries.values() {
+        if !e.deleted && e.status == EntryStatus::Present {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM entries WHERE managed = 0 AND status = 'present' AND rel_path = ?1",
+                    params![e.rel_path],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(unmanaged_id) = existing {
+                delete_fts_entry(&tx, &unmanaged_id)?;
+                tx.execute("DELETE FROM entries WHERE id = ?1", params![unmanaged_id])?;
+            }
+        }
+    }
+
+    // Reset tag & entry_tag tables cleanly from converged CRDT state.
+    tx.execute("DELETE FROM entry_tags", [])?;
+    tx.execute("DELETE FROM tag_closure", [])?;
+    tx.execute("DELETE FROM tags", [])?;
+
+    // Sort tags stably so FK checks on parent_id succeed (insert all with parent_id NULL first, then set parent_id).
+    let mut tag_list: Vec<&TagState> = tags.values().collect();
+    tag_list.sort_by_key(|t| (t.updated_hlc, t.id));
+    for t in &tag_list {
+        tx.execute(
+            "INSERT INTO tags (id, parent_id, name, color, deleted, name_hlc, parent_hlc, color_hlc, updated_hlc)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                t.id.to_string(),
+                t.name,
+                t.color,
+                if t.deleted { 1_i64 } else { 0_i64 },
+                t.name_hlc.to_string(),
+                t.parent_hlc.to_string(),
+                t.color_hlc.to_string(),
+                t.updated_hlc.to_string(),
+            ],
+        )?;
+    }
+    for t in &tag_list {
+        if let Some(pid) = t.parent_id
+            && tags.contains_key(&pid)
+        {
+            tx.execute(
+                "UPDATE tags SET parent_id = ?1 WHERE id = ?2",
+                params![pid.to_string(), t.id.to_string()],
+            )?;
+        }
+    }
+
+    rebuild_tag_closure(&tx)?;
+
+    // Remove previous managed entries and re-insert converged managed entries.
+    {
+        let mut stmt = tx.prepare("SELECT id FROM entries WHERE managed = 1")?;
+        let old_managed: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for id in old_managed {
+            delete_fts_entry(&tx, &id)?;
+            tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+        }
+    }
+
+    for e in entries.values() {
+        if e.deleted {
+            continue;
+        }
+        let eid = e.id.to_string();
+        tx.execute(
+            "INSERT INTO entries (id, kind, rel_path, managed, size, mtime_ms, quick_hash, content_hash, dir_sig, status, created_hlc, updated_hlc)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                eid,
+                e.kind.as_str(),
+                e.rel_path,
+                e.size.map(|v| v as i64),
+                e.mtime_ms,
+                e.quick_hash,
+                e.content_hash,
+                e.dir_sig,
+                e.status.as_str(),
+                e.created_hlc.to_string(),
+                e.updated_hlc.to_string(),
+            ],
+        )?;
+        upsert_fts_entry(&tx, &eid, &e.rel_path)?;
+        if let Some((vol, fid, ts)) = saved_file_ids.get(&eid) {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO local_file_ids (entry_id, volume_id, file_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![eid, vol, fid, ts],
+            );
+        }
+    }
+
+    // Re-insert active entry_tags for non-deleted entries and non-deleted tags.
+    for ((eid, tid), (active, hlc)) in &entry_tags {
+        if !*active {
+            continue;
+        }
+        let entry_ok = entries.get(eid).is_some_and(|e| !e.deleted);
+        let tag_ok = tags.get(tid).is_some_and(|t| !t.deleted);
+        if entry_ok && tag_ok {
+            tx.execute(
+                "INSERT OR REPLACE INTO entry_tags (entry_id, tag_id, updated_hlc) VALUES (?1, ?2, ?3)",
+                params![eid.to_string(), tid.to_string(), hlc.to_string()],
+            )?;
+        }
+    }
+
+    // Final canonical antichain pass after all MoveTag operations settled.
+    canonicalize_all_entry_tags(&tx)?;
+
+    // Record synced file offsets.
+    for (dev, size) in file_sizes {
+        let last_hlc = last_hlc_per_device
+            .get(dev)
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        tx.execute(
+            "INSERT INTO sync_cursors (device_id, byte_offset, last_hlc)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET byte_offset = excluded.byte_offset, last_hlc = excluded.last_hlc",
+            params![dev, *size as i64, last_hlc],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// Returns true if any device oplog file grew or appeared compared to `sync_cursors`.
+pub fn has_pending_oplog_changes(root: &Path, conn: &Connection) -> Result<bool> {
+    let dir = oplog_dir(root);
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let mut cursors: HashMap<String, u64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT device_id, byte_offset FROM sync_cursors")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (dev, off) = row?;
+            cursors.insert(dev, off.max(0) as u64);
+        }
+    }
+
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let len = std::fs::metadata(&path)?.len();
+        if cursors.get(&stem).copied().unwrap_or(0) != len {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_sibling_name_collisions(tags: &mut HashMap<TagId, TagState>) {
+    let mut ids: Vec<TagId> = tags
+        .values()
+        .filter(|t| !t.deleted)
+        .map(|t| t.id)
+        .collect();
+    ids.sort_by_key(|id| {
+        let t = &tags[id];
+        (t.name_hlc, t.id)
+    });
+
+    let mut used: HashSet<(Option<TagId>, String)> = HashSet::new();
+    for id in ids {
+        let (parent_id, name) = {
+            let t = &tags[&id];
+            (t.parent_id, t.name.clone())
+        };
+        let key = (parent_id, name.to_lowercase());
+        if used.insert(key) {
+            continue;
+        }
+        let mut n = 2_u32;
+        loop {
+            let candidate = format!("{name} ({n})");
+            let cand_key = (parent_id, candidate.to_lowercase());
+            if used.insert(cand_key) {
+                if let Some(t) = tags.get_mut(&id) {
+                    t.name = candidate;
+                }
+                break;
+            }
+            n += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_in_memory;
+
+    #[test]
+    fn concurrent_move_cycle_converges_regardless_of_order() {
+        let d1 = DeviceId::new_v4();
+        let d2 = DeviceId::new_v4();
+        let a = TagId::new_v7();
+        let b = TagId::new_v7();
+
+        let ops = vec![
+            Op {
+                hlc: Hlc::new(100, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::CreateTag {
+                    tag_id: a,
+                    parent_id: None,
+                    name: "a".into(),
+                    color: None,
+                },
+            },
+            Op {
+                hlc: Hlc::new(100, 0, d2),
+                op_id: OpId::new_v7(),
+                kind: OpKind::CreateTag {
+                    tag_id: b,
+                    parent_id: None,
+                    name: "b".into(),
+                    color: None,
+                },
+            },
+            // Concurrent cycle: d1 moves a under b, d2 moves b under a
+            Op {
+                hlc: Hlc::new(200, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::MoveTag {
+                    tag_id: a,
+                    new_parent_id: Some(b),
+                },
+            },
+            Op {
+                hlc: Hlc::new(201, 0, d2),
+                op_id: OpId::new_v7(),
+                kind: OpKind::MoveTag {
+                    tag_id: b,
+                    new_parent_id: Some(a),
+                },
+            },
+        ];
+
+        let mut rev = ops.clone();
+        rev.reverse();
+
+        let mut db1 = open_in_memory().unwrap();
+        let mut db2 = open_in_memory().unwrap();
+        replay_ops_into_db(&mut db1, &mut HlcClock::new(d1), &ops, &HashMap::new()).unwrap();
+        replay_ops_into_db(&mut db2, &mut HlcClock::new(d2), &rev, &HashMap::new()).unwrap();
+
+        let q = |db: &Connection| -> Vec<(String, Option<String>)> {
+            let mut s = db
+                .prepare("SELECT id, parent_id FROM tags ORDER BY id")
+                .unwrap();
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(q(&db1), q(&db2));
+        // a moved under b (hlc 200), b->a skipped because it would create cycle
+        let a_parent: Option<String> = db1
+            .query_row(
+                "SELECT parent_id FROM tags WHERE id = ?1",
+                params![a.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let b_parent: Option<String> = db1
+            .query_row(
+                "SELECT parent_id FROM tags WHERE id = ?1",
+                params![b.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_parent, Some(b.to_string()));
+        assert_eq!(b_parent, None);
+    }
+
+    #[test]
+    fn concurrent_duplicate_sibling_names_resolve_deterministically() {
+        let d1 = DeviceId::new_v4();
+        let d2 = DeviceId::new_v4();
+        let t1 = TagId::new_v7();
+        let t2 = TagId::new_v7();
+        let ops = vec![
+            Op {
+                hlc: Hlc::new(100, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::CreateTag {
+                    tag_id: t1,
+                    parent_id: None,
+                    name: "sfx".into(),
+                    color: None,
+                },
+            },
+            Op {
+                hlc: Hlc::new(101, 0, d2),
+                op_id: OpId::new_v7(),
+                kind: OpKind::CreateTag {
+                    tag_id: t2,
+                    parent_id: None,
+                    name: "SFX".into(),
+                    color: None,
+                },
+            },
+        ];
+
+        let mut db = open_in_memory().unwrap();
+        replay_ops_into_db(&mut db, &mut HlcClock::new(d1), &ops, &HashMap::new()).unwrap();
+        let n1: String = db
+            .query_row(
+                "SELECT name FROM tags WHERE id = ?1",
+                params![t1.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let n2: String = db
+            .query_row(
+                "SELECT name FROM tags WHERE id = ?1",
+                params![t2.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n1, "sfx");
+        assert_eq!(n2, "SFX (2)");
+    }
+
+    #[test]
+    fn replay_enforces_antichain_after_move_tag() {
+        let d1 = DeviceId::new_v4();
+        let foo = TagId::new_v7();
+        let bar = TagId::new_v7();
+        let e = EntryId::new_v7();
+        let ops = vec![
+            Op {
+                hlc: Hlc::new(10, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::CreateTag {
+                    tag_id: foo,
+                    parent_id: None,
+                    name: "foo".into(),
+                    color: None,
+                },
+            },
+            Op {
+                hlc: Hlc::new(11, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::CreateTag {
+                    tag_id: bar,
+                    parent_id: None,
+                    name: "bar".into(),
+                    color: None,
+                },
+            },
+            Op {
+                hlc: Hlc::new(12, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::UpsertEntry {
+                    entry_id: e,
+                    entry_kind: EntryKind::File,
+                    rel_path: "a.wav".into(),
+                    size: Some(10),
+                    mtime_ms: None,
+                    quick_hash: None,
+                    content_hash: None,
+                    dir_sig: None,
+                },
+            },
+            Op {
+                hlc: Hlc::new(13, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::TagEntry {
+                    entry_id: e,
+                    tag_id: foo,
+                },
+            },
+            Op {
+                hlc: Hlc::new(14, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::TagEntry {
+                    entry_id: e,
+                    tag_id: bar,
+                },
+            },
+            // Now move bar under foo -> foo must be dropped from entry e
+            Op {
+                hlc: Hlc::new(15, 0, d1),
+                op_id: OpId::new_v7(),
+                kind: OpKind::MoveTag {
+                    tag_id: bar,
+                    new_parent_id: Some(foo),
+                },
+            },
+        ];
+
+        let mut db = open_in_memory().unwrap();
+        replay_ops_into_db(&mut db, &mut HlcClock::new(d1), &ops, &HashMap::new()).unwrap();
+        let tags: Vec<String> = db
+            .prepare("SELECT tag_id FROM entry_tags WHERE entry_id = ?1")
+            .unwrap()
+            .query_map(params![e.to_string()], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(tags, vec![bar.to_string()]);
+    }
+}
