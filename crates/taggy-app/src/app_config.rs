@@ -54,4 +54,33 @@ impl RecentWorkspaces {
         self.recent.truncate(MAX_RECENT);
         self.save();
     }
+
+    pub fn remove(&mut self, root: &Path) {
+        let before = self.recent.len();
+        self.recent.retain(|p| p != root);
+        if self.recent.len() != before {
+            self.save();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_drops_only_matching_recent_entry() {
+        let keep = PathBuf::from("keep-workspace");
+        let drop = PathBuf::from("drop-workspace");
+        let mut recent = RecentWorkspaces {
+            recent: vec![keep.clone(), drop.clone()],
+            ..Default::default()
+        };
+
+        recent.remove(&drop);
+        assert_eq!(recent.recent, vec![keep.clone()]);
+
+        recent.remove(&PathBuf::from("not-present"));
+        assert_eq!(recent.recent, vec![keep]);
+    }
 }

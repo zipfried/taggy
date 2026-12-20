@@ -27,6 +27,19 @@ fn uninitialized_dir_does_not_create_dot_taggy(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn removing_recent_workspace_updates_history(cx: &mut TestAppContext) {
+    let app = setup(cx, None);
+    app.update(cx, |app, cx| {
+        let keep = std::path::PathBuf::from("keep-workspace");
+        let remove = std::path::PathBuf::from("remove-workspace");
+        app.recent.recent = vec![keep.clone(), remove.clone()];
+
+        app.remove_recent_workspace(&remove, cx);
+        assert_eq!(app.recent.recent, vec![keep]);
+    });
+}
+
+#[gpui_kit::test]
 fn lazy_init_quick_tag_antichain_and_direct_filter(cx: &mut TestAppContext) {
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("a.wav"), b"audio-a").unwrap();

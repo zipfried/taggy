@@ -395,6 +395,11 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub fn remove_recent_workspace(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.recent.remove(path);
+        cx.notify();
+    }
+
     pub fn init_current_dir(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.uninitialized_dir.clone() else {
             return;

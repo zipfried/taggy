@@ -93,8 +93,11 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
                                 .unwrap_or_else(|| p.display().to_string());
                             let path_str = p.display().to_string();
                             let open_path = p.clone();
+                            let remove_path = p.clone();
+                            let recent_group = SharedString::from(format!("recent-row-{i}"));
                             div()
                                 .id(SharedString::from(format!("recent-{i}")))
+                                .group(recent_group.clone())
                                 .flex()
                                 .items_center()
                                 .h(px(28.0))
@@ -115,6 +118,26 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
                                         .text_color(c(TEXT_MUTED))
                                         .truncate()
                                         .child(path_str),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("recent-delete-{i}")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .text_color(c(TEXT_MUTED))
+                                        .opacity(0.0)
+                                        .group_hover(recent_group, |s| s.opacity(1.0))
+                                        .hover(|s| s.bg(c(BG_ELEVATED)).text_color(c(TEXT_PRIMARY)))
+                                        .child("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_recent_workspace(&remove_path, cx);
+                                        })),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_workspace_path(&open_path, cx);
