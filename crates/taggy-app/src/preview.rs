@@ -222,17 +222,20 @@ pub fn load_preview_in_workspace(
                     (m.len(), mt)
                 })
                 .unwrap_or((0, 0));
+            let hash = fnv1a_64(rel_path);
+            let key = format!("vpv_{hash}_{len}_{mtime}");
             let poster = workspace_root.and_then(|root| {
-                let hash = fnv1a_64(rel_path);
-                let key = format!("vpv_{hash}_{len}_{mtime}");
                 ensure_video_thumbnail(root, abs_path, &key, PREVIEW_VIDEO_MAX_DIM)
             });
-            let (duration_secs, dimensions) = probe_video_meta(abs_path);
+            let meta = match workspace_root {
+                Some(root) => cached_video_meta(root, abs_path, &key),
+                None => probe_video_meta(abs_path).unwrap_or_default(),
+            };
             PreviewData::Video {
                 path: abs_path.to_path_buf(),
                 poster,
-                duration_secs,
-                dimensions,
+                duration_secs: meta.duration_secs,
+                dimensions: meta.dimensions,
             }
         }
         PreviewKind::Text => load_text_preview(abs_path).unwrap_or(PreviewData::MetaOnly),
@@ -261,7 +264,7 @@ pub fn probe_image_dimensions(abs_path: &Path) -> Option<(u32, u32)> {
         return Some(dims);
     }
     if matches!(ext.as_str(), "avif" | "heic" | "heif") {
-        if let Some(dims) = probe_video_meta(abs_path).1 {
+        if let Some(dims) = probe_video_meta(abs_path).and_then(|meta| meta.dimensions) {
             return Some(dims);
         }
         if tool_available("magick")
@@ -736,9 +739,88 @@ pub fn ensure_video_thumbnail(
     None
 }
 
-fn probe_video_meta(abs_path: &Path) -> (Option<f32>, Option<(u32, u32)>) {
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct VideoMeta {
+    duration_secs: Option<f32>,
+    dimensions: Option<(u32, u32)>,
+}
+
+fn encode_video_meta(meta: &VideoMeta) -> String {
+    let duration = meta
+        .duration_secs
+        .map_or_else(|| "-".to_string(), |v| v.to_string());
+    let (width, height) = meta.dimensions.map_or_else(
+        || ("-".to_string(), "-".to_string()),
+        |(w, h)| (w.to_string(), h.to_string()),
+    );
+    format!("v1\n{duration}\n{width}\n{height}\n")
+}
+
+fn decode_video_meta(text: &str) -> Option<VideoMeta> {
+    fn option<T: std::str::FromStr>(raw: Option<&str>) -> Option<Option<T>> {
+        match raw? {
+            "-" => Some(None),
+            value => value.parse().ok().map(Some),
+        }
+    }
+
+    let mut lines = text.lines();
+    if lines.next()? != "v1" {
+        return None;
+    }
+    let duration_secs = option::<f32>(lines.next())?;
+    let width = option::<u32>(lines.next())?;
+    let height = option::<u32>(lines.next())?;
+    let dimensions = match (width, height) {
+        (Some(w), Some(h)) => Some((w, h)),
+        (None, None) => None,
+        _ => return None,
+    };
+    Some(VideoMeta {
+        duration_secs,
+        dimensions,
+    })
+}
+
+fn video_meta_cache_path(workspace_root: &Path, cache_key: &str) -> PathBuf {
+    thumbs_dir(workspace_root).join(format!("{cache_key}.meta"))
+}
+
+fn load_video_meta_cache(workspace_root: &Path, cache_key: &str) -> Option<VideoMeta> {
+    let text = std::fs::read_to_string(video_meta_cache_path(workspace_root, cache_key)).ok()?;
+    decode_video_meta(&text)
+}
+
+fn save_video_meta_cache(workspace_root: &Path, cache_key: &str, meta: &VideoMeta) {
+    let dir = thumbs_dir(workspace_root);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{cache_key}.tmp.meta"));
+    let out = dir.join(format!("{cache_key}.meta"));
+    if std::fs::write(&tmp, encode_video_meta(meta)).is_err() {
+        return;
+    }
+    if std::fs::rename(&tmp, &out).is_err() {
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::rename(&tmp, &out);
+    }
+}
+
+fn cached_video_meta(workspace_root: &Path, abs_path: &Path, cache_key: &str) -> VideoMeta {
+    if let Some(meta) = load_video_meta_cache(workspace_root, cache_key) {
+        return meta;
+    }
+    let Some(meta) = probe_video_meta(abs_path) else {
+        return VideoMeta::default();
+    };
+    save_video_meta_cache(workspace_root, cache_key, &meta);
+    meta
+}
+
+fn probe_video_meta(abs_path: &Path) -> Option<VideoMeta> {
     if !tool_available("ffprobe") {
-        return (None, None);
+        return None;
     }
     let Ok(out) = hidden_command("ffprobe")
         .args([
@@ -755,10 +837,10 @@ fn probe_video_meta(abs_path: &Path) -> (Option<f32>, Option<(u32, u32)>) {
         .stderr(Stdio::null())
         .output()
     else {
-        return (None, None);
+        return None;
     };
     if !out.status.success() {
-        return (None, None);
+        return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut width: Option<u32> = None;
@@ -773,8 +855,10 @@ fn probe_video_meta(abs_path: &Path) -> (Option<f32>, Option<(u32, u32)>) {
             duration = v.trim().parse().ok();
         }
     }
-    let dims = width.zip(height);
-    (duration, dims)
+    Some(VideoMeta {
+        duration_secs: duration,
+        dimensions: width.zip(height),
+    })
 }
 
 pub fn format_duration(secs: f32) -> String {
@@ -1022,6 +1106,83 @@ mod tests {
         let fake_vid = dir.path().join("clip.mp4");
         let hit = ensure_video_thumbnail(dir.path(), &fake_vid, "vid_key", 256).unwrap();
         assert_eq!(hit, cached);
+    }
+
+    #[test]
+    fn video_meta_cache_round_trips() {
+        let dir = tempdir().unwrap();
+        let entries = [
+            VideoMeta {
+                duration_secs: Some(12.5),
+                dimensions: Some((640, 360)),
+            },
+            VideoMeta {
+                duration_secs: Some(0.25),
+                dimensions: None,
+            },
+            VideoMeta {
+                duration_secs: None,
+                dimensions: Some((320, 240)),
+            },
+            VideoMeta::default(),
+        ];
+        for (i, meta) in entries.iter().enumerate() {
+            let key = format!("meta_{i}");
+            save_video_meta_cache(dir.path(), &key, meta);
+            assert_eq!(load_video_meta_cache(dir.path(), &key), Some(*meta));
+        }
+        assert_eq!(
+            decode_video_meta("v1\n1\n-\n-\n"),
+            Some(VideoMeta {
+                duration_secs: Some(1.0),
+                dimensions: None,
+            })
+        );
+        assert_eq!(decode_video_meta("bogus"), None);
+        assert_eq!(decode_video_meta("v1\n1\n640\n-\n"), None);
+    }
+
+    #[test]
+    fn cached_video_preview_reuses_poster_and_metadata() {
+        let dir = tempdir().unwrap();
+        let rel = "clip.mp4";
+        let src = dir.path().join(rel);
+        // Deliberately not a real video: only cached metadata can provide these values.
+        std::fs::write(&src, b"not-a-real-video").unwrap();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let key = format!("vpv_{}_{}_{}", fnv1a_64(rel), meta.len(), mtime);
+        let td = thumbs_dir(dir.path());
+        std::fs::create_dir_all(&td).unwrap();
+        let cached = td.join(format!("{key}.jpg"));
+        std::fs::write(&cached, b"cached-jpg").unwrap();
+        save_video_meta_cache(
+            dir.path(),
+            &key,
+            &VideoMeta {
+                duration_secs: Some(9.5),
+                dimensions: Some((640, 360)),
+            },
+        );
+
+        match load_preview_in_workspace(Some(dir.path()), &src, rel, false) {
+            PreviewData::Video {
+                poster,
+                duration_secs,
+                dimensions,
+                ..
+            } => {
+                assert_eq!(poster.as_deref(), Some(cached.as_path()));
+                assert_eq!(duration_secs, Some(9.5));
+                assert_eq!(dimensions, Some((640, 360)));
+            }
+            other => panic!("expected video preview, got {other:?}"),
+        }
     }
 
     #[test]
