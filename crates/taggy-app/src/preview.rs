@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,23 @@ const THUMB_MAX_DIM: u32 = 256;
 const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const PREVIEW_IMAGE_MAX_DIM: u32 = 1024;
 const PREVIEW_VIDEO_MAX_DIM: u32 = 640;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Media helpers are console programs; suppress their console windows when
+/// launched from this GUI-subsystem app on Windows.
+fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewKind {
@@ -247,7 +265,7 @@ pub fn probe_image_dimensions(abs_path: &Path) -> Option<(u32, u32)> {
             return Some(dims);
         }
         if tool_available("magick")
-            && let Ok(out) = Command::new("magick")
+            && let Ok(out) = hidden_command("magick")
             .args(["identify", "-format", "%w %h"])
             .arg(abs_path)
             .stderr(Stdio::null())
@@ -523,7 +541,7 @@ fn decode_image_with_fallback(
 fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
     if ext == "jxl"
         && tool_available("djxl")
-        && Command::new("djxl")
+        && hidden_command("djxl")
             .arg(abs_path)
             .arg(out_png)
             .stdout(Stdio::null())
@@ -534,7 +552,7 @@ fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
         return true;
     }
     if tool_available("magick")
-        && Command::new("magick")
+        && hidden_command("magick")
             .arg(abs_path)
             .arg(out_png)
             .stdout(Stdio::null())
@@ -545,7 +563,7 @@ fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
         return true;
     }
     if tool_available("ffmpeg")
-        && Command::new("ffmpeg")
+        && hidden_command("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(abs_path)
             .args(["-frames:v", "1"])
@@ -560,7 +578,7 @@ fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         if tool_available("sips")
-            && Command::new("sips")
+            && hidden_command("sips")
                 .args(["-s", "format", "png"])
                 .arg(abs_path)
                 .args(["--out"])
@@ -639,7 +657,7 @@ pub fn ensure_video_thumbnail(
 
     // Tier 1: ffmpegthumbnailer (fastest, smart seek)
     if tool_available("ffmpegthumbnailer") {
-        let ok_t1 = Command::new("ffmpegthumbnailer")
+        let ok_t1 = hidden_command("ffmpegthumbnailer")
             .arg("-i")
             .arg(abs_path)
             .arg("-o")
@@ -665,7 +683,7 @@ pub fn ensure_video_thumbnail(
             "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
         );
         for seek in ["1", "0"] {
-            let ok = Command::new("ffmpeg")
+            let ok = hidden_command("ffmpeg")
                 .args(["-hide_banner", "-loglevel", "error", "-ss", seek, "-i"])
                 .arg(abs_path)
                 .args(["-frames:v", "1", "-vf", &vf, "-q:v", "4", "-y"])
@@ -691,7 +709,7 @@ pub fn ensure_video_thumbnail(
         let tmp_dir = dir.join(format!("{cache_key}.ql_tmp"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if std::fs::create_dir_all(&tmp_dir).is_ok() {
-            let ok = Command::new("qlmanage")
+            let ok = hidden_command("qlmanage")
                 .args(["-t", "-s", &max_dim.to_string(), "-o"])
                 .arg(&tmp_dir)
                 .arg(abs_path)
@@ -722,7 +740,7 @@ fn probe_video_meta(abs_path: &Path) -> (Option<f32>, Option<(u32, u32)>) {
     if !tool_available("ffprobe") {
         return (None, None);
     }
-    let Ok(out) = Command::new("ffprobe")
+    let Ok(out) = hidden_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -837,7 +855,7 @@ fn spawn_player(path: &Path) -> Option<Child> {
         if !tool_available("afplay") {
             return None;
         }
-        return Command::new("afplay")
+        return hidden_command("afplay")
             .arg(path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -858,7 +876,7 @@ fn spawn_player(path: &Path) -> Option<Child> {
         };
         for &bin in tools {
             if tool_available(bin)
-                && let Ok(c) = Command::new(bin)
+                && let Ok(c) = hidden_command(bin)
                     .arg(path)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -870,7 +888,7 @@ fn spawn_player(path: &Path) -> Option<Child> {
         if !tool_available("ffplay") {
             return None;
         }
-        Command::new("ffplay")
+        hidden_command("ffplay")
             .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
             .arg(path)
             .stdout(Stdio::null())
@@ -881,7 +899,7 @@ fn spawn_player(path: &Path) -> Option<Child> {
     #[cfg(target_os = "windows")]
     {
         if tool_available("ffplay")
-            && let Ok(c) = Command::new("ffplay")
+            && let Ok(c) = hidden_command("ffplay")
                 .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
                 .arg(path)
                 .stdout(Stdio::null())
@@ -897,7 +915,7 @@ fn spawn_player(path: &Path) -> Option<Child> {
             .unwrap_or_default();
         if ext == "wav" {
             let escaped = path.display().to_string().replace('\'', "''");
-            return Command::new("powershell")
+            return hidden_command("powershell")
                 .args([
                     "-NoProfile",
                     "-Command",
