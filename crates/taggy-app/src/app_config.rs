@@ -13,7 +13,16 @@ pub struct RecentWorkspaces {
 
 impl RecentWorkspaces {
     pub fn config_path() -> Option<PathBuf> {
-        ProjectDirs::from("dev", "taggy", "taggy").map(|d| d.config_dir().join("recent.toml"))
+        let dirs = ProjectDirs::from("dev", "taggy", "taggy")?;
+        #[cfg(test)]
+        {
+            // Keep unit tests from polluting the user's real recent-workspace history.
+            return Some(dirs.cache_dir().join("test-recent.toml"));
+        }
+        #[cfg(not(test))]
+        {
+            Some(dirs.config_dir().join("recent.toml"))
+        }
     }
 
     pub fn load() -> Self {
