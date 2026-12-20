@@ -336,6 +336,59 @@ fn reorder_and_nudge_tags_update_sidebar_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn file_entry_tags_follow_tag_library_order(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("song.wav"), b"audio").unwrap();
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+
+    let (alpha, beta, gamma) = app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        let alpha = ws.create_tag(None, "alpha", None).unwrap();
+        let beta = ws.create_tag(None, "beta", None).unwrap();
+        let gamma = ws.create_tag(None, "gamma", None).unwrap();
+        // Attach in beta, gamma, alpha order; the library order will differ
+        // from both the attachment order and the core's alphabetical order.
+        let entry = ws
+            .tag_path("song.wav", taggy_core::EntryKind::File, beta)
+            .unwrap();
+        ws.tag_entry(entry, gamma).unwrap();
+        ws.tag_entry(entry, alpha).unwrap();
+        app.refresh_all(cx);
+        (alpha, beta, gamma)
+    });
+
+    app.update(cx, |app, cx| {
+        // Reorder the library to gamma, beta, alpha.
+        app.reorder_tag(gamma, None, Some(alpha), None, cx);
+        app.reorder_tag(beta, None, Some(alpha), None, cx);
+    });
+
+    app.read_with(cx, |app, _| {
+        let sidebar_names: Vec<_> = app
+            .tag_rows
+            .iter()
+            .filter_map(|row| match row {
+                crate::model::SidebarTagRow::Tag(tag) => Some(tag.name.as_str()),
+                crate::model::SidebarTagRow::Divider { .. } => None,
+            })
+            .collect();
+        assert_eq!(sidebar_names, vec!["gamma", "beta", "alpha"]);
+
+        let item = app
+            .items
+            .iter()
+            .find(|item| item.rel_path == "song.wav")
+            .unwrap();
+        assert_eq!(item.explicit_tags, vec![alpha, beta, gamma]);
+        assert_eq!(
+            app.tags_in_library_order(&item.explicit_tags),
+            vec![gamma, beta, alpha]
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn new_tag_modal_enter_does_not_open_selected_folder(cx: &mut TestAppContext) {
     let dir = tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("drums")).unwrap();

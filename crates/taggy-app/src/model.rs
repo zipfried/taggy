@@ -203,14 +203,7 @@ pub fn shortest_display_tag_path(
     }
 }
 
-/// Flatten tags and flat sibling dividers into virtualizable sidebar rows.
-/// Collapsing a divider hides following sibling tags under the same parent until the next divider.
-pub fn build_sidebar_tag_rows(
-    tags: &[TagRecord],
-    counts: &HashMap<TagId, TagCounts>,
-    expanded_tags: &HashSet<TagId>,
-    collapsed_dividers: &HashSet<TagId>,
-) -> Vec<SidebarTagRow> {
+fn sorted_tag_children(tags: &[TagRecord]) -> HashMap<Option<TagId>, Vec<&TagRecord>> {
     let active_tag_ids: HashSet<TagId> = tags
         .iter()
         .filter(|t| !t.is_divider)
@@ -229,6 +222,45 @@ pub fn build_sidebar_tag_rows(
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
+    children_by_parent
+}
+
+/// Map every non-divider tag to its position in the tag library tree, using
+/// the same sibling order as the sidebar (ignoring expand/collapse state).
+pub fn build_tag_library_order(tags: &[TagRecord]) -> HashMap<TagId, usize> {
+    fn visit(
+        parent_id: Option<TagId>,
+        children_by_parent: &HashMap<Option<TagId>, Vec<&TagRecord>>,
+        order: &mut HashMap<TagId, usize>,
+    ) {
+        let Some(siblings) = children_by_parent.get(&parent_id) else {
+            return;
+        };
+        for tag in siblings {
+            if tag.is_divider {
+                continue;
+            }
+            let pos = order.len();
+            order.insert(tag.id, pos);
+            visit(Some(tag.id), children_by_parent, order);
+        }
+    }
+
+    let children_by_parent = sorted_tag_children(tags);
+    let mut order = HashMap::new();
+    visit(None, &children_by_parent, &mut order);
+    order
+}
+
+/// Flatten tags and flat sibling dividers into virtualizable sidebar rows.
+/// Collapsing a divider hides following sibling tags under the same parent until the next divider.
+pub fn build_sidebar_tag_rows(
+    tags: &[TagRecord],
+    counts: &HashMap<TagId, TagCounts>,
+    expanded_tags: &HashSet<TagId>,
+    collapsed_dividers: &HashSet<TagId>,
+) -> Vec<SidebarTagRow> {
+    let children_by_parent = sorted_tag_children(tags);
 
     fn visit(
         parent_id: Option<TagId>,
@@ -361,5 +393,88 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.0}K", b / KB)
     } else {
         format!("{bytes}B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(
+        id: TagId,
+        parent_id: Option<TagId>,
+        name: &str,
+        sort_order: i64,
+        is_divider: bool,
+    ) -> TagRecord {
+        TagRecord {
+            id,
+            parent_id,
+            is_divider,
+            name: name.to_string(),
+            color: None,
+            sort_order,
+        }
+    }
+
+    #[test]
+    fn library_order_matches_sidebar_preorder() {
+        let parent = TagId::new_v7();
+        let child_late = TagId::new_v7();
+        let child_early = TagId::new_v7();
+        let grandchild = TagId::new_v7();
+        let sibling = TagId::new_v7();
+        let divider = TagId::new_v7();
+        let orphan = TagId::new_v7();
+        let missing_parent = TagId::new_v7();
+        let tags = vec![
+            tag(sibling, None, "sibling", 3000, false),
+            tag(parent, None, "parent", 1000, false),
+            tag(divider, None, "section", 2000, true),
+            tag(child_late, Some(parent), "late", 1000, false),
+            tag(child_early, Some(parent), "early", 0, false),
+            tag(grandchild, Some(child_early), "grandchild", 0, false),
+            tag(orphan, Some(missing_parent), "orphan", 0, false),
+        ];
+
+        let expected = vec![
+            orphan,
+            parent,
+            child_early,
+            grandchild,
+            child_late,
+            sibling,
+        ];
+        let order = build_tag_library_order(&tags);
+        for (pos, tag_id) in expected.iter().enumerate() {
+            assert_eq!(order.get(tag_id), Some(&pos));
+        }
+        assert!(!order.contains_key(&divider));
+
+        let visible_ids = |expanded: &HashSet<TagId>,
+                           collapsed: &HashSet<TagId>|
+         -> Vec<TagId> {
+            build_sidebar_tag_rows(&tags, &HashMap::new(), expanded, collapsed)
+                .into_iter()
+                .filter_map(|row| match row {
+                    SidebarTagRow::Tag(row) => Some(row.tag_id),
+                    SidebarTagRow::Divider { .. } => None,
+                })
+                .collect()
+        };
+
+        let all_expanded: HashSet<TagId> = [parent, child_early].into_iter().collect();
+        assert_eq!(visible_ids(&all_expanded, &HashSet::new()), expected);
+
+        // Collapsing a parent or divider only hides rows; the remaining rows
+        // keep the same relative order as the full library order.
+        let parent_collapsed = visible_ids(&HashSet::new(), &HashSet::new());
+        assert_eq!(parent_collapsed, vec![orphan, parent, sibling]);
+
+        let divider_collapsed: HashSet<TagId> = [divider].into_iter().collect();
+        assert_eq!(
+            visible_ids(&all_expanded, &divider_collapsed),
+            vec![orphan, parent, child_early, grandchild, child_late]
+        );
     }
 }

@@ -223,8 +223,8 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                         };
                         let root_for_drag = root_ref.map(PathBuf::from);
 
-                        let tag_pills: Vec<_> = item
-                            .explicit_tags
+                        let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
+                        let tag_pills: Vec<_> = ordered_tags
                             .iter()
                             .enumerate()
                             .map(|(ti, &tid)| {
@@ -522,8 +522,8 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                             let has_thumb = thumb.is_some();
                             let is_video = PreviewKind::classify(&rel, item.kind == EntryKind::Dir)
                                 == PreviewKind::Video;
-                            let dot_colors: Vec<_> = item
-                                .explicit_tags
+                            let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
+                            let dot_colors: Vec<_> = ordered_tags
                                 .iter()
                                 .take(4)
                                 .enumerate()

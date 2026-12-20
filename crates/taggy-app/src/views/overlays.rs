@@ -69,9 +69,9 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 .and_then(|e| {
                     let eid = e.entry_id?;
                     Some(
-                        e.explicit_tags
-                            .iter()
-                            .map(|&tid| {
+                        app.tags_in_library_order(&e.explicit_tags)
+                            .into_iter()
+                            .map(|tid| {
                                 let full = app.tag_paths.get(&tid).cloned().unwrap_or_default();
                                 (eid, tid, full)
                             })

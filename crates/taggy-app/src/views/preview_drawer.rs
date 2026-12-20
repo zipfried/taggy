@@ -49,10 +49,10 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
             } else {
                 entry.size.map(format_bytes).unwrap_or_default()
             };
-            let explicit_tags: Vec<_> = entry
-                .explicit_tags
-                .iter()
-                .map(|&tid| (tid, tag_paths.get(&tid).cloned().unwrap_or_default()))
+            let explicit_tags: Vec<_> = app
+                .tags_in_library_order(&entry.explicit_tags)
+                .into_iter()
+                .map(|tid| (tid, tag_paths.get(&tid).cloned().unwrap_or_default()))
                 .collect();
 
             el

@@ -23,7 +23,7 @@ use crate::app_config::RecentWorkspaces;
 use crate::model::{
     ContextMenuState, ContextMenuTarget, DirTreeRow, ItemKey, ModalKind, SidebarMode,
     SidebarTagRow, TagFilterChip, ViewMode, build_dir_tree_rows, build_sidebar_tag_rows,
-    build_tag_paths, shortest_display_tag_path,
+    build_tag_library_order, build_tag_paths, shortest_display_tag_path,
 };
 use crate::preview::{
     AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, ensure_video_thumbnail, fnv1a_64,
@@ -94,6 +94,7 @@ pub struct TaggyApp {
     pub collapsed_dividers: HashSet<TagId>,
     pub tags: Vec<TagRecord>,
     pub tag_paths: HashMap<TagId, String>,
+    tag_library_order: HashMap<TagId, usize>,
     pub display_tag_names: HashMap<TagId, String>,
     pub tag_colors: HashMap<TagId, Hsla>,
     pub tag_counts: HashMap<TagId, TagCounts>,
@@ -215,6 +216,7 @@ impl TaggyApp {
             collapsed_dividers: HashSet::new(),
             tags: Vec::new(),
             tag_paths: HashMap::new(),
+            tag_library_order: HashMap::new(),
             display_tag_names: HashMap::new(),
             tag_colors: HashMap::new(),
             tag_counts: HashMap::new(),
@@ -327,6 +329,7 @@ impl TaggyApp {
         self.filter_chips.clear();
         self.special_terms.clear();
         self.display_tag_names.clear();
+        self.tag_library_order.clear();
         self.tag_colors.clear();
         self.active_dir = None;
         self.selected_keys.clear();
@@ -852,6 +855,7 @@ impl TaggyApp {
         };
         self.tags = ws.list_tags();
         self.tag_paths = build_tag_paths(&self.tags);
+        self.tag_library_order = build_tag_library_order(&self.tags);
         self.display_tag_names = self
             .tags
             .iter()
@@ -891,6 +895,19 @@ impl TaggyApp {
             &self.expanded_tags,
             &self.collapsed_dividers,
         );
+    }
+
+    /// Return `tags` ordered like the tag library tree in the sidebar,
+    /// independent of the order in which they were attached to an entry.
+    pub fn tags_in_library_order(&self, tags: &[TagId]) -> Vec<TagId> {
+        let mut ordered = tags.to_vec();
+        ordered.sort_by_key(|tag_id| {
+            self.tag_library_order
+                .get(tag_id)
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        ordered
     }
 
     pub fn rebuild_dir_rows(&mut self) {
