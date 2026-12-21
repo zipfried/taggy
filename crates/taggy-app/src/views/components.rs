@@ -160,11 +160,11 @@ impl RenderOnce for TagPill {
                 el.child(
                     div()
                         .id(remove_id)
+                        .hidden()
+                        .group_hover(group_name, |s| s.flex().items_center())
                         .flex_shrink_0()
                         .cursor_pointer()
                         .text_color(c(TEXT_MUTED))
-                        .opacity(0.0)
-                        .group_hover(group_name, |s| s.opacity(1.0))
                         .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                         .tooltip(text_tooltip("Remove tag"))
                         .child("×")
