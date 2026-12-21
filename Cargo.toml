@@ -5,6 +5,10 @@ members = ["crates/taggy-core", "crates/taggy-app"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/zipfried/taggy"
+readme = "README.md"
+description = "Fast, local-first desktop file and media tagger built with Rust and GPUI"
 
 [profile.release]
 opt-level = 3
