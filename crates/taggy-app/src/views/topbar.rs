@@ -382,18 +382,20 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         .border_b_1()
         .border_color(c(BORDER))
         // Sidebar toggle
-        .child(
-            icon_btn(
-                "btn-sidebar",
-                IconName::PanelLeft,
-                sidebar_visible,
-                false,
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_sidebar(cx);
-                }),
+        .when(has_ws, |el| {
+            el.child(
+                icon_btn(
+                    "btn-sidebar",
+                    IconName::PanelLeft,
+                    sidebar_visible,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_sidebar(cx);
+                    }),
+                )
+                .tooltip(text_tooltip_with_kbd("Toggle sidebar", sidebar_kbd)),
             )
-            .tooltip(text_tooltip_with_kbd("Toggle sidebar", sidebar_kbd)),
-        )
+        })
         // Workspace switcher button
         .child(
             div()
@@ -410,8 +412,12 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .cursor_pointer()
                 .text_xs()
                 .text_color(c(if has_ws { TEXT_PRIMARY } else { TEXT_MUTED }))
-                .hover(|s| s.bg(c(BG_HOVER)))
-                .tooltip(text_tooltip("Switch workspace"))
+                .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                .tooltip(text_tooltip(if has_ws {
+                    "Switch workspace"
+                } else {
+                    "Open or switch workspace"
+                }))
                 .child(
                     Icon::new(IconName::Folder)
                         .with_size(Size::XSmall)
@@ -422,8 +428,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     this.open_workspace_switcher(window, cx);
                 })),
         )
-        // Unified filter bar
-        .child(search_bar)
+        // Unified filter bar (workspace only)
+        .when(has_ws, |el| el.child(search_bar))
+        .when(!has_ws, |el| el.child(div().flex_1()))
         // Right utility icons
         .child(
             div()
@@ -450,46 +457,44 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 this.cycle_sort_order(cx);
                             })),
                     )
-                })
-                .child(
-                    div()
-                        .id("btn-view-mode")
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(c(BG_SURFACE))
-                        .text_color(c(TEXT_SECONDARY))
-                        .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
-                        .tooltip(text_tooltip_with_kbd(view_tooltip, view_kbd))
-                        .child(match view_mode {
-                            ViewMode::List => list_view_glyph().into_any_element(),
-                            ViewMode::Grid => Icon::new(IconName::LayoutDashboard)
-                                .with_size(Size::XSmall)
-                                .into_any_element(),
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_view_mode(cx);
-                        })),
-                )
-                .child(
-                    icon_btn(
-                        "btn-preview",
-                        IconName::Eye,
-                        preview_open,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_preview_drawer(cx);
-                        }),
+                    .child(
+                        div()
+                            .id("btn-view-mode")
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(c(BG_SURFACE))
+                            .text_color(c(TEXT_SECONDARY))
+                            .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                            .tooltip(text_tooltip_with_kbd(view_tooltip, view_kbd))
+                            .child(match view_mode {
+                                ViewMode::List => list_view_glyph().into_any_element(),
+                                ViewMode::Grid => Icon::new(IconName::LayoutDashboard)
+                                    .with_size(Size::XSmall)
+                                    .into_any_element(),
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_view_mode(cx);
+                            })),
                     )
-                    .tooltip(text_tooltip_with_kbd("Toggle preview drawer", "Space")),
-                )
-                .when(has_ws, |el| {
-                    el.child(
+                    .child(
+                        icon_btn(
+                            "btn-preview",
+                            IconName::Eye,
+                            preview_open,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_preview_drawer(cx);
+                            }),
+                        )
+                        .tooltip(text_tooltip_with_kbd("Toggle preview drawer", "Space")),
+                    )
+                    .child(
                         icon_btn(
                             "btn-reconcile",
                             if scanning {
@@ -509,19 +514,19 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                             text_tooltip_with_kbd("Rescan & reconcile workspace", reconcile_kbd)
                         }),
                     )
-                    .child(
-                        icon_btn(
-                            "btn-cmd",
-                            IconName::SquareTerminal,
-                            false,
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_modal(ModalKind::CommandPalette, "", window, cx);
-                            }),
-                        )
-                        .tooltip(text_tooltip_with_kbd("Command palette", cmd_kbd)),
+                })
+                .child(
+                    icon_btn(
+                        "btn-cmd",
+                        IconName::SquareTerminal,
+                        false,
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_modal(ModalKind::CommandPalette, "", window, cx);
+                        }),
                     )
-                }),
+                    .tooltip(text_tooltip_with_kbd("Command palette", cmd_kbd)),
+                ),
         )
 }
 

@@ -531,7 +531,7 @@ impl TaggyApp {
         } else if self.opening_workspace {
             "opening…".into()
         } else {
-            "taggy".into()
+            "Open Workspace…".into()
         }
     }
 

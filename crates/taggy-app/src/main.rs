@@ -37,15 +37,17 @@ impl Render for TaggyApp {
             self.search_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
-        let sidebar_visible = self.sidebar_visible;
-        let preview_open = self.preview.open;
+        let has_ws = self.workspace.is_some();
+        let show_sidebar = has_ws && self.sidebar_visible;
+        let show_preview = has_ws && self.preview.open;
+        let show_statusbar = has_ws || self.status_flash.is_some();
         let vp_w: f32 = window.viewport_size().width.into();
-        let sb_w: f32 = if sidebar_visible {
+        let sb_w: f32 = if show_sidebar {
             self.sidebar_width.into()
         } else {
             0.0
         };
-        let pv_w: f32 = if preview_open {
+        let pv_w: f32 = if show_preview {
             self.preview_width.into()
         } else {
             0.0
@@ -63,7 +65,7 @@ impl Render for TaggyApp {
             .id("root")
             .key_context(actions::GLOBAL_CONTEXT)
             .on_action(cx.listener(|this, _: &actions::FocusSearch, window, cx| {
-                if this.modal != ModalKind::None {
+                if this.modal != ModalKind::None || this.workspace.is_none() {
                     return;
                 }
                 this.search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -246,16 +248,18 @@ impl Render for TaggyApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(sidebar_visible, |el| {
+                    .when(show_sidebar, |el| {
                         el.child(views::sidebar::render_sidebar(self, cx))
                     })
                     .child(views::file_list::render_main_pane(self, cx))
-                    .when(preview_open, |el| {
+                    .when(show_preview, |el| {
                         el.child(views::preview_drawer::render_preview_drawer(self, cx))
                     }),
             )
-            .child(views::statusbar::render_statusbar(self, cx))
-            .when(self.workspace.is_some(), |el| {
+            .when(show_statusbar, |el| {
+                el.child(views::statusbar::render_statusbar(self, cx))
+            })
+            .when(has_ws, |el| {
                 el.child(views::topbar::render_query_syntax_hint(self))
             })
             .when_some(overlay, |el, modal| el.child(modal))
