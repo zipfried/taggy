@@ -534,7 +534,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                 let kind = item.kind;
                                 let eid_opt = item.entry_id;
 
-                                let (icon_name, icon_color) = entry_icon(&rel, kind, is_missing);
+                                let (icon, icon_color) = entry_icon(&rel, kind, is_missing);
 
                                 let drag_items = if is_selected && !this.selected_keys.is_empty() {
                                     this.selected_or_focused_targets()
@@ -680,8 +680,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                         }
                                     }))
                                     .child(
-                                        Icon::new(icon_name)
-                                            .with_size(Size::XSmall)
+                                        icon.with_size(Size::XSmall)
                                             .flex_shrink_0()
                                             .text_color(c(icon_color)),
                                     )
@@ -948,8 +947,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                 let preview_kind =
                                     PreviewKind::classify(&rel, item.kind == EntryKind::Dir);
                                 let is_video = preview_kind == PreviewKind::Video;
-                                let (icon_name, icon_color) =
-                                    entry_icon(&rel, item.kind, is_missing);
+                                let (icon, icon_color) = entry_icon(&rel, item.kind, is_missing);
 
                                 let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
                                 let dot_colors: Vec<_> = ordered_tags
@@ -1120,7 +1118,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                             .items_center()
                                                             .gap_1()
                                                             .child(
-                                                                Icon::new(icon_name.clone())
+                                                                icon.clone()
                                                                     .with_size(Size::Medium)
                                                                     .text_color(c(TEXT_MUTED)),
                                                             )
@@ -1136,8 +1134,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                     !has_thumb && !is_pending && !is_failed,
                                                     |el| {
                                                         el.child(
-                                                            Icon::new(icon_name)
-                                                                .with_size(Size::Large)
+                                                            icon.with_size(Size::Large)
                                                                 .text_color(c(icon_color)),
                                                         )
                                                     },
@@ -1249,23 +1246,25 @@ fn action_btn(
         .on_click(on_click)
 }
 
-fn entry_icon(rel: &str, kind: EntryKind, is_missing: bool) -> (IconName, u32) {
+const IMAGE_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>"#;
+
+fn entry_icon(rel: &str, kind: EntryKind, is_missing: bool) -> (Icon, u32) {
     if is_missing {
-        return (IconName::TriangleAlert, WARNING);
+        return (Icon::new(IconName::TriangleAlert), WARNING);
     }
     match PreviewKind::classify(rel, kind == EntryKind::Dir) {
-        PreviewKind::Dir => (IconName::Folder, ACCENT),
-        PreviewKind::Image => (IconName::Frame, TEXT_MUTED),
-        PreviewKind::Video => (IconName::Play, TEXT_MUTED),
-        PreviewKind::Audio => (IconName::Mic, TEXT_MUTED),
+        PreviewKind::Dir => (Icon::new(IconName::Folder), ACCENT),
+        PreviewKind::Image => (Icon::default().data(IMAGE_ICON_SVG), TEXT_MUTED),
+        PreviewKind::Video => (Icon::new(IconName::Play), TEXT_MUTED),
+        PreviewKind::Audio => (Icon::new(IconName::Mic), TEXT_MUTED),
         PreviewKind::Text => {
             if is_code_like(rel) {
-                (IconName::SquareTerminal, TEXT_MUTED)
+                (Icon::new(IconName::SquareTerminal), TEXT_MUTED)
             } else {
-                (IconName::FileText, TEXT_MUTED)
+                (Icon::new(IconName::FileText), TEXT_MUTED)
             }
         }
-        PreviewKind::Other => (IconName::File, TEXT_MUTED),
+        PreviewKind::Other => (Icon::new(IconName::File), TEXT_MUTED),
     }
 }
 
