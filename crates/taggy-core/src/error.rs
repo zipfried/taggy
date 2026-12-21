@@ -42,6 +42,16 @@ pub enum TaggyError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    #[error(
+        "workspace database schema v{db_version} is newer than this version of Taggy (supports v{app_version}); please upgrade Taggy"
+    )]
+    DatabaseTooNew { db_version: i32, app_version: i32 },
+
+    #[error(
+        "unsupported workspace database schema v{db_version} (this version of Taggy expects v{app_version})"
+    )]
+    UnsupportedDatabaseVersion { db_version: i32, app_version: i32 },
+
     #[error("json error: {0}")]
     Serde(#[from] serde_json::Error),
 

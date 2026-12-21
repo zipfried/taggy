@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::domain::{DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState};
-use crate::error::Result;
+use crate::error::{Result, TaggyError};
 use crate::id::{EntryId, TagId};
 use crate::os_id::OsFileId;
 use crate::workspace::{MediaDimsCache, MediaDimsRow};
@@ -74,21 +74,6 @@ CREATE TABLE IF NOT EXISTS local_recent_tags (
 CREATE INDEX IF NOT EXISTS idx_local_recent_tags_used ON local_recent_tags(last_used_at DESC);
 "#;
 
-const DROP_ALL_TABLES_SQL: &str = r#"
-PRAGMA foreign_keys = OFF;
-DROP TABLE IF EXISTS entries_fts;
-DROP TABLE IF EXISTS entry_tags;
-DROP TABLE IF EXISTS tag_closure;
-DROP TABLE IF EXISTS local_recent_tags;
-DROP TABLE IF EXISTS tags;
-DROP TABLE IF EXISTS tag_groups;
-DROP TABLE IF EXISTS entries;
-DROP TABLE IF EXISTS local_file_ids;
-DROP TABLE IF EXISTS local_media_meta;
-DROP TABLE IF EXISTS sync_cursors;
-PRAGMA foreign_keys = ON;
-"#;
-
 /// Unified local media metadata cache row for both images (dimensions) and videos (dimensions + duration).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MediaMeta {
@@ -128,14 +113,39 @@ fn init_connection(conn: &Connection) -> Result<()> {
          PRAGMA foreign_keys = ON;",
     )?;
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != DB_VERSION {
-        conn.execute_batch(DROP_ALL_TABLES_SQL)?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {DB_VERSION};"))?;
-    } else {
-        conn.execute_batch(SCHEMA_SQL)?;
+    match version.cmp(&DB_VERSION) {
+        std::cmp::Ordering::Equal => {
+            conn.execute_batch(SCHEMA_SQL)?;
+        }
+        std::cmp::Ordering::Greater => {
+            return Err(TaggyError::DatabaseTooNew {
+                db_version: version,
+                app_version: DB_VERSION,
+            });
+        }
+        std::cmp::Ordering::Less => {
+            if version == 0 {
+                conn.execute_batch(SCHEMA_SQL)?;
+                conn.execute_batch(&format!("PRAGMA user_version = {DB_VERSION};"))?;
+            } else {
+                upgrade_schema(conn, version)?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Incremental schema upgrade hook for older database versions (`0 < version < DB_VERSION`).
+/// 0.1.0 is the first authoritative SQLite release (`DB_VERSION = 3`), so no in-place
+/// upgrades are defined yet; unknown older versions fail safely instead of dropping data.
+fn upgrade_schema(_conn: &Connection, from_version: i32) -> Result<()> {
+    match from_version {
+        // Future migrations go here (e.g. `3 => migrate_v3_to_v4(conn)?`).
+        _ => Err(TaggyError::UnsupportedDatabaseVersion {
+            db_version: from_version,
+            app_version: DB_VERSION,
+        }),
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -779,33 +789,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_version_mismatch_wipes_legacy_tables() {
+    fn fresh_database_initializes_to_current_version() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE sync_cursors (device_id TEXT PRIMARY KEY, byte_offset INTEGER);
-             CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT);
-             CREATE TABLE entries (id TEXT PRIMARY KEY, rel_path TEXT);
-             PRAGMA user_version = 2;",
-        )
-        .unwrap();
         init_connection(&conn).unwrap();
 
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, DB_VERSION);
-
-        let sync_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_cursors')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!sync_exists);
         assert!(is_domain_empty(&conn).unwrap());
         assert!(load_local_file_ids(&conn).unwrap().is_empty());
         assert!(load_media_meta_cache(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn newer_database_version_errors_without_dropping_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        let future_version = DB_VERSION + 1;
+        conn.execute_batch(&format!(
+            "CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT);
+             INSERT INTO tags (id, name) VALUES ('t1', 'keep-me');
+             PRAGMA user_version = {future_version};"
+        ))
+        .unwrap();
+
+        let err = init_connection(&conn).unwrap_err();
+        assert!(matches!(
+            err,
+            TaggyError::DatabaseTooNew {
+                db_version,
+                app_version,
+            } if db_version == future_version && app_version == DB_VERSION
+        ));
+
+        let preserved: String = conn
+            .query_row("SELECT name FROM tags WHERE id = 't1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(preserved, "keep-me");
+    }
+
+    #[test]
+    fn older_unrecognized_database_version_errors_without_dropping_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT);
+             INSERT INTO tags (id, name) VALUES ('t1', 'legacy-row');
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+
+        let err = init_connection(&conn).unwrap_err();
+        assert!(matches!(
+            err,
+            TaggyError::UnsupportedDatabaseVersion {
+                db_version: 2,
+                app_version,
+            } if app_version == DB_VERSION
+        ));
+
+        let preserved: String = conn
+            .query_row("SELECT name FROM tags WHERE id = 't1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(preserved, "legacy-row");
     }
 
     #[test]
