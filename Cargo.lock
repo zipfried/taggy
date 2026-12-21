@@ -7468,6 +7468,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "directories",
+ "embed-resource",
  "gpui-kit",
  "image",
  "jxl-oxide",

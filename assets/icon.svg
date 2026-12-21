@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Matte dark charcoal squircle surface (Taggy theme #18191c - #262930) -->
+    <linearGradient id="bg-grad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#31353f"/>
+      <stop offset="35%" stop-color="#23262e"/>
+      <stop offset="100%" stop-color="#16181c"/>
+    </linearGradient>
+
+    <!-- Subtle top-lit rim light -->
+    <linearGradient id="rim-grad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#6a7182" stop-opacity="0.9"/>
+      <stop offset="30%" stop-color="#434856" stop-opacity="0.65"/>
+      <stop offset="75%" stop-color="#2c303a" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#3b404d" stop-opacity="0.7"/>
+    </linearGradient>
+
+    <!-- Back tag: Steel Blue (#5fa8d3 from TAG_PALETTE) -->
+    <linearGradient id="blue-grad" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#7ec3eb"/>
+      <stop offset="50%" stop-color="#5fa8d3"/>
+      <stop offset="100%" stop-color="#4383ac"/>
+    </linearGradient>
+    <linearGradient id="blue-bevel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#b5e2fa" stop-opacity="0.65"/>
+      <stop offset="50%" stop-color="#5fa8d3" stop-opacity="0.0"/>
+      <stop offset="100%" stop-color="#295978" stop-opacity="0.6"/>
+    </linearGradient>
+
+    <!-- Front tag: Warm Amber (#d98a3c from ACCENT) -->
+    <linearGradient id="amber-grad" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#f0ab5a"/>
+      <stop offset="48%" stop-color="#dc8d3e"/>
+      <stop offset="100%" stop-color="#c07126"/>
+    </linearGradient>
+    <linearGradient id="amber-bevel" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#ffe0b2" stop-opacity="0.72"/>
+      <stop offset="48%" stop-color="#dc8d3e" stop-opacity="0.0"/>
+      <stop offset="100%" stop-color="#8f4c12" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <!-- Recessed eyelet ring bevel -->
+    <linearGradient id="hole-bevel" x1="0.2" y1="0.1" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#874913" stop-opacity="0.9"/>
+      <stop offset="55%" stop-color="#b86b24" stop-opacity="0.4"/>
+      <stop offset="100%" stop-color="#ffd59e" stop-opacity="0.65"/>
+    </linearGradient>
+
+    <!-- Elevation shadows -->
+    <filter id="shadow-back" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+    <filter id="shadow-front" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="-6" dy="16" stdDeviation="18" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Reusable classic 45-degree corner hang-tag silhouette -->
+    <!-- Vertices: A(312,262), B(510,262), C(760,512), D(562,710), E(312,460) with smooth rounded corners -->
+    <path id="tag-shape"
+          d="M 358,262
+             L 486,262
+             Q 514,262 534,282
+             L 736,484
+             Q 764,512 736,540
+             L 590,686
+             Q 562,714 534,686
+             L 332,484
+             Q 312,464 312,436
+             L 312,308
+             Q 312,262 358,262 Z"/>
+
+    <!-- Clip paths for crisp inner bevel strokes -->
+    <clipPath id="tag-clip">
+      <use href="#tag-shape"/>
+    </clipPath>
+
+    <!-- Eyelet cutout mask for the front tag -->
+    <mask id="front-hole-mask">
+      <rect x="0" y="0" width="1024" height="1024" fill="white"/>
+      <circle cx="404" cy="354" r="42" fill="black"/>
+    </mask>
+  </defs>
+
+  <!-- Squircle App Icon Base (transparent corners outside) -->
+  <rect x="48" y="48" width="928" height="928" rx="212" fill="url(#bg-grad)"/>
+  <!-- Subtle top ambient sheen -->
+  <ellipse cx="512" cy="180" rx="340" ry="120" fill="#ffffff" opacity="0.035"/>
+  <!-- Crisp rim border -->
+  <rect x="52" y="52" width="920" height="920" rx="208" fill="none" stroke="url(#rim-grad)" stroke-width="8"/>
+
+  <!-- Back Secondary Tag (Steel Blue, fanned out counter-clockwise around top-left pivot) -->
+  <g transform="translate(8, 22) rotate(17 312 262) scale(0.95 0.95)" filter="url(#shadow-back)">
+    <g transform="translate(18, 18)">
+      <use href="#tag-shape" fill="url(#blue-grad)"/>
+      <use href="#tag-shape" fill="none" stroke="url(#blue-bevel)" stroke-width="14" clip-path="url(#tag-clip)"/>
+    </g>
+  </g>
+
+  <!-- Front Primary Tag (Warm Amber with recessed circular eyelet) -->
+  <g transform="translate(12, 8)" filter="url(#shadow-front)">
+    <g mask="url(#front-hole-mask)">
+      <use href="#tag-shape" fill="url(#amber-grad)"/>
+      <use href="#tag-shape" fill="none" stroke="url(#amber-bevel)" stroke-width="16" clip-path="url(#tag-clip)"/>
+    </g>
+    <!-- Crisp inner recessed ring around the eyelet hole -->
+    <circle cx="404" cy="354" r="44.5" fill="none" stroke="url(#hole-bevel)" stroke-width="6"/>
+  </g>
+</svg>

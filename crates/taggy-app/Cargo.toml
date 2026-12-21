@@ -20,3 +20,6 @@ trash = "5"
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", features = ["test-support"] }
 tempfile = "3"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
