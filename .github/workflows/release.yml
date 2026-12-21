@@ -178,7 +178,7 @@ jobs:
           hdiutil create -volname "Taggy" -srcfolder dist/dmg-stage -ov -format UDZO "dist/${NAME}.dmg"
 
       - name: Upload release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -196,7 +196,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -229,7 +229,7 @@ jobs:
           fi
 
       - name: Create Draft GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           prerelease: ${{ steps.notes.outputs.prerelease == 'true' }}
