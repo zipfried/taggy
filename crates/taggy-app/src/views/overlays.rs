@@ -12,7 +12,7 @@ use crate::state::{QuickJumpItem, QuickTagCandidate, TaggyApp};
 use crate::theme::{
     ACCENT, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER, BG_SELECTED, BG_SURFACE,
     BORDER, BORDER_STRONG, DANGER, OVERLAY_SCRIM, TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARNING, c, tag_color_for,
+    TEXT_SECONDARY, WARNING, c, parse_hex_color, tag_color_for,
 };
 use crate::views::components::{kbd_badge, menu_separator, tag_pill};
 
@@ -201,17 +201,25 @@ pub fn render_overlay(
         }
         ModalKind::RecolorTag(tid) => {
             let ctx_badge = app.tag_paths.get(tid).cloned();
-            (
-                360.0,
-                "Tag Color".to_string(),
-                ctx_badge,
-                div()
-                    .text_xs()
-                    .text_color(c(ACCENT))
-                    .child("#")
-                    .into_any_element(),
-                true,
-            )
+            let preview_color = if !trimmed.is_empty() {
+                parse_hex_color(&trimmed)
+            } else {
+                app.tags
+                    .iter()
+                    .find(|t| t.id == *tid)
+                    .and_then(|t| t.color.as_deref())
+                    .and_then(parse_hex_color)
+            };
+            let swatch = div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .flex_shrink_0()
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(c(BORDER_STRONG))
+                .bg(preview_color.unwrap_or_else(|| c(BG_ELEVATED)))
+                .into_any_element();
+            (360.0, "Tag Color".to_string(), ctx_badge, swatch, true)
         }
         ModalKind::MergeTag(tid) => {
             let src_name = app
