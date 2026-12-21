@@ -30,6 +30,8 @@ pub struct VerifyReport {
     pub stale_hashes: Vec<(EntryId, EntryKind, String)>,
     pub restored_present: usize,
     pub case_updated: usize,
+    /// Managed entries whose `size` or `mtime_ms` changed and was persisted to the oplog.
+    pub metadata_updated: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +98,7 @@ pub fn compute_entry_fingerprints(
 pub struct MissingReconcileInput {
     missing: Vec<DbEntry>,
     present_paths: HashSet<String>,
+    config: WorkspaceConfig,
 }
 
 impl MissingReconcileInput {
@@ -274,6 +277,8 @@ impl Workspace {
             )]
             let mut effective_rel = db.rel_path.clone();
 
+            let mut rel_or_status_changed = false;
+
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if let Ok(canon) = abs.canonicalize()
                 && let Ok(disk_rel) = normalize_rel_path(&self.root, &canon)
@@ -281,28 +286,34 @@ impl Workspace {
                 && disk_rel.eq_ignore_ascii_case(&db.rel_path)
             {
                 let _ = rename_media_meta(&self.conn, &db.rel_path, &disk_rel);
-                ops.push(self.make_op(OpKind::MoveEntry {
-                    entry_id: db.id,
-                    rel_path: disk_rel.clone(),
-                }));
                 effective_rel = disk_rel;
+                rel_or_status_changed = true;
                 report.case_updated += 1;
             }
 
             if db.status == EntryStatus::Missing {
-                ops.push(self.make_op(OpKind::MoveEntry {
-                    entry_id: db.id,
-                    rel_path: effective_rel.clone(),
-                }));
+                rel_or_status_changed = true;
                 report.restored_present += 1;
             }
 
             let changed = db.size != size || db.mtime_ms != mtime_ms;
-            if changed
-                && let Some(entry_state) = self.state.entries.get_mut(&db.id)
-            {
-                entry_state.size = size;
-                entry_state.mtime_ms = mtime_ms;
+            if changed {
+                ops.push(self.make_op(OpKind::UpsertEntry {
+                    entry_id: db.id,
+                    entry_kind: db.kind,
+                    rel_path: effective_rel.clone(),
+                    size,
+                    mtime_ms,
+                    quick_hash: None,
+                    content_hash: None,
+                    dir_sig: None,
+                }));
+                report.metadata_updated += 1;
+            } else if rel_or_status_changed {
+                ops.push(self.make_op(OpKind::MoveEntry {
+                    entry_id: db.id,
+                    rel_path: effective_rel.clone(),
+                }));
             }
 
             if let Some(ref f) = fid
@@ -361,7 +372,38 @@ impl Workspace {
         Ok(updated)
     }
 
+    /// Prepare a snapshot of missing managed entries by reusing the missing IDs
+    /// returned by `verify_managed`, avoiding a second full `symlink_metadata` pass.
+    pub fn prepare_reconcile_missing_from_verify(
+        &self,
+        verify: &VerifyReport,
+        include_known_missing: bool,
+    ) -> Result<MissingReconcileInput> {
+        let managed = load_managed_entries(self)?;
+        let newly_missing: HashSet<EntryId> = verify.newly_missing_ids.iter().copied().collect();
+        let known_missing: HashSet<EntryId> = verify.known_missing_ids.iter().copied().collect();
+        let mut present_paths: HashSet<String> = HashSet::new();
+        let mut missing: Vec<DbEntry> = Vec::new();
+
+        for m in managed {
+            let is_newly_missing = newly_missing.contains(&m.id);
+            let is_known_missing = known_missing.contains(&m.id);
+            if is_newly_missing || (include_known_missing && is_known_missing) {
+                missing.push(m);
+            } else if !is_known_missing && m.status == EntryStatus::Present {
+                present_paths.insert(m.rel_path);
+            }
+        }
+
+        Ok(MissingReconcileInput {
+            missing,
+            present_paths,
+            config: self.config.clone(),
+        })
+    }
+
     /// Prepare a snapshot of missing managed entries for off-thread L2/L3 planning.
+    /// Prefer `prepare_reconcile_missing_from_verify` when a fresh `VerifyReport` is available.
     pub fn prepare_reconcile_missing(
         &self,
         include_known_missing: bool,
@@ -389,6 +431,7 @@ impl Workspace {
         Ok(MissingReconcileInput {
             missing,
             present_paths,
+            config: self.config.clone(),
         })
     }
 
@@ -470,7 +513,13 @@ impl Workspace {
             });
         }
         let scanned = scan_workspace_parallel(&self.root, &self.config, &AtomicBool::new(false));
-        let mut rep = self.reconcile_missing_with_scan(&scanned)?;
+        let input = self.prepare_reconcile_missing_from_verify(&vr, true)?;
+        let mut rep = if input.is_empty() {
+            ReconcileReport::default()
+        } else {
+            let plan = plan_reconcile_missing(&self.root, &input, &scanned);
+            self.apply_reconcile_plan(plan)?
+        };
         rep.synced_oplogs = vr.synced_oplogs;
         rep.refreshed_hashes = refreshed_hashes;
         Ok(rep)
@@ -712,8 +761,13 @@ pub fn plan_reconcile_missing(
     // Pass 3: L3 content/structure fingerprint matching.
     let mut l3_moves: Vec<(DbEntry, usize)> = Vec::new();
     if !remaining_missing.is_empty() && !remaining_scan.is_empty() {
-        let (file_matches, dir_matches) =
-            match_l3(root, &remaining_missing, scanned, &remaining_scan);
+        let (file_matches, dir_matches) = match_l3(
+            root,
+            &input.config,
+            &remaining_missing,
+            scanned,
+            &remaining_scan,
+        );
         let mut l3_ids: HashSet<EntryId> = HashSet::new();
         for (db, si) in file_matches.into_iter().chain(dir_matches) {
             matched_scan.insert(si);
@@ -767,6 +821,7 @@ type MatchPair = (DbEntry, usize);
 
 fn match_l3(
     root: &Path,
+    config: &WorkspaceConfig,
     missing: &[DbEntry],
     scanned: &[ScannedItem],
     unmatched_scan: &[usize],
@@ -851,14 +906,13 @@ fn match_l3(
         .any(|m| m.kind == EntryKind::Dir && m.dir_sig.is_some());
     let mut dir_matches: Vec<MatchPair> = Vec::new();
     if has_missing_dirs {
-        let cfg = WorkspaceConfig::default();
         let new_dirs: Vec<(usize, DirSignature)> = unmatched_scan
             .par_iter()
             .copied()
             .filter(|&si| scanned[si].kind == EntryKind::Dir && !used_scan.contains(&si))
             .filter_map(|si| {
                 let abs = join_rel_path(root, &scanned[si].rel_path);
-                DirSignature::from_dir(&abs, &cfg).ok().map(|s| (si, s))
+                DirSignature::from_dir(&abs, config).ok().map(|s| (si, s))
             })
             .collect();
 
@@ -1170,5 +1224,107 @@ mod tests {
         let v2 = ws.verify_managed().unwrap();
         assert!(v2.newly_missing_ids.is_empty());
         assert_eq!(v2.known_missing_ids, vec![e]);
+    }
+
+    #[test]
+    fn l3_dir_match_respects_custom_ignore_patterns() {
+        let dir = tempdir().unwrap();
+        let d = dir.path().join("album");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("track.wav"), b"music").unwrap();
+        std::fs::write(d.join("temp.scratch"), b"ignored-1").unwrap();
+
+        // Initialize workspace with custom ignore pattern "*.scratch".
+        crate::workspace_fs::init_workspace(dir.path()).unwrap();
+        let cfg_path = crate::workspace_fs::config_path(dir.path());
+        let mut cfg = WorkspaceConfig::load(&cfg_path).unwrap();
+        cfg.ignore_patterns.push("*.scratch".into());
+        cfg.save(&cfg_path).unwrap();
+
+        let mut ws = Workspace::open(dir.path()).unwrap();
+        let tag = ws.ensure_tag_path("music").unwrap();
+        let ed = ws.tag_path("album", EntryKind::Dir, tag).unwrap();
+
+        // Copy + delete with different custom-ignored files in the destination dir.
+        // Without respecting custom ignore_patterns, Jaccard similarity drops below 0.8
+        // (1 shared / 4 total = 0.25) and L3 fails to match.
+        let d_new = dir.path().join("album_moved");
+        std::fs::create_dir_all(&d_new).unwrap();
+        std::fs::copy(d.join("track.wav"), d_new.join("track.wav")).unwrap();
+        std::fs::write(d_new.join("noise_a.scratch"), b"ignored-a").unwrap();
+        std::fs::write(d_new.join("noise_b.scratch"), b"ignored-b").unwrap();
+        std::fs::write(d_new.join("noise_c.scratch"), b"ignored-c").unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l3, 1);
+        assert_eq!(ws.missing_count(), 0);
+        assert_eq!(ws.entry_explicit_tags(ed), vec![tag]);
+    }
+
+    #[test]
+    fn verify_managed_persists_size_and_mtime_across_replay_oplogs() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("clip.wav");
+        std::fs::write(&f, b"short").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t = ws.ensure_tag_path("sfx").unwrap();
+        let e = ws.tag_path("clip.wav", EntryKind::File, t).unwrap();
+        let old_size = ws.state().entries.get(&e).unwrap().size;
+        assert_eq!(old_size, Some(5));
+
+        std::fs::write(&f, b"much longer updated audio content").unwrap();
+        let expected_size = std::fs::metadata(&f).unwrap().len();
+
+        let vr = ws.verify_managed().unwrap();
+        assert_eq!(vr.metadata_updated, 1);
+        assert_eq!(vr.stale_hashes.len(), 1);
+
+        // Must survive replay_oplogs even without apply_computed_fingerprints.
+        ws.replay_oplogs().unwrap();
+        let entry = ws.state().entries.get(&e).unwrap();
+        assert_eq!(entry.size, Some(expected_size));
+        assert_eq!(ws.entry_explicit_tags(e), vec![t]);
+    }
+
+    #[test]
+    fn prepare_reconcile_missing_from_verify_reuses_verify_ids() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.wav"), b"keep").unwrap();
+        std::fs::write(dir.path().join("gone.wav"), b"gone").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t = ws.ensure_tag_path("sfx").unwrap();
+        ws.tag_path("keep.wav", EntryKind::File, t).unwrap();
+        let e_gone = ws.tag_path("gone.wav", EntryKind::File, t).unwrap();
+
+        std::fs::remove_file(dir.path().join("gone.wav")).unwrap();
+        let vr = ws.verify_managed().unwrap();
+        assert_eq!(vr.newly_missing_ids, vec![e_gone]);
+
+        let input = ws.prepare_reconcile_missing_from_verify(&vr, false).unwrap();
+        assert!(!input.is_empty());
+        assert_eq!(input.missing.len(), 1);
+        assert_eq!(input.missing[0].id, e_gone);
+        assert!(input.present_paths.contains("keep.wav"));
+        assert!(!input.present_paths.contains("gone.wav"));
+
+        // After marking missing, include_known_missing=false yields empty input.
+        ws.reconcile().unwrap();
+        let vr2 = ws.verify_managed().unwrap();
+        assert!(vr2.newly_missing_ids.is_empty());
+        assert_eq!(vr2.known_missing_ids, vec![e_gone]);
+
+        let input_skip = ws
+            .prepare_reconcile_missing_from_verify(&vr2, false)
+            .unwrap();
+        assert!(input_skip.is_empty());
+
+        let input_incl = ws
+            .prepare_reconcile_missing_from_verify(&vr2, true)
+            .unwrap();
+        assert_eq!(input_incl.missing.len(), 1);
+        assert_eq!(input_incl.missing[0].id, e_gone);
     }
 }

@@ -5,6 +5,8 @@ mod app_config;
 mod model;
 mod preview;
 mod state;
+mod state_index;
+mod state_modals;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -12,9 +14,9 @@ mod views;
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
-    AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    Styled, TaskExt, Window, WindowBounds, WindowOptions, bounds, div, point,
-    prelude::FluentBuilder, px, size,
+    AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
+    ParentElement, Render, Styled, TaskExt, Window, WindowBounds, WindowOptions, bounds, div,
+    point, prelude::FluentBuilder, px, size,
 };
 use model::ModalKind;
 use state::TaggyApp;
@@ -73,28 +75,19 @@ impl Render for TaggyApp {
                 if this.modal != ModalKind::None {
                     return;
                 }
-                this.sidebar_visible = !this.sidebar_visible;
-                cx.notify();
+                this.toggle_sidebar(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleSidebarMode, _, cx| {
                 if this.modal != ModalKind::None {
                     return;
                 }
-                this.sidebar_mode = match this.sidebar_mode {
-                    model::SidebarMode::Tags => model::SidebarMode::Dirs,
-                    model::SidebarMode::Dirs => model::SidebarMode::Tags,
-                };
-                cx.notify();
+                this.toggle_sidebar_mode(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleViewMode, _, cx| {
                 if this.modal != ModalKind::None {
                     return;
                 }
-                this.view_mode = match this.view_mode {
-                    model::ViewMode::List => model::ViewMode::Grid,
-                    model::ViewMode::Grid => model::ViewMode::List,
-                };
-                cx.notify();
+                this.toggle_view_mode(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::NewFolder, window, cx| {
                 if this.modal != ModalKind::None {
@@ -121,6 +114,23 @@ impl Render for TaggyApp {
             .on_action(cx.listener(|this, _: &actions::CloseModal, window, cx| {
                 this.close_modal(window, cx);
             }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.active_resize.is_some() {
+                    this.update_resize(ev.position.x.into(), cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_resize(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_resize(cx);
+                }),
+            )
             .relative()
             .flex()
             .flex_col()
@@ -144,6 +154,24 @@ impl Render for TaggyApp {
                     }))
                     .on_action(cx.listener(|this, _: &actions::MoveDown, _, cx| {
                         this.move_vertical(1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::ExtendUp, _, cx| {
+                        this.extend_vertical(-1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::ExtendDown, _, cx| {
+                        this.extend_vertical(1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::MoveHome, _, cx| {
+                        this.move_to_edge(false, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::MoveEnd, _, cx| {
+                        this.move_to_edge(true, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::MovePageUp, _, cx| {
+                        this.move_page(-1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::MovePageDown, _, cx| {
+                        this.move_page(1, cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::MoveLeft, _, cx| {
                         this.move_horizontal(-1, cx);
@@ -169,7 +197,7 @@ impl Render for TaggyApp {
                         }
                     }))
                     .on_action(cx.listener(|this, _: &actions::TogglePreview, _, cx| {
-                        this.toggle_preview_drawer(cx);
+                        this.handle_space_key(cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::RenameSelected, window, cx| {
                         if let Some(item) = this.focused_item() {
@@ -217,10 +245,15 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             actions::bind_keys(cx);
+            let prefs = app_config::UiPrefs::load();
+            let w = prefs.window_w.unwrap_or(1200.0).clamp(640.0, 4096.0);
+            let h = prefs.window_h.unwrap_or(760.0).clamp(420.0, 2160.0);
+            let x = prefs.window_x.unwrap_or(120.0).clamp(-200.0, 4096.0);
+            let y = prefs.window_y.unwrap_or(80.0).clamp(-100.0, 2160.0);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds(
-                    point(px(120.0), px(80.0)),
-                    size(px(1200.0), px(760.0)),
+                    point(px(x), px(y)),
+                    size(px(w), px(h)),
                 ))),
                 ..Default::default()
             };

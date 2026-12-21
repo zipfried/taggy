@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, Once, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use image::GenericImageView;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -22,6 +22,9 @@ const THUMB_MAX_DIM: u32 = 256;
 const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const PREVIEW_IMAGE_MAX_DIM: u32 = 1024;
 const PREVIEW_VIDEO_MAX_DIM: u32 = 640;
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_THUMBS_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_THUMBS_MAX_FILES: usize = 2_000;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -38,6 +41,121 @@ fn hidden_command(program: impl AsRef<OsStr>) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+/// Run an external command with a wall-clock timeout, killing and reaping it if it hangs.
+/// Captures stdout and stderr like `Command::output()` while avoiding pipe deadlocks.
+pub fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Lazily evict the oldest cached thumbnails (by modification time) until the cache directory
+/// fits within both `max_bytes` and `max_files`. Safe to call from a background thread.
+pub fn evict_thumbs_cache_if_needed(thumbs_dir: &Path, max_bytes: u64, max_files: usize) {
+    let Ok(read_dir) = std::fs::read_dir(thumbs_dir) else {
+        return;
+    };
+
+    struct EntryInfo {
+        path: PathBuf,
+        size: u64,
+        mtime: SystemTime,
+    }
+
+    let mut entries: Vec<EntryInfo> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in read_dir.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.contains(".tmp.") || name.contains(".cli_dec.") {
+            continue;
+        }
+        let size = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(size);
+        entries.push(EntryInfo { path, size, mtime });
+    }
+
+    let mut file_count = entries.len();
+    if total_bytes <= max_bytes && file_count <= max_files {
+        return;
+    }
+
+    entries.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+
+    for entry in entries {
+        if total_bytes <= max_bytes && file_count <= max_files {
+            break;
+        }
+        if std::fs::remove_file(&entry.path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(entry.size);
+            file_count = file_count.saturating_sub(1);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,11 +386,12 @@ pub fn probe_image_dimensions(abs_path: &Path) -> Option<(u32, u32)> {
             return Some(dims);
         }
         if tool_available("magick")
-            && let Ok(out) = hidden_command("magick")
-            .args(["identify", "-format", "%w %h"])
-            .arg(abs_path)
-            .stderr(Stdio::null())
-            .output()
+            && let Some(out) = run_command_with_timeout(
+                hidden_command("magick")
+                    .args(["identify", "-format", "%w %h"])
+                    .arg(abs_path),
+                SUBPROCESS_TIMEOUT,
+            )
             && out.status.success()
         {
             let txt = String::from_utf8_lossy(&out.stdout);
@@ -544,52 +663,48 @@ fn decode_image_with_fallback(
 fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
     if ext == "jxl"
         && tool_available("djxl")
-        && hidden_command("djxl")
-            .arg(abs_path)
-            .arg(out_png)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        && run_command_with_timeout(
+            hidden_command("djxl").arg(abs_path).arg(out_png),
+            SUBPROCESS_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success())
     {
         return true;
     }
     if tool_available("magick")
-        && hidden_command("magick")
-            .arg(abs_path)
-            .arg(out_png)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        && run_command_with_timeout(
+            hidden_command("magick").arg(abs_path).arg(out_png),
+            SUBPROCESS_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success())
     {
         return true;
     }
     if tool_available("ffmpeg")
-        && hidden_command("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-            .arg(abs_path)
-            .args(["-frames:v", "1"])
-            .arg(out_png)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        && run_command_with_timeout(
+            hidden_command("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(abs_path)
+                .args(["-frames:v", "1"])
+                .arg(out_png),
+            SUBPROCESS_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success())
     {
         return true;
     }
     #[cfg(target_os = "macos")]
     {
         if tool_available("sips")
-            && hidden_command("sips")
-                .args(["-s", "format", "png"])
-                .arg(abs_path)
-                .args(["--out"])
-                .arg(out_png)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            && run_command_with_timeout(
+                hidden_command("sips")
+                    .args(["-s", "format", "png"])
+                    .arg(abs_path)
+                    .args(["--out"])
+                    .arg(out_png),
+                SUBPROCESS_TIMEOUT,
+            )
+            .is_some_and(|o| o.status.success())
         {
             return true;
         }
@@ -660,16 +775,16 @@ pub fn ensure_video_thumbnail(
 
     // Tier 1: ffmpegthumbnailer (fastest, smart seek)
     if tool_available("ffmpegthumbnailer") {
-        let ok_t1 = hidden_command("ffmpegthumbnailer")
-            .arg("-i")
-            .arg(abs_path)
-            .arg("-o")
-            .arg(&tmp_jpg)
-            .args(["-s", &max_dim.to_string(), "-q", "8"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let ok_t1 = run_command_with_timeout(
+            hidden_command("ffmpegthumbnailer")
+                .arg("-i")
+                .arg(abs_path)
+                .arg("-o")
+                .arg(&tmp_jpg)
+                .args(["-s", &max_dim.to_string(), "-q", "8"]),
+            SUBPROCESS_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success());
         if ok_t1
             && tmp_jpg
                 .metadata()
@@ -686,15 +801,15 @@ pub fn ensure_video_thumbnail(
             "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
         );
         for seek in ["1", "0"] {
-            let ok = hidden_command("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-ss", seek, "-i"])
-                .arg(abs_path)
-                .args(["-frames:v", "1", "-vf", &vf, "-q:v", "4", "-y"])
-                .arg(&tmp_jpg)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            let ok = run_command_with_timeout(
+                hidden_command("ffmpeg")
+                    .args(["-hide_banner", "-loglevel", "error", "-ss", seek, "-i"])
+                    .arg(abs_path)
+                    .args(["-frames:v", "1", "-vf", &vf, "-q:v", "4", "-y"])
+                    .arg(&tmp_jpg),
+                SUBPROCESS_TIMEOUT,
+            )
+            .is_some_and(|o| o.status.success());
             if ok
                 && tmp_jpg
                     .metadata()
@@ -712,14 +827,14 @@ pub fn ensure_video_thumbnail(
         let tmp_dir = dir.join(format!("{cache_key}.ql_tmp"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if std::fs::create_dir_all(&tmp_dir).is_ok() {
-            let ok = hidden_command("qlmanage")
-                .args(["-t", "-s", &max_dim.to_string(), "-o"])
-                .arg(&tmp_dir)
-                .arg(abs_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            let ok = run_command_with_timeout(
+                hidden_command("qlmanage")
+                    .args(["-t", "-s", &max_dim.to_string(), "-o"])
+                    .arg(&tmp_dir)
+                    .arg(abs_path),
+                SUBPROCESS_TIMEOUT,
+            )
+            .is_some_and(|o| o.status.success());
             if ok
                 && let Ok(rd) = std::fs::read_dir(&tmp_dir)
                 && let Some(generated) = rd
@@ -822,23 +937,21 @@ fn probe_video_meta(abs_path: &Path) -> Option<VideoMeta> {
     if !tool_available("ffprobe") {
         return None;
     }
-    let Ok(out) = hidden_command("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height:format=duration",
-            "-of",
-            "default=noprint_wrappers=1",
-        ])
-        .arg(abs_path)
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return None;
-    };
+    let out = run_command_with_timeout(
+        hidden_command("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height:format=duration",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(abs_path),
+        SUBPROCESS_TIMEOUT,
+    )?;
     if !out.status.success() {
         return None;
     }
@@ -876,16 +989,60 @@ pub fn format_duration(secs: f32) -> String {
 pub struct AudioPlayer {
     stop_tx: Option<mpsc::Sender<()>>,
     playing_path: Option<PathBuf>,
+    started_at: Option<Instant>,
+    start_offset_ms: u64,
+    duration_ms: Option<u64>,
 }
 
 impl AudioPlayer {
     pub fn play(&mut self, path: &Path) -> Option<async_channel::Receiver<()>> {
+        self.play_internal(path, 0, None)
+    }
+
+    pub fn play_with_duration(
+        &mut self,
+        path: &Path,
+        duration_ms: Option<u64>,
+    ) -> Option<async_channel::Receiver<()>> {
+        self.play_internal(path, 0, duration_ms)
+    }
+
+    pub fn set_duration_ms(&mut self, duration_ms: Option<u64>) {
+        self.duration_ms = duration_ms;
+    }
+
+    pub fn can_seek(&self) -> bool {
+        tool_available("ffplay")
+    }
+
+    pub fn seek_to(&mut self, path: &Path, offset_ms: u64) -> Option<async_channel::Receiver<()>> {
+        if offset_ms > 0 && !tool_available("ffplay") {
+            return None;
+        }
+        let duration_ms = if self.playing_path.as_deref() == Some(path) {
+            self.duration_ms
+        } else {
+            None
+        };
+        let clamped_offset = duration_ms.map_or(offset_ms, |d| offset_ms.min(d));
+        self.play_internal(path, clamped_offset, duration_ms)
+    }
+
+    fn play_internal(
+        &mut self,
+        path: &Path,
+        offset_ms: u64,
+        duration_ms: Option<u64>,
+    ) -> Option<async_channel::Receiver<()>> {
         self.stop();
-        let mut child = spawn_player(path)?;
+        let mut child = spawn_player_from(path, offset_ms)?;
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = async_channel::bounded::<()>(1);
         self.stop_tx = Some(stop_tx);
         self.playing_path = Some(path.to_path_buf());
+        self.started_at = Some(Instant::now());
+        self.start_offset_ms = offset_ms;
+        self.duration_ms = duration_ms;
 
         std::thread::spawn(move || {
             loop {
@@ -908,17 +1065,41 @@ impl AudioPlayer {
         Some(done_rx)
     }
 
+    pub fn position_ms(&self) -> Option<u64> {
+        if self.stop_tx.is_none() {
+            return None;
+        }
+        let elapsed = self.started_at?.elapsed().as_millis() as u64;
+        let pos = self.start_offset_ms.saturating_add(elapsed);
+        Some(match self.duration_ms {
+            Some(dur) => pos.min(dur),
+            None => pos,
+        })
+    }
+
+    pub fn progress(&self) -> Option<f32> {
+        let dur = self.duration_ms.filter(|&d| d > 0)?;
+        let pos = self.position_ms()?;
+        Some((pos as f32 / dur as f32).clamp(0.0, 1.0))
+    }
+
     pub fn stop(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
         self.playing_path = None;
+        self.started_at = None;
+        self.start_offset_ms = 0;
+        self.duration_ms = None;
     }
 
     pub fn clear_finished(&mut self, path: &Path) {
         if self.playing_path.as_deref() == Some(path) {
             self.stop_tx = None;
             self.playing_path = None;
+            self.started_at = None;
+            self.start_offset_ms = 0;
+            self.duration_ms = None;
         }
     }
 
@@ -931,6 +1112,23 @@ impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn spawn_player_from(path: &Path, offset_ms: u64) -> Option<Child> {
+    if offset_ms == 0 {
+        return spawn_player(path);
+    }
+    if !tool_available("ffplay") {
+        return None;
+    }
+    let ss = format!("{:.3}", offset_ms as f64 / 1000.0);
+    hidden_command("ffplay")
+        .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", &ss])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
 }
 
 fn spawn_player(path: &Path) -> Option<Child> {
@@ -1237,5 +1435,113 @@ mod tests {
             }
             _ => panic!("expected audio preview"),
         }
+    }
+
+    #[test]
+    fn run_command_with_timeout_captures_output() {
+        #[cfg(windows)]
+        let mut cmd = hidden_command("cmd");
+        #[cfg(windows)]
+        cmd.args(["/C", "echo", "hello"]);
+        #[cfg(not(windows))]
+        let mut cmd = hidden_command("sh");
+        #[cfg(not(windows))]
+        cmd.args(["-c", "echo hello"]);
+
+        let out = run_command_with_timeout(&mut cmd, Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("hello"), "unexpected stdout: {stdout:?}");
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_slow_process() {
+        #[cfg(windows)]
+        let mut cmd = hidden_command("powershell");
+        #[cfg(windows)]
+        cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+        #[cfg(not(windows))]
+        let mut cmd = hidden_command("sh");
+        #[cfg(not(windows))]
+        cmd.args(["-c", "sleep 10"]);
+
+        let started = Instant::now();
+        let out = run_command_with_timeout(&mut cmd, Duration::from_millis(200));
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn evict_thumbs_cache_evicts_oldest_by_mtime() {
+        let dir = tempdir().unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let write_with_age = |name: &str, size: usize, secs_offset: u64| {
+            let p = dir.path().join(name);
+            let f = File::create(&p).unwrap();
+            f.set_len(size as u64).unwrap();
+            f.set_modified(base + Duration::from_secs(secs_offset))
+                .unwrap();
+            p
+        };
+
+        let old = write_with_age("old.png", 10, 1);
+        let mid = write_with_age("mid.png", 10, 2);
+        let new = write_with_age("new.png", 10, 3);
+        let tmp = write_with_age("wip.tmp.png", 100, 0);
+
+        // Under limits: nothing deleted.
+        evict_thumbs_cache_if_needed(dir.path(), 30, 3);
+        assert!(old.exists() && mid.exists() && new.exists() && tmp.exists());
+
+        // Over max_files: oldest regular file evicted, active temp file ignored.
+        evict_thumbs_cache_if_needed(dir.path(), 100, 2);
+        assert!(!old.exists());
+        assert!(mid.exists());
+        assert!(new.exists());
+        assert!(tmp.exists());
+
+        // Over max_bytes: next oldest evicted.
+        evict_thumbs_cache_if_needed(dir.path(), 10, 10);
+        assert!(!mid.exists());
+        assert!(new.exists());
+        assert!(tmp.exists());
+
+        // Missing directory: safe no-op.
+        evict_thumbs_cache_if_needed(&dir.path().join("does-not-exist"), 10, 1);
+    }
+
+    #[test]
+    fn audio_player_progress_and_position_tracking() {
+        let mut player = AudioPlayer::default();
+        assert_eq!(player.position_ms(), None);
+        assert_eq!(player.progress(), None);
+
+        let (tx, _rx) = mpsc::channel();
+        player.stop_tx = Some(tx);
+        player.playing_path = Some(PathBuf::from("test.wav"));
+        player.started_at = Some(Instant::now() - Duration::from_millis(500));
+        player.start_offset_ms = 1_000;
+        player.duration_ms = Some(4_000);
+
+        let pos = player.position_ms().unwrap();
+        assert!((1_450..=4_000).contains(&pos), "unexpected pos: {pos}");
+        let prog = player.progress().unwrap();
+        assert!((0.35..=1.0).contains(&prog), "unexpected progress: {prog}");
+
+        // Clamps to duration_ms / 1.0 when elapsed exceeds duration.
+        player.start_offset_ms = 10_000;
+        assert_eq!(player.position_ms(), Some(4_000));
+        assert_eq!(player.progress(), Some(1.0));
+
+        // Unknown duration gives position_ms but None progress.
+        player.duration_ms = None;
+        assert!(player.position_ms().is_some());
+        assert_eq!(player.progress(), None);
+
+        // Stopping clears tracking state.
+        player.stop();
+        assert_eq!(player.position_ms(), None);
+        assert_eq!(player.progress(), None);
     }
 }

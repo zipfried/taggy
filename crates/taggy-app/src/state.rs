@@ -12,25 +12,45 @@ use gpui_kit::{
 };
 use rayon::prelude::*;
 use taggy_core::{
-    BrowseItem, DeleteTagMode, DirScope, EntryId, EntryKind, EntryStatus, MediaDimsCache,
-    MediaDimsRow, QuerySpec, ScannedItem, SortOrder, TagCounts, TagId, TagRecord, TaggyError,
-    Term, WatchEvent, Workspace, WorkspaceWatcher, compute_entry_fingerprints,
-    path::join_rel_path, path::normalize_rel_path, plan_reconcile_missing,
-    scan_workspace_parallel, workspace_fs::is_workspace_root,
+    BrowseItem, DeleteTagMode, DirScope, EntryId, EntryKind, EntryStatus, MediaDimsRow, QuerySpec,
+    ScannedItem, SortOrder, TagCounts, TagId, TagRecord, TaggyError, Term, VerifyReport,
+    WatchEvent, Workspace, WorkspaceWatcher, compute_entry_fingerprints, path::join_rel_path,
+    plan_reconcile_missing, scan_workspace_parallel, workspace_fs::is_workspace_root,
+    workspace_fs::thumbs_dir,
 };
 
-use crate::app_config::RecentWorkspaces;
+use crate::app_config::{RecentWorkspaces, UiPrefs};
 use crate::model::{
-    ConfirmAction, ContextMenuState, ContextMenuTarget, DirTreeRow, FlashSeverity, ItemKey,
-    ModalKind, SidebarMode, SidebarTagRow, StatusFlash, TagFilterChip, ViewMode,
-    build_dir_tree_rows, build_sidebar_tag_rows, build_tag_library_order, build_tag_paths,
-    shortest_display_tag_path,
+    ContextMenuState, ContextMenuTarget, DirTreeRow, FlashSeverity, ItemKey, ModalKind,
+    SidebarMode, SidebarTagRow, StatusFlash, TagFilterChip, ViewMode, build_dir_tree_rows,
+    build_sidebar_tag_rows, build_tag_library_order, build_tag_paths, shortest_display_tag_path,
 };
 use crate::preview::{
-    AudioPlayer, PreviewData, PreviewKind, ensure_thumbnail, ensure_video_thumbnail, fnv1a_64,
+    AudioPlayer, DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, PreviewData, PreviewKind,
+    ensure_thumbnail, ensure_video_thumbnail, evict_thumbs_cache_if_needed, fnv1a_64,
     load_preview_in_workspace, probe_image_dimensions,
 };
-use crate::theme::{DRAWER_DEFAULT_W, SIDEBAR_DEFAULT_W, tag_color_for};
+use crate::state_index::{IndexStore, compute_fs_patches};
+use crate::theme::{
+    DRAWER_MAX_W, DRAWER_MIN_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, tag_color_for,
+};
+
+#[cfg(test)]
+pub use crate::state_modals::CommandId;
+pub use crate::state_modals::{QuickJumpItem, QuickTagCandidate};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeSide {
+    Sidebar,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResizeDrag {
+    pub side: ResizeSide,
+    pub start_x: f32,
+    pub start_w: f32,
+}
 
 pub struct PreviewState {
     pub open: bool,
@@ -89,8 +109,12 @@ impl PreviewState {
 pub struct TaggyApp {
     pub workspace: Option<Workspace>,
     pub uninitialized_dir: Option<PathBuf>,
+    pub opening_workspace: bool,
+    open_epoch: usize,
     pub watcher: Option<WorkspaceWatcher>,
     pub recent: RecentWorkspaces,
+    pub ui_prefs: UiPrefs,
+    bounds_save_epoch: usize,
 
     pub collapsed_dividers: HashSet<TagId>,
     pub tags: Vec<TagRecord>,
@@ -108,15 +132,16 @@ pub struct TaggyApp {
     pub active_dir: Option<String>,
     pub dir_recursive: bool,
 
+    pub index: IndexStore,
+    /// Test-compatibility mirror for existing unit tests that write `app.path_index = vec![...]`.
+    #[cfg(test)]
     pub path_index: Vec<ScannedItem>,
-    path_index_pos: HashMap<String, usize>,
     pub scanning: bool,
     pub probing_media: bool,
     probe_epoch: usize,
-    media_dims_cache: MediaDimsCache,
-    meta_cache: HashMap<String, (u64, i64)>,
     pending_reconcile_missing: bool,
     reconcile_include_known: bool,
+    last_verify: Option<VerifyReport>,
     rescan_requested: bool,
     scan_cancel: Arc<AtomicBool>,
     pub pending_clear_search: bool,
@@ -128,14 +153,19 @@ pub struct TaggyApp {
     _subscriptions: Vec<Subscription>,
 
     pub items: Vec<BrowseItem>,
+    pub query_truncated: bool,
+    pub query_total_matched: usize,
+    last_query_warning: Option<String>,
     pub selected_keys: HashSet<ItemKey>,
     pub focused_index: Option<usize>,
     pub anchor_index: Option<usize>,
+    pub selection_anchor: Option<String>,
     pub missing_count: usize,
 
     pub sidebar_visible: bool,
     pub sidebar_width: Pixels,
     pub preview_width: Pixels,
+    pub active_resize: Option<ResizeDrag>,
     pub sidebar_mode: SidebarMode,
     pub view_mode: ViewMode,
     pub grid_cols: usize,
@@ -166,6 +196,7 @@ impl TaggyApp {
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx));
         let modal_input = cx.new(|cx| InputState::new(window, cx));
+        let ui_prefs = UiPrefs::load();
 
         let search_sub =
             cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| {
@@ -210,11 +241,63 @@ impl TaggyApp {
                 }
             });
 
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            let b = window.bounds();
+            let x: f32 = b.origin.x.into();
+            let y: f32 = b.origin.y.into();
+            let w: f32 = b.size.width.into();
+            let h: f32 = b.size.height.into();
+            if w < 200.0 || h < 200.0 {
+                return;
+            }
+            this.ui_prefs.window_x = Some(x);
+            this.ui_prefs.window_y = Some(y);
+            this.ui_prefs.window_w = Some(w);
+            this.ui_prefs.window_h = Some(h);
+            this.bounds_save_epoch = this.bounds_save_epoch.wrapping_add(1);
+            let epoch = this.bounds_save_epoch;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let _ = this.update(cx, |app, _| {
+                    if app.bounds_save_epoch == epoch {
+                        app.ui_prefs.save();
+                    }
+                });
+            })
+            .detach();
+        });
+
+        let sidebar_width = px(ui_prefs.sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W));
+        let preview_width = px(ui_prefs.preview_width.clamp(DRAWER_MIN_W, DRAWER_MAX_W));
+        let sidebar_mode = match ui_prefs.sidebar_mode.as_str() {
+            "dirs" => SidebarMode::Dirs,
+            _ => SidebarMode::Tags,
+        };
+        let view_mode = match ui_prefs.view_mode.as_str() {
+            "grid" => ViewMode::Grid,
+            _ => ViewMode::List,
+        };
+        let sort_order = match ui_prefs.sort_order.as_str() {
+            "name_desc" => SortOrder::NameDesc,
+            "size" => SortOrder::SizeDesc,
+            "date" => SortOrder::ModifiedDesc,
+            _ => SortOrder::NameAsc,
+        };
+        let mut preview = PreviewState::default();
+        preview.open = ui_prefs.preview_open;
+        preview.auto_audition = ui_prefs.auto_audition;
+
         let mut app = Self {
             workspace: None,
             uninitialized_dir: None,
+            opening_workspace: false,
+            open_epoch: 0,
             watcher: None,
             recent: RecentWorkspaces::load(),
+            ui_prefs: ui_prefs.clone(),
+            bounds_save_epoch: 0,
 
             collapsed_dividers: HashSet::new(),
             tags: Vec::new(),
@@ -232,15 +315,15 @@ impl TaggyApp {
             active_dir: None,
             dir_recursive: true,
 
+            index: IndexStore::default(),
+            #[cfg(test)]
             path_index: Vec::new(),
-            path_index_pos: HashMap::new(),
             scanning: false,
             probing_media: false,
             probe_epoch: 0,
-            media_dims_cache: HashMap::new(),
-            meta_cache: HashMap::new(),
             pending_reconcile_missing: false,
             reconcile_include_known: false,
+            last_verify: None,
             rescan_requested: false,
             scan_cancel: Arc::new(AtomicBool::new(false)),
             pending_clear_search: false,
@@ -249,25 +332,30 @@ impl TaggyApp {
             special_terms: Vec::new(),
             search_input,
             modal_input,
-            _subscriptions: vec![search_sub, modal_sub],
+            _subscriptions: vec![search_sub, modal_sub, bounds_sub],
 
             items: Vec::new(),
+            query_truncated: false,
+            query_total_matched: 0,
+            last_query_warning: None,
             selected_keys: HashSet::new(),
             focused_index: None,
             anchor_index: None,
+            selection_anchor: None,
             missing_count: 0,
 
-            sidebar_visible: true,
-            sidebar_width: px(SIDEBAR_DEFAULT_W),
-            preview_width: px(DRAWER_DEFAULT_W),
-            sidebar_mode: SidebarMode::Tags,
-            view_mode: ViewMode::List,
+            sidebar_visible: ui_prefs.sidebar_visible,
+            sidebar_width,
+            preview_width,
+            active_resize: None,
+            sidebar_mode,
+            view_mode,
             grid_cols: 5,
-            preview: PreviewState::default(),
+            preview,
             modal: ModalKind::None,
             modal_cursor: 0,
             context_menu: None,
-            sort_order: SortOrder::NameAsc,
+            sort_order,
 
             focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
@@ -284,10 +372,111 @@ impl TaggyApp {
 
         if let Some(path) = initial_path {
             app.open_workspace_path(&path, cx);
+        } else {
+            #[cfg(not(test))]
+            if let Some(auto_path) = app
+                .recent
+                .recent
+                .iter()
+                .find(|p| p.is_dir() && is_workspace_root(p))
+                .cloned()
+            {
+                app.open_workspace_path(&auto_path, cx);
+            }
         }
         app.focus_handle.focus(window, cx);
 
         app
+    }
+
+    pub fn save_ui_prefs(&mut self) {
+        self.ui_prefs.sidebar_visible = self.sidebar_visible;
+        self.ui_prefs.sidebar_width = f32::from(self.sidebar_width).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        self.ui_prefs.sidebar_mode = match self.sidebar_mode {
+            SidebarMode::Tags => "tags".to_string(),
+            SidebarMode::Dirs => "dirs".to_string(),
+        };
+        self.ui_prefs.preview_open = self.preview.open;
+        self.ui_prefs.preview_width = f32::from(self.preview_width).clamp(DRAWER_MIN_W, DRAWER_MAX_W);
+        self.ui_prefs.view_mode = match self.view_mode {
+            ViewMode::List => "list".to_string(),
+            ViewMode::Grid => "grid".to_string(),
+        };
+        self.ui_prefs.sort_order = match self.sort_order {
+            SortOrder::NameAsc => "name".to_string(),
+            SortOrder::NameDesc => "name_desc".to_string(),
+            SortOrder::SizeDesc => "size".to_string(),
+            SortOrder::ModifiedDesc => "date".to_string(),
+        };
+        self.ui_prefs.auto_audition = self.preview.auto_audition;
+        self.ui_prefs.save();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        self.save_ui_prefs();
+        cx.notify();
+    }
+
+    pub fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        if self.sidebar_mode != mode {
+            self.sidebar_mode = mode;
+            self.save_ui_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_sidebar_mode(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_mode = match self.sidebar_mode {
+            SidebarMode::Tags => SidebarMode::Dirs,
+            SidebarMode::Dirs => SidebarMode::Tags,
+        };
+        self.save_ui_prefs();
+        cx.notify();
+    }
+
+    pub fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
+        self.view_mode = match self.view_mode {
+            ViewMode::List => ViewMode::Grid,
+            ViewMode::Grid => ViewMode::List,
+        };
+        self.save_ui_prefs();
+        cx.notify();
+    }
+
+    pub fn start_resize(&mut self, side: ResizeSide, start_x: f32) {
+        let start_w = match side {
+            ResizeSide::Sidebar => self.sidebar_width.into(),
+            ResizeSide::Preview => self.preview_width.into(),
+        };
+        self.active_resize = Some(ResizeDrag {
+            side,
+            start_x,
+            start_w,
+        });
+    }
+
+    pub fn update_resize(&mut self, cur_x: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.active_resize else {
+            return;
+        };
+        let delta = cur_x - drag.start_x;
+        match drag.side {
+            ResizeSide::Sidebar => {
+                self.sidebar_width = px((drag.start_w + delta).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W));
+            }
+            ResizeSide::Preview => {
+                self.preview_width = px((drag.start_w - delta).clamp(DRAWER_MIN_W, DRAWER_MAX_W));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        if self.active_resize.take().is_some() {
+            self.save_ui_prefs();
+            cx.notify();
+        }
     }
 
     pub fn set_flash(
@@ -317,6 +506,7 @@ impl TaggyApp {
         .detach();
     }
 
+    #[cfg(test)]
     pub fn clear_flash(&mut self, cx: &mut Context<Self>) {
         if self.status_flash.take().is_some() {
             cx.notify();
@@ -331,6 +521,8 @@ impl TaggyApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| ws.root().display().to_string());
             name.into()
+        } else if self.opening_workspace {
+            "opening…".into()
         } else {
             "taggy".into()
         }
@@ -343,6 +535,8 @@ impl TaggyApp {
     }
 
     fn reset_workspace_state(&mut self) {
+        self.open_epoch = self.open_epoch.wrapping_add(1);
+        self.opening_workspace = false;
         self.watcher = None;
         self.watcher_epoch += 1;
         self.scan_cancel.store(true, Ordering::Relaxed);
@@ -352,13 +546,13 @@ impl TaggyApp {
         self.scanning = false;
         self.probing_media = false;
         self.probe_epoch += 1;
-        self.media_dims_cache.clear();
-        self.meta_cache.clear();
+        self.index.clear();
+        #[cfg(test)]
+        self.path_index.clear();
         self.pending_reconcile_missing = false;
         self.reconcile_include_known = false;
+        self.last_verify = None;
         self.rescan_requested = false;
-        self.path_index.clear();
-        self.path_index_pos.clear();
         self.search_epoch += 1;
         self.pending_clear_search = true;
 
@@ -373,11 +567,67 @@ impl TaggyApp {
         self.selected_keys.clear();
         self.focused_index = None;
         self.anchor_index = None;
+        self.selection_anchor = None;
+        self.query_truncated = false;
+        self.query_total_matched = 0;
+        self.last_query_warning = None;
         self.expanded_tags.clear();
         self.collapsed_dividers.clear();
         self.expanded_dirs.clear();
         self.loaded_dir_children.clear();
         self.preview.reset();
+    }
+
+    fn spawn_thumbs_eviction(&self, root: PathBuf, cx: &mut Context<Self>) {
+        let dir = thumbs_dir(&root);
+        cx.background_executor()
+            .spawn(async move {
+                evict_thumbs_cache_if_needed(
+                    &dir,
+                    DEFAULT_THUMBS_MAX_BYTES,
+                    DEFAULT_THUMBS_MAX_FILES,
+                );
+            })
+            .detach();
+    }
+
+    fn finish_open_workspace(
+        &mut self,
+        ws: Workspace,
+        verify: VerifyReport,
+        media_dims_cache: taggy_core::MediaDimsCache,
+        cx: &mut Context<Self>,
+    ) {
+        let root = ws.root().to_path_buf();
+        self.opening_workspace = false;
+        self.index.media_dims_cache = media_dims_cache;
+        self.recent.push(&root);
+        self.uninitialized_dir = None;
+        self.pending_reconcile_missing = !verify.newly_missing_ids.is_empty();
+        self.reconcile_include_known = false;
+        let stale_hashes = verify.stale_hashes.clone();
+        self.last_verify = if self.pending_reconcile_missing {
+            Some(verify)
+        } else {
+            None
+        };
+        self.workspace = Some(ws);
+        self.status_flash = None;
+
+        self.reload_root_dirs();
+        self.refresh_all(cx);
+        for t in &self.tags {
+            if t.parent_id.is_none() && !t.is_divider {
+                self.expanded_tags.insert(t.id);
+            }
+        }
+        self.rebuild_tag_rows();
+        self.start_watcher(cx);
+        if !stale_hashes.is_empty() {
+            self.spawn_fingerprint_job(stale_hashes, cx);
+        }
+        self.spawn_thumbs_eviction(root, cx);
+        self.spawn_background_scan(cx);
     }
 
     pub fn open_workspace_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -400,37 +650,57 @@ impl TaggyApp {
             return;
         }
 
-        match Workspace::open(path) {
-            Ok(mut ws) => {
-                let verify = ws.verify_managed().unwrap_or_default();
-                let root = ws.root().to_path_buf();
-                self.media_dims_cache = ws.load_media_dims_cache().unwrap_or_default();
-                self.recent.push(&root);
-                self.uninitialized_dir = None;
-                self.pending_reconcile_missing = !verify.newly_missing_ids.is_empty();
-                self.reconcile_include_known = false;
-                self.workspace = Some(ws);
-                self.status_flash = None;
-
-                self.reload_root_dirs();
-                self.refresh_all(cx);
-                for t in &self.tags {
-                    if t.parent_id.is_none() && !t.is_divider {
-                        self.expanded_tags.insert(t.id);
-                    }
+        #[cfg(test)]
+        {
+            match Workspace::open(path) {
+                Ok(mut ws) => {
+                    let verify = ws.verify_managed().unwrap_or_default();
+                    let dims = ws.load_media_dims_cache().unwrap_or_default();
+                    self.finish_open_workspace(ws, verify, dims, cx);
                 }
-                self.rebuild_tag_rows();
-                self.start_watcher(cx);
-                if !verify.stale_hashes.is_empty() {
-                    self.spawn_fingerprint_job(verify.stale_hashes, cx);
+                Err(err) => {
+                    self.set_flash(FlashSeverity::Error, err.to_string(), cx);
                 }
-                self.spawn_background_scan(cx);
             }
-            Err(err) => {
-                self.set_flash(FlashSeverity::Error, err.to_string(), cx);
-            }
+            cx.notify();
         }
-        cx.notify();
+
+        #[cfg(not(test))]
+        {
+            let target = path.to_path_buf();
+            let epoch = self.open_epoch;
+            self.workspace = None;
+            self.uninitialized_dir = None;
+            self.opening_workspace = true;
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut ws = Workspace::open(&target)?;
+                        let verify = ws.verify_managed().unwrap_or_default();
+                        let dims = ws.load_media_dims_cache().unwrap_or_default();
+                        Ok::<_, TaggyError>((ws, verify, dims))
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.open_epoch != epoch {
+                        return;
+                    }
+                    match res {
+                        Ok((ws, verify, dims)) => {
+                            app.finish_open_workspace(ws, verify, dims, cx);
+                        }
+                        Err(err) => {
+                            app.opening_workspace = false;
+                            app.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+        }
     }
 
     pub fn remove_recent_workspace(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -448,11 +718,13 @@ impl TaggyApp {
                 self.recent.push(&root);
                 self.uninitialized_dir = None;
                 self.pending_reconcile_missing = false;
+                self.last_verify = None;
                 self.workspace = Some(ws);
                 self.set_flash(FlashSeverity::Info, "initialized", cx);
                 self.reload_root_dirs();
                 self.refresh_all(cx);
                 self.start_watcher(cx);
+                self.spawn_thumbs_eviction(root, cx);
                 self.spawn_background_scan(cx);
             }
             Err(TaggyError::AlreadyInitialized(_)) => {
@@ -502,7 +774,7 @@ impl TaggyApp {
         dirs
     }
 
-    fn sync_watcher_dirs(&mut self) {
+    pub(crate) fn sync_watcher_dirs(&mut self) {
         let dirs = self.desired_watch_dirs();
         if let Some(w) = &mut self.watcher {
             w.update_watched_dirs(dirs);
@@ -548,10 +820,12 @@ impl TaggyApp {
                         WatchEvent::OplogChanged => saw_oplog = true,
                     }
                 }
-                let ok = this
+
+                // Extract root/config snapshot to stat changed paths off the UI thread.
+                let snapshot = this
                     .update(cx, |app, cx| {
                         if app.watcher_epoch != epoch {
-                            return false;
+                            return None;
                         }
                         if saw_oplog {
                             if let Some(ws) = &mut app.workspace {
@@ -563,26 +837,78 @@ impl TaggyApp {
                             }
                             app.refresh_all(cx);
                             app.sync_watcher_dirs();
+                            cx.notify();
                         }
-                        if saw_fs {
-                            let (need_scan, stale_hashes) = if let Some(ws) = &mut app.workspace {
-                                match ws.verify_managed() {
-                                    Ok(v) => (!v.newly_missing_ids.is_empty(), v.stale_hashes),
-                                    Err(_) => (false, Vec::new()),
+                        if !saw_fs {
+                            return Some(None);
+                        }
+                        let ws = app.workspace.as_ref()?;
+                        Some(Some((ws.root().to_path_buf(), ws.config().clone())))
+                    })
+                    .unwrap_or(None);
+
+                let Some(maybe_fs) = snapshot else {
+                    break;
+                };
+                let Some((root, cfg)) = maybe_fs else {
+                    continue;
+                };
+
+                // Stat changed paths in background executor so UI thread never blocks on disk I/O.
+                let patches = cx
+                    .background_executor()
+                    .spawn(async move { compute_fs_patches(&root, &cfg, &fs_paths) })
+                    .await;
+
+                let ok = this
+                    .update(cx, |app, cx| {
+                        if app.watcher_epoch != epoch {
+                            return false;
+                        }
+                        let touched_managed = if let Some(ws) = &app.workspace {
+                            let managed = &ws.state().present_path_to_entry;
+                            patches.iter().any(|p| {
+                                let rel = match p {
+                                    crate::state_index::FsPatch::Upsert { rel_path, .. }
+                                    | crate::state_index::FsPatch::Remove { rel_path } => rel_path,
+                                };
+                                managed.contains_key(rel)
+                            })
+                        } else {
+                            false
+                        };
+                        let invalidated = app.index.apply_fs_patches(patches);
+                        let mut need_verify = touched_managed;
+                        if let Some(ws) = &app.workspace {
+                            let managed = &ws.state().present_path_to_entry;
+                            for rel in &invalidated {
+                                let _ = ws.delete_media_meta(rel);
+                                if managed.contains_key(rel) {
+                                    need_verify = true;
                                 }
-                            } else {
-                                (false, Vec::new())
-                            };
-                            app.patch_path_index_from_fs(&fs_paths);
-                            app.reload_active_dir_children();
-                            app.refresh_items(cx);
-                            if !stale_hashes.is_empty() {
-                                app.spawn_fingerprint_job(stale_hashes, cx);
                             }
+                        }
+                        let mut stale_hashes = Vec::new();
+                        let mut need_scan = false;
+                        if need_verify
+                            && let Some(ws) = &mut app.workspace
+                            && let Ok(v) = ws.verify_managed()
+                        {
+                            need_scan = !v.newly_missing_ids.is_empty();
+                            stale_hashes = v.stale_hashes.clone();
                             if need_scan {
-                                app.pending_reconcile_missing = true;
-                                app.spawn_background_scan(cx);
+                                app.last_verify = Some(v);
                             }
+                        }
+                        app.reload_active_dir_children();
+                        app.refresh_items(cx);
+                        if !stale_hashes.is_empty() {
+                            app.spawn_fingerprint_job(stale_hashes, cx);
+                        }
+                        if need_scan {
+                            app.pending_reconcile_missing = true;
+                            app.reconcile_include_known = false;
+                            app.spawn_background_scan(cx);
                         }
                         cx.notify();
                         true
@@ -656,15 +982,15 @@ impl TaggyApp {
                     return;
                 }
                 app.scanning = false;
-                app.path_index = scanned;
-                app.path_index_pos = pos;
+                app.index.replace_scanned(scanned, pos);
 
                 if app.pending_reconcile_missing {
                     let include_known = app.reconcile_include_known;
+                    let verify = app.last_verify.take();
                     app.pending_reconcile_missing = false;
                     app.reconcile_include_known = false;
-                    let scanned_arc = Arc::new(app.path_index.clone());
-                    app.spawn_background_reconcile(scanned_arc, include_known, cx);
+                    let scanned_arc = app.index.arc();
+                    app.spawn_background_reconcile(scanned_arc, include_known, verify, cx);
                 } else if !app.is_browse_mode(cx) {
                     app.refresh_items(cx);
                 }
@@ -682,12 +1008,17 @@ impl TaggyApp {
         &mut self,
         scanned: Arc<Vec<ScannedItem>>,
         include_known: bool,
+        verify: Option<VerifyReport>,
         cx: &mut Context<Self>,
     ) {
         let Some(ws) = &self.workspace else {
             return;
         };
-        let Ok(input) = ws.prepare_reconcile_missing(include_known) else {
+        let input_res = match &verify {
+            Some(v) => ws.prepare_reconcile_missing_from_verify(v, include_known),
+            None => ws.prepare_reconcile_missing(include_known),
+        };
+        let Ok(input) = input_res else {
             return;
         };
         if input.is_empty() {
@@ -741,8 +1072,14 @@ impl TaggyApp {
         if verify.synced_oplogs {
             self.set_flash(FlashSeverity::Info, "synced", cx);
         }
-        if !verify.stale_hashes.is_empty() {
-            self.spawn_fingerprint_job(verify.stale_hashes, cx);
+        let stale_hashes = verify.stale_hashes.clone();
+        self.last_verify = if self.pending_reconcile_missing {
+            Some(verify)
+        } else {
+            None
+        };
+        if !stale_hashes.is_empty() {
+            self.spawn_fingerprint_job(stale_hashes, cx);
         }
         self.reload_active_dir_children();
         self.refresh_all(cx);
@@ -750,136 +1087,6 @@ impl TaggyApp {
         self.sync_watcher_dirs();
         self.spawn_background_scan(cx);
         cx.notify();
-    }
-
-    fn patch_path_index_from_fs(&mut self, abs_paths: &[PathBuf]) {
-        if self.path_index.is_empty() || abs_paths.is_empty() {
-            return;
-        }
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        let root = ws.root();
-        let cfg = ws.config();
-
-        let mut to_remove = Vec::new();
-        for abs in abs_paths {
-            let Ok(rel) = normalize_rel_path(root, abs) else {
-                continue;
-            };
-            self.meta_cache.remove(&rel);
-            self.media_dims_cache.remove(&rel);
-            let _ = ws.delete_media_meta(&rel);
-            if rel
-                .split('/')
-                .any(|seg| seg == taggy_core::path::TAGGY_DIR || cfg.should_ignore_name(seg))
-            {
-                continue;
-            }
-            let meta = std::fs::symlink_metadata(abs).ok();
-            let valid_kind = meta.as_ref().and_then(|m| {
-                if m.file_type().is_symlink() {
-                    None
-                } else if m.is_dir() {
-                    if taggy_core::workspace_fs::is_nested_workspace_dir(root, abs) {
-                        None
-                    } else {
-                        Some(EntryKind::Dir)
-                    }
-                } else if m.is_file() {
-                    Some(EntryKind::File)
-                } else {
-                    None
-                }
-            });
-            match (valid_kind, self.path_index_pos.get(&rel).copied()) {
-                (Some(kind), None) => {
-                    #[cfg(unix)]
-                    let ino = meta.as_ref().map(|m| {
-                        use std::os::unix::fs::MetadataExt;
-                        m.ino()
-                    });
-                    #[cfg(not(unix))]
-                    let ino = None;
-                    let idx = self.path_index.len();
-                    self.path_index_pos.insert(rel.clone(), idx);
-                    self.path_index.push(ScannedItem {
-                        rel_path: rel,
-                        kind,
-                        ino,
-                    });
-                }
-                (None, Some(idx)) => {
-                    to_remove.push(idx);
-                }
-                _ => {}
-            }
-        }
-        to_remove.sort_unstable_by(|a, b| b.cmp(a));
-        to_remove.dedup();
-        for idx in to_remove {
-            self.swap_remove_path_index(idx);
-        }
-    }
-
-    fn swap_remove_path_index(&mut self, idx: usize) {
-        let removed = self.path_index.swap_remove(idx);
-        self.path_index_pos.remove(&removed.rel_path);
-        if let Some(moved) = self.path_index.get(idx) {
-            self.path_index_pos.insert(moved.rel_path.clone(), idx);
-        }
-    }
-
-    pub fn patch_path_index_add(&mut self, rel: String, kind: EntryKind) {
-        if self.path_index.is_empty() || self.path_index_pos.contains_key(&rel) {
-            return;
-        }
-        let idx = self.path_index.len();
-        self.path_index_pos.insert(rel.clone(), idx);
-        self.path_index.push(ScannedItem {
-            rel_path: rel,
-            kind,
-            ino: None,
-        });
-    }
-
-    pub fn patch_path_index_rename(&mut self, old_rel: &str, new_rel: &str) {
-        if self.path_index.is_empty() {
-            return;
-        }
-        let old_prefix = format!("{old_rel}/");
-        let mut updates: Vec<(usize, String, String)> = Vec::new();
-        for (idx, it) in self.path_index.iter().enumerate() {
-            if it.rel_path == old_rel {
-                updates.push((idx, it.rel_path.clone(), new_rel.to_string()));
-            } else if let Some(suffix) = it.rel_path.strip_prefix(&old_prefix) {
-                updates.push((idx, it.rel_path.clone(), format!("{new_rel}/{suffix}")));
-            }
-        }
-        for (idx, prev, next) in updates {
-            self.path_index_pos.remove(&prev);
-            self.path_index[idx].rel_path = next.clone();
-            self.path_index_pos.insert(next, idx);
-        }
-    }
-
-    pub fn patch_path_index_remove(&mut self, rel: &str) {
-        if self.path_index.is_empty() {
-            return;
-        }
-        let prefix = format!("{rel}/");
-        let mut to_remove: Vec<usize> = self
-            .path_index
-            .iter()
-            .enumerate()
-            .filter_map(|(i, it)| {
-                (it.rel_path == rel || it.rel_path.starts_with(&prefix)).then_some(i)
-            })
-            .collect();
-        to_remove.sort_unstable_by(|a, b| b.cmp(a));
-        for idx in to_remove {
-            self.swap_remove_path_index(idx);
-        }
     }
 
     pub fn reload_root_dirs(&mut self) {
@@ -890,7 +1097,7 @@ impl TaggyApp {
         }
     }
 
-    fn reload_active_dir_children(&mut self) {
+    pub(crate) fn reload_active_dir_children(&mut self) {
         if let Some(ws) = &self.workspace {
             let key = self.active_dir.clone().unwrap_or_default();
             let dir_arg = if key.is_empty() {
@@ -965,6 +1172,8 @@ impl TaggyApp {
     pub fn refresh_items(&mut self, cx: &mut Context<Self>) {
         let Some(ws) = &self.workspace else {
             self.items.clear();
+            self.query_truncated = false;
+            self.query_total_matched = 0;
             return;
         };
         let search_text = self.search_input.read(cx).value().trim().to_string();
@@ -974,14 +1183,18 @@ impl TaggyApp {
             self.items = ws
                 .read_dir_merged(self.active_dir.as_deref(), self.sort_order)
                 .unwrap_or_default();
+            self.query_truncated = false;
+            self.query_total_matched = self.items.len();
+            self.last_query_warning = None;
             self.clamp_selection();
             return;
         }
 
-        let mut spec = if search_text.is_empty() {
-            QuerySpec::all()
+        let (mut spec, warnings) = if search_text.is_empty() {
+            (QuerySpec::all(), Vec::new())
         } else {
-            ws.parse_query(&search_text).unwrap_or_default()
+            ws.parse_query_with_warnings(&search_text)
+                .unwrap_or_else(|e| (QuerySpec::default(), vec![e.to_string()]))
         };
         spec.sort = self.sort_order;
         for chip in &self.filter_chips {
@@ -1007,41 +1220,63 @@ impl TaggyApp {
         let need_dims = spec.needs_image_dims();
         let to_probe = ws.collect_unprobed_candidates(
             &spec,
-            &self.path_index,
-            &self.meta_cache,
-            &self.media_dims_cache,
+            self.index.items(),
+            &self.index.meta_cache,
+            &self.index.media_dims_cache,
             |rel| PreviewKind::classify(rel, false) == PreviewKind::Image,
             MAX_PROBE_BATCH,
         );
         if !to_probe.is_empty() {
+            #[cfg(test)]
             if to_probe.len() <= 64 {
                 self.probe_media_sync(to_probe, need_dims);
             } else {
                 self.spawn_media_probe(to_probe, need_dims, cx);
             }
+            #[cfg(not(test))]
+            self.spawn_media_probe(to_probe, need_dims, cx);
         }
 
+        let mut all_warnings = warnings;
         if let Some(ws) = &self.workspace {
-            self.items =
-                ws.eval_query(&spec, &self.path_index, &self.meta_cache, &self.media_dims_cache);
+            let output = ws.eval_query_output(
+                &spec,
+                self.index.items(),
+                &self.index.meta_cache,
+                &self.index.media_dims_cache,
+            );
+            self.items = output.items;
+            self.query_truncated = output.truncated;
+            self.query_total_matched = output.total_matched;
+            for w in output.warnings {
+                if !all_warnings.contains(&w) {
+                    all_warnings.push(w);
+                }
+            }
+        }
+
+        let warning_msg = if all_warnings.is_empty() {
+            None
+        } else {
+            Some(all_warnings.join(" · "))
+        };
+        if warning_msg != self.last_query_warning {
+            if let Some(msg) = &warning_msg {
+                self.set_flash(FlashSeverity::Warn, msg.clone(), cx);
+            }
+            self.last_query_warning = warning_msg;
         }
         self.clamp_selection();
     }
 
+    #[cfg(test)]
     fn probe_media_sync(&mut self, rels: Vec<String>, need_dims: bool) {
         let Some(ws) = &mut self.workspace else {
             return;
         };
         let root = ws.root().to_path_buf();
         let rows: Vec<MediaDimsRow> = probe_media_batch(&root, &rels, need_dims);
-        let mut to_persist = Vec::new();
-        for (rel, sz, mt, dims) in rows {
-            self.meta_cache.insert(rel.clone(), (sz, mt));
-            if need_dims && PreviewKind::classify(&rel, false) == PreviewKind::Image {
-                self.media_dims_cache.insert(rel.clone(), (sz, mt, dims));
-                to_persist.push((rel, sz, mt, dims));
-            }
-        }
+        let to_persist = self.index.apply_probed_rows(rows, need_dims);
         if !to_persist.is_empty() {
             let _ = ws.upsert_media_dims(&to_persist);
         }
@@ -1068,14 +1303,7 @@ impl TaggyApp {
                     return;
                 }
                 app.probing_media = false;
-                let mut to_persist = Vec::new();
-                for (rel, sz, mt, dims) in rows {
-                    app.meta_cache.insert(rel.clone(), (sz, mt));
-                    if need_dims && PreviewKind::classify(&rel, false) == PreviewKind::Image {
-                        app.media_dims_cache.insert(rel.clone(), (sz, mt, dims));
-                        to_persist.push((rel, sz, mt, dims));
-                    }
-                }
+                let to_persist = app.index.apply_probed_rows(rows, need_dims);
                 if !to_persist.is_empty()
                     && let Some(ws) = &mut app.workspace
                 {
@@ -1088,6 +1316,15 @@ impl TaggyApp {
         .detach();
     }
 
+    pub fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        if self.sort_order != order {
+            self.sort_order = order;
+            self.save_ui_prefs();
+            self.refresh_items(cx);
+            cx.notify();
+        }
+    }
+
     pub fn cycle_sort_order(&mut self, cx: &mut Context<Self>) {
         self.sort_order = match self.sort_order {
             SortOrder::NameAsc => SortOrder::NameDesc,
@@ -1095,6 +1332,7 @@ impl TaggyApp {
             SortOrder::SizeDesc => SortOrder::ModifiedDesc,
             SortOrder::ModifiedDesc => SortOrder::NameAsc,
         };
+        self.save_ui_prefs();
         self.refresh_items(cx);
         cx.notify();
     }
@@ -1135,15 +1373,39 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub(crate) fn set_selection_anchor(&mut self, idx: Option<usize>) {
+        self.anchor_index = idx;
+        self.selection_anchor = idx
+            .and_then(|i| self.items.get(i))
+            .map(|item| item.rel_path.clone());
+    }
+
+    fn resolved_anchor_index(&mut self) -> Option<usize> {
+        if let Some(rel) = self.selection_anchor.as_deref()
+            && let Some(pos) = self.items.iter().position(|i| i.rel_path == rel)
+        {
+            self.anchor_index = Some(pos);
+            return Some(pos);
+        }
+        self.anchor_index.filter(|&i| i < self.items.len())
+    }
+
     fn clamp_selection(&mut self) {
         let present_keys: HashSet<ItemKey> = self.items.iter().map(ItemKey::from_browse).collect();
         self.selected_keys.retain(|k| present_keys.contains(k));
         if self.items.is_empty() {
             self.focused_index = None;
-        } else if let Some(idx) = self.focused_index
-            && idx >= self.items.len()
-        {
-            self.focused_index = Some(self.items.len() - 1);
+            self.anchor_index = None;
+            self.selection_anchor = None;
+        } else {
+            if let Some(idx) = self.focused_index
+                && idx >= self.items.len()
+            {
+                self.focused_index = Some(self.items.len() - 1);
+            }
+            if let Some(rel) = self.selection_anchor.as_deref() {
+                self.anchor_index = self.items.iter().position(|i| i.rel_path == rel);
+            }
         }
     }
 
@@ -1252,6 +1514,7 @@ impl TaggyApp {
         self.filter_chips.clear();
         self.special_terms.clear();
         self.active_dir = None;
+        self.last_query_warning = None;
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.refresh_items(cx);
@@ -1293,7 +1556,7 @@ impl TaggyApp {
             return;
         }
         let key = ItemKey::from_browse(&self.items[idx]);
-        if shift && let Some(anchor) = self.anchor_index {
+        if shift && let Some(anchor) = self.resolved_anchor_index() {
             let (lo, hi) = if anchor <= idx {
                 (anchor, idx)
             } else {
@@ -1307,15 +1570,30 @@ impl TaggyApp {
             if !self.selected_keys.remove(&key) {
                 self.selected_keys.insert(key);
             }
-            self.anchor_index = Some(idx);
+            self.set_selection_anchor(Some(idx));
         } else {
             self.selected_keys.clear();
             self.selected_keys.insert(key);
-            self.anchor_index = Some(idx);
+            self.set_selection_anchor(Some(idx));
         }
         self.focused_index = Some(idx);
         self.refresh_preview(cx);
         cx.notify();
+    }
+
+    fn scroll_to_item_index(&self, idx: usize, cx: &App) {
+        let offset = usize::from(self.active_dir.is_some() && self.is_browse_mode(cx));
+        match self.view_mode {
+            ViewMode::List => {
+                self.list_scroll
+                    .scroll_to_item(idx + offset, gpui_kit::ScrollStrategy::Nearest);
+            }
+            ViewMode::Grid => {
+                let cols = self.grid_cols.max(1);
+                self.grid_scroll
+                    .scroll_to_item((idx + offset) / cols, gpui_kit::ScrollStrategy::Nearest);
+            }
+        }
     }
 
     pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1330,21 +1608,65 @@ impl TaggyApp {
         self.selected_keys.clear();
         self.selected_keys.insert(key);
         self.focused_index = Some(next);
-        self.anchor_index = Some(next);
-        let offset = usize::from(self.active_dir.is_some() && self.is_browse_mode(cx));
-        match self.view_mode {
-            ViewMode::List => {
-                self.list_scroll
-                    .scroll_to_item(next + offset, gpui_kit::ScrollStrategy::Nearest);
-            }
-            ViewMode::Grid => {
-                let cols = self.grid_cols.max(1);
-                self.grid_scroll
-                    .scroll_to_item((next + offset) / cols, gpui_kit::ScrollStrategy::Nearest);
-            }
-        }
+        self.set_selection_anchor(Some(next));
+        self.scroll_to_item_index(next, cx);
         self.refresh_preview(cx);
         cx.notify();
+    }
+
+    pub fn extend_vertical(&mut self, dir: isize, cx: &mut Context<Self>) {
+        if self.items.is_empty() {
+            return;
+        }
+        let step = match self.view_mode {
+            ViewMode::List => dir,
+            ViewMode::Grid => dir * self.grid_cols.max(1) as isize,
+        };
+        let anchor = self
+            .resolved_anchor_index()
+            .or(self.focused_index)
+            .unwrap_or(0);
+        if self.selection_anchor.is_none() {
+            self.set_selection_anchor(Some(anchor));
+        }
+        let cur = self.focused_index.unwrap_or(anchor);
+        let next = (cur as isize + step).clamp(0, self.items.len() as isize - 1) as usize;
+        let (lo, hi) = if anchor <= next {
+            (anchor, next)
+        } else {
+            (next, anchor)
+        };
+        self.selected_keys.clear();
+        for item in &self.items[lo..=hi] {
+            self.selected_keys.insert(ItemKey::from_browse(item));
+        }
+        self.focused_index = Some(next);
+        self.scroll_to_item_index(next, cx);
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    pub fn move_to_edge(&mut self, end: bool, cx: &mut Context<Self>) {
+        if self.items.is_empty() {
+            return;
+        }
+        let next = if end { self.items.len() - 1 } else { 0 };
+        let key = ItemKey::from_browse(&self.items[next]);
+        self.selected_keys.clear();
+        self.selected_keys.insert(key);
+        self.focused_index = Some(next);
+        self.set_selection_anchor(Some(next));
+        self.scroll_to_item_index(next, cx);
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    pub fn move_page(&mut self, dir: isize, cx: &mut Context<Self>) {
+        let page = match self.view_mode {
+            ViewMode::List => 16isize,
+            ViewMode::Grid => (self.grid_cols.max(1) * 4) as isize,
+        };
+        self.move_selection(dir * page, cx);
     }
 
     pub fn move_vertical(&mut self, dir: isize, cx: &mut Context<Self>) {
@@ -1382,38 +1704,139 @@ impl TaggyApp {
         self.selected_keys = self.items.iter().map(ItemKey::from_browse).collect();
         if self.focused_index.is_none() && !self.items.is_empty() {
             self.focused_index = Some(0);
+            self.set_selection_anchor(Some(0));
         }
         cx.notify();
     }
 
     pub fn toggle_preview_drawer(&mut self, cx: &mut Context<Self>) {
         self.preview.open = !self.preview.open;
+        self.save_ui_prefs();
         if self.preview.open {
             self.refresh_preview(cx);
         }
         cx.notify();
     }
 
-    pub fn play_audio(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Audio-aware Space key: toggles audio play/pause when preview drawer is open on an audio file.
+    pub fn handle_space_key(&mut self, cx: &mut Context<Self>) {
+        if self.preview.open
+            && let Some(item) = self.focused_item().cloned()
+            && item.kind == EntryKind::File
+            && item.status == EntryStatus::Present
+            && PreviewKind::classify(&item.rel_path, false) == PreviewKind::Audio
+            && let Some(ws) = &self.workspace
+        {
+            let abs = join_rel_path(ws.root(), &item.rel_path);
+            if self.preview.audio_player.is_playing(&abs) {
+                self.stop_audio(cx);
+            } else {
+                let dur_ms = match &self.preview.data {
+                    Some(PreviewData::Audio {
+                        path,
+                        duration_secs,
+                        ..
+                    }) if path == &abs => Some((*duration_secs * 1000.0) as u64),
+                    _ => None,
+                };
+                self.play_audio_with_duration(abs, dur_ms, cx);
+            }
+            return;
+        }
+        self.toggle_preview_drawer(cx);
+    }
+
+    fn spawn_audio_watchers(
+        &mut self,
+        path: PathBuf,
+        done_rx: async_channel::Receiver<()>,
+        epoch: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let done_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = done_rx.recv().await;
+            let _ = this.update(cx, |app, cx| {
+                if app.preview.play_epoch == epoch {
+                    app.preview.audio_player.clear_finished(&done_path);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.preview.play_epoch != epoch
+                            || !app.preview.audio_player.is_playing(&path)
+                        {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn play_audio_with_duration(
+        &mut self,
+        path: PathBuf,
+        duration_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         self.preview.play_epoch += 1;
         let epoch = self.preview.play_epoch;
-        if let Some(done_rx) = self.preview.audio_player.play(&path) {
-            cx.spawn(async move |this, cx| {
-                let _ = done_rx.recv().await;
-                let _ = this.update(cx, |app, cx| {
-                    if app.preview.play_epoch == epoch {
-                        app.preview.audio_player.clear_finished(&path);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+        if let Some(done_rx) = self
+            .preview
+            .audio_player
+            .play_with_duration(&path, duration_ms)
+        {
+            self.spawn_audio_watchers(path, done_rx, epoch, cx);
         } else {
             self.set_flash(
                 FlashSeverity::Warn,
                 "audio playback unavailable (install ffplay for non-WAV formats)",
                 cx,
             );
+        }
+        cx.notify();
+    }
+
+    pub fn seek_audio(
+        &mut self,
+        path: PathBuf,
+        offset_ms: u64,
+        duration_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preview.audio_player.can_seek() && offset_ms > 0 {
+            self.set_flash(
+                FlashSeverity::Warn,
+                "seeking unavailable (install ffplay)",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.preview.audio_player.set_duration_ms(duration_ms);
+        self.preview.play_epoch += 1;
+        let epoch = self.preview.play_epoch;
+        if let Some(done_rx) = self.preview.audio_player.seek_to(&path, offset_ms) {
+            self.preview.audio_player.set_duration_ms(duration_ms);
+            self.spawn_audio_watchers(path, done_rx, epoch, cx);
+        } else {
+            self.set_flash(FlashSeverity::Warn, "unable to seek audio", cx);
         }
         cx.notify();
     }
@@ -1426,11 +1849,18 @@ impl TaggyApp {
 
     pub fn toggle_auto_audition(&mut self, cx: &mut Context<Self>) {
         self.preview.auto_audition = !self.preview.auto_audition;
+        self.save_ui_prefs();
         if !self.preview.auto_audition {
             self.stop_audio(cx);
-        } else if let Some(PreviewData::Audio { ref path, .. }) = self.preview.data {
+        } else if let Some(PreviewData::Audio {
+            ref path,
+            duration_secs,
+            ..
+        }) = self.preview.data
+        {
             let p = path.clone();
-            self.play_audio(p, cx);
+            let dur_ms = Some((duration_secs * 1000.0) as u64);
+            self.play_audio_with_duration(p, dur_ms, cx);
         } else {
             cx.notify();
         }
@@ -1454,7 +1884,7 @@ impl TaggyApp {
 
         if self.preview.auto_audition {
             if kind == PreviewKind::Audio && item.status == EntryStatus::Present {
-                self.play_audio(abs.clone(), cx);
+                self.play_audio_with_duration(abs.clone(), None, cx);
             } else {
                 self.preview.play_epoch += 1;
                 self.preview.audio_player.stop();
@@ -1476,7 +1906,9 @@ impl TaggyApp {
         }
         let rel = item.rel_path.clone();
         let rel_check = rel.clone();
-        self.preview.data = Some(PreviewData::MetaOnly);
+        let auto_audition = self.preview.auto_audition;
+        // Clear previous preview so preview_drawer renders its loading state while loading async.
+        self.preview.data = None;
         cx.spawn(async move |this, cx| {
             let data = cx
                 .background_executor()
@@ -1484,6 +1916,18 @@ impl TaggyApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.preview.rel_path.as_deref() == Some(rel_check.as_str()) {
+                    if let PreviewData::Audio {
+                        ref path,
+                        duration_secs,
+                        ..
+                    } = data
+                        && auto_audition
+                        && app.preview.audio_player.is_playing(path)
+                    {
+                        app.preview
+                            .audio_player
+                            .set_duration_ms(Some((duration_secs * 1000.0) as u64));
+                    }
                     app.preview.data = Some(data);
                     cx.notify();
                 }
@@ -1702,7 +2146,7 @@ impl TaggyApp {
         }
         if trashed > 0 {
             for rel in &removed_paths {
-                self.patch_path_index_remove(rel);
+                self.index.remove(rel);
             }
             self.reconcile_now(cx);
         }
@@ -2002,7 +2446,7 @@ impl TaggyApp {
         }
         if !moved.is_empty() {
             for (old_rel, new_rel) in &moved {
-                self.patch_path_index_rename(old_rel, new_rel);
+                self.index.rename(old_rel, new_rel);
             }
             self.reload_active_dir_children();
             self.refresh_all(cx);
@@ -2167,102 +2611,6 @@ impl TaggyApp {
         cx.notify();
     }
 
-    pub fn request_delete_tag_subtree(
-        &mut self,
-        tag_id: TagId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = self
-            .tag_paths
-            .get(&tag_id)
-            .cloned()
-            .or_else(|| {
-                self.tags
-                    .iter()
-                    .find(|t| t.id == tag_id)
-                    .map(|t| t.name.clone())
-            })
-            .unwrap_or_else(|| "tag".to_string());
-        let desc_count = self.count_tag_descendants(tag_id);
-        let detail = if desc_count > 0 {
-            format!("Delete \"{name}\" and {desc_count} descendant tag(s)? This cannot be undone.")
-        } else {
-            format!("Delete \"{name}\" and remove it from all entries?")
-        };
-        self.open_modal(
-            ModalKind::Confirm {
-                title: "Delete Tag Subtree".to_string(),
-                detail,
-                confirm_label: "Delete Subtree".to_string(),
-                action: ConfirmAction::DeleteTagSubtree(tag_id),
-            },
-            "",
-            window,
-            cx,
-        );
-    }
-
-    pub fn request_purge_missing(
-        &mut self,
-        entry_id: EntryId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rel = self
-            .items
-            .iter()
-            .find(|i| i.entry_id == Some(entry_id))
-            .map(|i| i.rel_path.clone())
-            .unwrap_or_else(|| "entry".to_string());
-        self.open_modal(
-            ModalKind::Confirm {
-                title: "Purge Missing Entry".to_string(),
-                detail: format!("Remove \"{rel}\" and its tag metadata permanently?"),
-                confirm_label: "Purge".to_string(),
-                action: ConfirmAction::PurgeMissing(entry_id),
-            },
-            "",
-            window,
-            cx,
-        );
-    }
-
-    pub fn execute_confirm_action(
-        &mut self,
-        action: ConfirmAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_modal(window, cx);
-        match action {
-            ConfirmAction::DeleteTagSubtree(tid) => {
-                self.delete_tag(tid, DeleteTagMode::Cascade, cx);
-            }
-            ConfirmAction::PurgeMissing(eid) => {
-                self.purge_missing(eid, cx);
-            }
-        }
-    }
-
-    fn count_tag_descendants(&self, root_id: TagId) -> usize {
-        let mut stack = vec![root_id];
-        let mut visited = HashSet::new();
-        visited.insert(root_id);
-        let mut count = 0usize;
-        while let Some(cur) = stack.pop() {
-            for t in &self.tags {
-                if t.parent_id == Some(cur) && visited.insert(t.id) {
-                    if !t.is_divider {
-                        count += 1;
-                    }
-                    stack.push(t.id);
-                }
-            }
-        }
-        count
-    }
-
     pub fn create_divider(
         &mut self,
         parent_id: Option<TagId>,
@@ -2364,657 +2712,6 @@ impl TaggyApp {
         }
         cx.notify();
     }
-
-    pub fn merge_tag(&mut self, source_id: TagId, target_id: TagId, cx: &mut Context<Self>) {
-        let target_label = self
-            .tag_paths
-            .get(&target_id)
-            .cloned()
-            .unwrap_or_else(|| "tag".to_string());
-        let Some(ws) = &mut self.workspace else {
-            return;
-        };
-        match ws.merge_tags(source_id, target_id) {
-            Ok(()) => {
-                self.filter_chips.retain(|c| c.tag_id != source_id);
-                self.refresh_all(cx);
-                self.set_flash(FlashSeverity::Info, format!("merged → {target_label}"), cx);
-            }
-            Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-        }
-        cx.notify();
-    }
-
-    fn is_tag_or_descendant(&self, candidate_id: TagId, ancestor_id: TagId) -> bool {
-        let mut cur = Some(candidate_id);
-        let mut guard = 0;
-        while let Some(id) = cur {
-            if id == ancestor_id {
-                return true;
-            }
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
-            cur = self
-                .tags
-                .iter()
-                .find(|t| t.id == id)
-                .and_then(|t| t.parent_id);
-        }
-        false
-    }
-
-    pub fn merge_candidates(&self, source_id: TagId, raw: &str) -> Vec<(TagId, String)> {
-        let lower = raw.trim().to_lowercase();
-        let mut out: Vec<(TagId, String)> = self
-            .tags
-            .iter()
-            .filter(|t| !t.is_divider && !self.is_tag_or_descendant(t.id, source_id))
-            .filter_map(|t| {
-                let path = self.tag_paths.get(&t.id)?;
-                if lower.is_empty() || path.to_lowercase().contains(&lower) {
-                    Some((t.id, path.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        out.sort_by_key(|(_, path)| path.to_lowercase());
-        out.truncate(12);
-        out
-    }
-
-    pub fn pick_relink_target(&mut self, entry_id: EntryId, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: false,
-            prompt: Some("Select Relink Target".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(picked) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                let rel_opt = app
-                    .workspace
-                    .as_ref()
-                    .map(|ws| normalize_rel_path(ws.root(), &picked));
-                let Some(rel_res) = rel_opt else {
-                    return;
-                };
-                match rel_res {
-                    Ok(rel) => {
-                        if let Some(ws) = &mut app.workspace {
-                            match ws.relink_missing(entry_id, &rel) {
-                                Ok(()) => {
-                                    if matches!(app.modal, ModalKind::RelinkEntry(id) if id == entry_id)
-                                    {
-                                        app.modal = ModalKind::None;
-                                    }
-                                    app.refresh_all(cx);
-                                    app.sync_watcher_dirs();
-                                    app.set_flash(
-                                        FlashSeverity::Info,
-                                        format!("relinked → {rel}"),
-                                        cx,
-                                    );
-                                }
-                                Err(err) => {
-                                    app.set_flash(FlashSeverity::Error, err.to_string(), cx);
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        app.set_flash(
-                            FlashSeverity::Error,
-                            format!("target must be inside workspace: {err}"),
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn filtered_recent_workspaces(&self, filter: &str) -> Vec<PathBuf> {
-        let lower = filter.trim().to_lowercase();
-        self.recent
-            .recent
-            .iter()
-            .filter(|p| {
-                lower.is_empty() || p.display().to_string().to_lowercase().contains(&lower)
-            })
-            .cloned()
-            .collect()
-    }
-
-    pub fn open_workspace_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_modal(ModalKind::SwitchWorkspace, "", window, cx);
-    }
-
-    // -------------------------------------------------------------------------
-    // Modal Helpers
-    // -------------------------------------------------------------------------
-
-    pub fn open_modal(
-        &mut self,
-        kind: ModalKind,
-        initial: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.modal = kind;
-        self.context_menu = None;
-        self.modal_cursor = 0;
-        let val = initial.to_string();
-        self.modal_input.update(cx, |s, cx| {
-            s.set_value(val, window, cx);
-            s.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() && self.modal == ModalKind::None {
-            cx.notify();
-            return;
-        }
-        self.modal = ModalKind::None;
-        self.focus_handle.focus(window, cx);
-        cx.notify();
-    }
-
-    pub fn quick_tag_candidates(&self, raw: &str) -> Vec<QuickTagCandidate> {
-        let segment = raw.rsplit_once(',').map(|(_, s)| s).unwrap_or(raw);
-        let trimmed = segment.trim();
-        let lower = trimmed.to_lowercase();
-        let mut out: Vec<String> = self
-            .tag_paths
-            .values()
-            .filter(|fp| lower.is_empty() || fp.to_lowercase().contains(&lower))
-            .cloned()
-            .collect();
-        out.sort_by_key(|s| s.to_lowercase());
-        out.truncate(12);
-        let exact = !trimmed.is_empty()
-            && self
-                .tag_paths
-                .values()
-                .any(|fp| fp.eq_ignore_ascii_case(trimmed));
-        let mut candidates: Vec<QuickTagCandidate> =
-            out.into_iter().map(QuickTagCandidate::Existing).collect();
-        if !trimmed.is_empty() && !exact {
-            candidates.push(QuickTagCandidate::CreateNew(trimmed.to_string()));
-        }
-        candidates
-    }
-
-    pub fn modal_item_count(&self, cx: &App) -> usize {
-        let query = self.modal_input.read(cx).value().to_string();
-        match &self.modal {
-            ModalKind::QuickTag => self.quick_tag_candidates(&query).len(),
-            ModalKind::CommandPalette => self.filtered_commands(query.trim()).len(),
-            ModalKind::QuickJump => self.filtered_quick_jump(query.trim()).len(),
-            ModalKind::SwitchWorkspace => self.filtered_recent_workspaces(query.trim()).len() + 1,
-            ModalKind::MergeTag(source_id) => self.merge_candidates(*source_id, query.trim()).len(),
-            _ => 0,
-        }
-    }
-
-    pub fn move_modal_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.modal_item_count(cx);
-        if count == 0 {
-            self.modal_cursor = 0;
-            return;
-        }
-        let next = (self.modal_cursor as isize + delta).rem_euclid(count as isize) as usize;
-        self.modal_cursor = next;
-        cx.notify();
-    }
-
-    pub fn autocomplete_quick_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal != ModalKind::QuickTag {
-            return;
-        }
-        let query = self.modal_input.read(cx).value().to_string();
-        let candidates = self.quick_tag_candidates(&query);
-        if let Some(cand) = candidates.get(self.modal_cursor) {
-            let text = if let Some((prefix, _)) = query.rsplit_once(',') {
-                format!("{}, {}", prefix.trim_end(), cand.text())
-            } else {
-                cand.text().to_string()
-            };
-            self.modal_input.update(cx, |s, cx| {
-                s.set_value(text, window, cx);
-            });
-            self.modal_cursor = 0;
-            cx.notify();
-        }
-    }
-
-    pub fn jump_to_quick_item(
-        &mut self,
-        item: QuickJumpItem,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_modal(window, cx);
-        match item {
-            QuickJumpItem::Path { rel_path, .. } => {
-                let parent = taggy_core::path::rel_parent(&rel_path).map(ToString::to_string);
-                self.active_dir = parent;
-                self.preview.cancel_pending_thumbs();
-                self.refresh_items(cx);
-
-                // Only clear existing filters if the target entry is excluded by them.
-                let mut found = self.items.iter().position(|i| i.rel_path == rel_path);
-                if found.is_none() {
-                    self.filter_chips.clear();
-                    self.special_terms.clear();
-                    self.search_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    self.refresh_items(cx);
-                    found = self.items.iter().position(|i| i.rel_path == rel_path);
-                }
-
-                self.sync_watcher_dirs();
-                if let Some(idx) = found {
-                    let key = ItemKey::from_browse(&self.items[idx]);
-                    self.selected_keys.clear();
-                    self.selected_keys.insert(key);
-                    self.focused_index = Some(idx);
-                    self.anchor_index = Some(idx);
-                    let offset = usize::from(self.active_dir.is_some() && self.is_browse_mode(cx));
-                    match self.view_mode {
-                        ViewMode::List => {
-                            self.list_scroll
-                                .scroll_to_item(idx + offset, gpui_kit::ScrollStrategy::Center);
-                        }
-                        ViewMode::Grid => {
-                            let cols = self.grid_cols.max(1);
-                            self.grid_scroll.scroll_to_item(
-                                (idx + offset) / cols,
-                                gpui_kit::ScrollStrategy::Center,
-                            );
-                        }
-                    }
-                    self.refresh_preview(cx);
-                }
-            }
-            QuickJumpItem::Tag(tid) => {
-                self.set_tag_filter(tid, false, false, cx);
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn submit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_modal_inner(false, window, cx);
-    }
-
-    pub fn submit_modal_inner(
-        &mut self,
-        keep_open: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let text = self.modal_input.read(cx).value().to_string();
-        let trimmed = text.trim().to_string();
-        let kind = self.modal.clone();
-
-        match kind {
-            ModalKind::None => (),
-            ModalKind::QuickTag => {
-                if trimmed.contains(',') {
-                    self.apply_quick_tag_text(&trimmed, cx);
-                } else {
-                    let candidates = self.quick_tag_candidates(&trimmed);
-                    if let Some(cand) = candidates
-                        .get(self.modal_cursor)
-                        .or_else(|| candidates.first())
-                    {
-                        let target = cand.text().to_string();
-                        self.apply_quick_tag_text(&target, cx);
-                    } else if !trimmed.is_empty() {
-                        self.apply_quick_tag_text(&trimmed, cx);
-                    }
-                }
-                if keep_open {
-                    self.modal_cursor = 0;
-                    self.modal_input.update(cx, |s, cx| {
-                        s.set_value("", window, cx);
-                        s.focus(window, cx);
-                    });
-                    cx.notify();
-                } else {
-                    self.close_modal(window, cx);
-                }
-            }
-            ModalKind::CommandPalette => {
-                let cmds = self.filtered_commands(&trimmed);
-                if let Some(cmd) = cmds.get(self.modal_cursor).or_else(|| cmds.first()) {
-                    let id = cmd.id;
-                    self.close_modal(window, cx);
-                    self.run_command(id, window, cx);
-                } else {
-                    self.close_modal(window, cx);
-                }
-            }
-            ModalKind::QuickJump => {
-                let items = self.filtered_quick_jump(&trimmed);
-                if let Some(item) = items.get(self.modal_cursor).or_else(|| items.first()) {
-                    self.jump_to_quick_item(item.clone(), window, cx);
-                } else {
-                    self.close_modal(window, cx);
-                }
-            }
-            ModalKind::SwitchWorkspace => {
-                let recents = self.filtered_recent_workspaces(&trimmed);
-                if let Some(path) = recents.get(self.modal_cursor) {
-                    let path = path.clone();
-                    self.close_modal(window, cx);
-                    self.open_workspace_path(&path, cx);
-                } else {
-                    self.close_modal(window, cx);
-                    self.prompt_open_workspace(cx);
-                }
-            }
-            ModalKind::Confirm { action, .. } => {
-                self.execute_confirm_action(action, window, cx);
-            }
-            ModalKind::RenamePath(old_rel) => {
-                if !trimmed.is_empty()
-                    && let Some(ws) = &mut self.workspace
-                {
-                    match ws.rename_path(&old_rel, &trimmed) {
-                        Ok(new_rel) => {
-                            self.patch_path_index_rename(&old_rel, &new_rel);
-                            self.reload_active_dir_children();
-                            self.refresh_all(cx);
-                        }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                    }
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::NewFolder => {
-                if !trimmed.is_empty() {
-                    let parent = self.active_dir.clone();
-                    if let Some(ws) = &mut self.workspace {
-                        match ws.create_dir(parent.as_deref(), &trimmed) {
-                            Ok(new_rel) => {
-                                self.patch_path_index_add(new_rel, EntryKind::Dir);
-                                self.reload_active_dir_children();
-                                self.refresh_all(cx);
-                            }
-                            Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                        }
-                    }
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::NewTag(parent_id) => {
-                if !trimmed.is_empty()
-                    && let Some(ws) = &mut self.workspace
-                {
-                    let res = if trimmed.contains('/') {
-                        ws.ensure_tag_path_under(parent_id, &trimmed)
-                    } else {
-                        ws.create_tag(parent_id, &trimmed, None)
-                    };
-                    match res {
-                        Ok(_) => {
-                            if let Some(pid) = parent_id {
-                                self.expanded_tags.insert(pid);
-                            }
-                            self.refresh_all(cx);
-                        }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                    }
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::RenameTag(tag_id) => {
-                let is_divider = self.tags.iter().any(|t| t.id == tag_id && t.is_divider);
-                if is_divider || !trimmed.is_empty() {
-                    self.rename_tag(tag_id, &trimmed, cx);
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::RecolorTag(tag_id) => {
-                let color = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                };
-                self.recolor_tag(tag_id, color, cx);
-                self.close_modal(window, cx);
-            }
-            ModalKind::MergeTag(source_id) => {
-                let cands = self.merge_candidates(source_id, &trimmed);
-                if let Some((target_id, _)) = cands.get(self.modal_cursor).or_else(|| cands.first())
-                {
-                    let target_id = *target_id;
-                    self.merge_tag(source_id, target_id, cx);
-                } else if !trimmed.is_empty()
-                    && let Some(ws) = &mut self.workspace
-                {
-                    match ws.resolve_tag_path(&trimmed) {
-                        Ok(Some(target_id)) => {
-                            self.merge_tag(source_id, target_id, cx);
-                        }
-                        Ok(None) => {
-                            self.set_flash(
-                                FlashSeverity::Warn,
-                                format!("tag not found: {trimmed}"),
-                                cx,
-                            );
-                        }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                    }
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::RelinkEntry(eid) => {
-                if !trimmed.is_empty()
-                    && let Some(ws) = &mut self.workspace
-                {
-                    match ws.relink_missing(eid, &trimmed) {
-                        Ok(()) => {
-                            self.refresh_all(cx);
-                            self.sync_watcher_dirs();
-                            self.set_flash(
-                                FlashSeverity::Info,
-                                format!("relinked → {trimmed}"),
-                                cx,
-                            );
-                        }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                    }
-                }
-                self.close_modal(window, cx);
-            }
-        }
-    }
-
-    fn command_available(&self, id: CommandId) -> bool {
-        let has_ws = self.workspace.is_some();
-        let focused_missing = self
-            .focused_item()
-            .is_some_and(|e| e.status == EntryStatus::Missing && e.entry_id.is_some());
-        let focused_present = self
-            .focused_item()
-            .is_some_and(|e| e.status == EntryStatus::Present);
-        let single_tag_filter = self.filter_chips.len() == 1;
-        match id {
-            CommandId::OpenWorkspace | CommandId::SwitchWorkspace => true,
-            CommandId::InitWorkspace => self.uninitialized_dir.is_some(),
-            CommandId::NewFolder
-            | CommandId::NewTag
-            | CommandId::NewDivider
-            | CommandId::Reconcile
-            | CommandId::FilterUntagged => has_ws,
-            CommandId::FilterMissing => {
-                has_ws
-                    && (self.missing_count > 0
-                        || self
-                            .special_terms
-                            .contains(&Term::Status(EntryStatus::Missing)))
-            }
-            CommandId::ClearFilters => {
-                has_ws
-                    && (!self.filter_chips.is_empty()
-                        || !self.special_terms.is_empty()
-                        || self.active_dir.is_some())
-            }
-            CommandId::RelinkMissing | CommandId::PurgeMissing => has_ws && focused_missing,
-            CommandId::DeleteActiveTag | CommandId::MergeActiveTag => has_ws && single_tag_filter,
-            CommandId::RevealInFileManager => has_ws && focused_present,
-            CommandId::CopyPlainPaths => has_ws && !self.selected_or_focused_targets().is_empty(),
-        }
-    }
-
-    pub fn filtered_commands(&self, filter: &str) -> Vec<CommandItem> {
-        let f = filter.to_lowercase();
-        ALL_COMMANDS
-            .iter()
-            .copied()
-            .filter(|c| self.command_available(c.id))
-            .filter(|c| f.is_empty() || c.label.to_lowercase().contains(&f))
-            .collect()
-    }
-
-    /// Searches all active non-group tags (including collapsed children) via `self.tag_paths`.
-    /// Path matches rank exact filename > filename prefix > filename substring > full path substring.
-    pub fn filtered_quick_jump(&self, filter: &str) -> Vec<QuickJumpItem> {
-        let f = filter.to_lowercase();
-        let mut ranked_paths: Vec<(u8, usize, String, bool)> = Vec::new();
-        let mut push_candidate = |rel_path: &str, is_dir: bool| {
-            let rel_lower = rel_path.to_lowercase();
-            let rank = if f.is_empty() {
-                0
-            } else {
-                let name_lower = taggy_core::path::rel_name(&rel_lower);
-                if name_lower == f {
-                    0
-                } else if name_lower.starts_with(&f) {
-                    1
-                } else if name_lower.contains(&f) {
-                    2
-                } else if rel_lower.contains(&f) {
-                    3
-                } else {
-                    return;
-                }
-            };
-            ranked_paths.push((rank, rel_path.len(), rel_path.to_string(), is_dir));
-        };
-
-        if !self.path_index.is_empty() {
-            for s in &self.path_index {
-                push_candidate(&s.rel_path, s.kind == EntryKind::Dir);
-            }
-        } else {
-            for i in &self.items {
-                push_candidate(&i.rel_path, i.kind == EntryKind::Dir);
-            }
-        }
-        if !f.is_empty() {
-            ranked_paths.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.to_lowercase().cmp(&b.2.to_lowercase()))
-            });
-        }
-        let mut out: Vec<QuickJumpItem> = ranked_paths
-            .into_iter()
-            .take(18)
-            .map(|(_, _, rel_path, is_dir)| QuickJumpItem::Path { rel_path, is_dir })
-            .collect();
-
-        for tag in &self.tags {
-            if tag.is_divider {
-                continue;
-            }
-            if let Some(full_path) = self.tag_paths.get(&tag.id)
-                && (f.is_empty() || full_path.to_lowercase().contains(&f))
-            {
-                out.push(QuickJumpItem::Tag(tag.id));
-                if out.len() >= 28 {
-                    break;
-                }
-            }
-        }
-        out
-    }
-
-    pub fn run_command(&mut self, id: CommandId, window: &mut Window, cx: &mut Context<Self>) {
-        match id {
-            CommandId::OpenWorkspace => self.prompt_open_workspace(cx),
-            CommandId::SwitchWorkspace => self.open_workspace_switcher(window, cx),
-            CommandId::InitWorkspace => self.init_current_dir(cx),
-            CommandId::NewFolder => self.open_modal(ModalKind::NewFolder, "", window, cx),
-            CommandId::NewTag => self.open_modal(ModalKind::NewTag(None), "", window, cx),
-            CommandId::NewDivider => {
-                self.create_divider(None, None, cx);
-            }
-            CommandId::Reconcile => self.reconcile_now(cx),
-            CommandId::FilterMissing => {
-                self.toggle_special_term(Term::Status(EntryStatus::Missing), cx);
-            }
-            CommandId::FilterUntagged => {
-                self.toggle_special_term(Term::Untagged, cx);
-            }
-            CommandId::ClearFilters => self.clear_all_filters(window, cx),
-            CommandId::RelinkMissing => {
-                if let Some(item) = self
-                    .focused_item()
-                    .filter(|e| e.status == EntryStatus::Missing)
-                    && let Some(eid) = item.entry_id
-                {
-                    let rel = item.rel_path.clone();
-                    self.open_modal(ModalKind::RelinkEntry(eid), &rel, window, cx);
-                }
-            }
-            CommandId::PurgeMissing => {
-                if let Some(item) = self
-                    .focused_item()
-                    .filter(|e| e.status == EntryStatus::Missing)
-                    && let Some(eid) = item.entry_id
-                {
-                    self.request_purge_missing(eid, window, cx);
-                }
-            }
-            CommandId::DeleteActiveTag => {
-                if self.filter_chips.len() == 1 {
-                    let tid = self.filter_chips[0].tag_id;
-                    self.delete_tag(tid, DeleteTagMode::PromoteChildren, cx);
-                } else {
-                    self.set_flash(FlashSeverity::Warn, "select 1 tag filter", cx);
-                    cx.notify();
-                }
-            }
-            CommandId::MergeActiveTag => {
-                if self.filter_chips.len() == 1 {
-                    let tid = self.filter_chips[0].tag_id;
-                    self.open_modal(ModalKind::MergeTag(tid), "", window, cx);
-                } else {
-                    self.set_flash(FlashSeverity::Warn, "select 1 tag filter", cx);
-                    cx.notify();
-                }
-            }
-            CommandId::RevealInFileManager => self.reveal_selected_in_file_manager(cx),
-            CommandId::CopyPlainPaths => self.copy_plain_paths(cx),
-        }
-    }
 }
 
 fn probe_media_batch(root: &Path, rels: &[String], need_dims: bool) -> Vec<MediaDimsRow> {
@@ -3040,219 +2737,4 @@ fn probe_media_batch(root: &Path, rels: &[String], need_dims: bool) -> Vec<Media
             Some((rel.clone(), sz, mt, dims))
         })
         .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandId {
-    OpenWorkspace,
-    SwitchWorkspace,
-    InitWorkspace,
-    NewFolder,
-    NewTag,
-    NewDivider,
-    Reconcile,
-    FilterMissing,
-    FilterUntagged,
-    ClearFilters,
-    RelinkMissing,
-    PurgeMissing,
-    DeleteActiveTag,
-    MergeActiveTag,
-    RevealInFileManager,
-    CopyPlainPaths,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CommandItem {
-    pub id: CommandId,
-    pub label: &'static str,
-    pub shortcut: Option<&'static str>,
-}
-
-#[cfg(target_os = "macos")]
-pub const ALL_COMMANDS: &[CommandItem] = &[
-    CommandItem {
-        id: CommandId::SwitchWorkspace,
-        label: "Switch Workspace…",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::OpenWorkspace,
-        label: "Open Workspace",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::InitWorkspace,
-        label: "Init .taggy",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::NewFolder,
-        label: "New Folder",
-        shortcut: Some("⌘⇧N"),
-    },
-    CommandItem {
-        id: CommandId::NewTag,
-        label: "New Tag",
-        shortcut: Some("⌘⇧T"),
-    },
-    CommandItem {
-        id: CommandId::NewDivider,
-        label: "New Divider",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::Reconcile,
-        label: "Reconcile",
-        shortcut: Some("⌘R"),
-    },
-    CommandItem {
-        id: CommandId::RevealInFileManager,
-        label: "Reveal in Finder",
-        shortcut: Some("⌘⌥R"),
-    },
-    CommandItem {
-        id: CommandId::CopyPlainPaths,
-        label: "Copy Plain Path(s)",
-        shortcut: Some("⌘⇧C"),
-    },
-    CommandItem {
-        id: CommandId::FilterMissing,
-        label: "Filter Missing",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::FilterUntagged,
-        label: "Filter Untagged",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::ClearFilters,
-        label: "Clear Filters",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::RelinkMissing,
-        label: "Relink Missing",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::PurgeMissing,
-        label: "Purge Missing",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::DeleteActiveTag,
-        label: "Delete Active Tag",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::MergeActiveTag,
-        label: "Merge Active Tag…",
-        shortcut: None,
-    },
-];
-
-#[cfg(not(target_os = "macos"))]
-pub const ALL_COMMANDS: &[CommandItem] = &[
-    CommandItem {
-        id: CommandId::SwitchWorkspace,
-        label: "Switch Workspace…",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::OpenWorkspace,
-        label: "Open Workspace",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::InitWorkspace,
-        label: "Init .taggy",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::NewFolder,
-        label: "New Folder",
-        shortcut: Some("Ctrl+Shift+N"),
-    },
-    CommandItem {
-        id: CommandId::NewTag,
-        label: "New Tag",
-        shortcut: Some("Ctrl+Shift+T"),
-    },
-    CommandItem {
-        id: CommandId::NewDivider,
-        label: "New Divider",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::Reconcile,
-        label: "Reconcile",
-        shortcut: Some("Ctrl+R"),
-    },
-    CommandItem {
-        id: CommandId::RevealInFileManager,
-        label: "Reveal in File Manager",
-        shortcut: Some("Ctrl+Alt+R"),
-    },
-    CommandItem {
-        id: CommandId::CopyPlainPaths,
-        label: "Copy Plain Path(s)",
-        shortcut: Some("Ctrl+Shift+C"),
-    },
-    CommandItem {
-        id: CommandId::FilterMissing,
-        label: "Filter Missing",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::FilterUntagged,
-        label: "Filter Untagged",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::ClearFilters,
-        label: "Clear Filters",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::RelinkMissing,
-        label: "Relink Missing",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::PurgeMissing,
-        label: "Purge Missing",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::DeleteActiveTag,
-        label: "Delete Active Tag",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::MergeActiveTag,
-        label: "Merge Active Tag…",
-        shortcut: None,
-    },
-];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QuickTagCandidate {
-    Existing(String),
-    CreateNew(String),
-}
-
-impl QuickTagCandidate {
-    pub fn text(&self) -> &str {
-        match self {
-            QuickTagCandidate::Existing(s) | QuickTagCandidate::CreateNew(s) => s,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum QuickJumpItem {
-    Path { rel_path: String, is_dir: bool },
-    Tag(TagId),
 }

@@ -24,8 +24,8 @@ pub use id::{DeviceId, EntryId, OpId, TagId};
 pub use oplog::{DeleteTagMode, DomainState, EntryKind, EntryStatus, Op, OpKind};
 pub use os_id::OsFileId;
 pub use query::{
-    DirScope, ImageOrientation, QuerySpec, RangeFilter, SortOrder, Term, eval_groups_in_mem,
-    matches_dir_scope,
+    DirScope, ImageOrientation, MAX_QUERY_RESULTS, QueryOutput, QuerySpec, RangeFilter, SortOrder,
+    Term, eval_groups_in_mem, matches_dir_scope,
 };
 pub use reconciler::{
     ComputedFingerprint, MissingReconcileInput, ReconcilePlan, ReconcileReport, VerifyReport,

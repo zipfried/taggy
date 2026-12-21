@@ -1,4 +1,6 @@
-use std::collections::{BTreeSet, HashSet};
+#[cfg(not(windows))]
+use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
@@ -10,9 +12,16 @@ use crate::config::WorkspaceConfig;
 use crate::error::Result;
 use crate::id::DeviceId;
 use crate::path::TAGGY_DIR;
+#[cfg(not(windows))]
 use crate::workspace_fs::{oplog_dir, taggy_dir};
 
+#[cfg(not(windows))]
 const MAX_WATCHED_DIRS: usize = 512;
+
+enum WorkerMsg {
+    Raw(notify::Result<Event>),
+    Stop,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
@@ -20,15 +29,20 @@ pub enum WatchEvent {
     OplogChanged,
 }
 
-/// Scoped non-recursive filesystem watcher.
-/// Watches only `.taggy`, `.taggy/oplog`, the workspace root,
-/// and the active/managed directories (capped at `MAX_WATCHED_DIRS`) so giant repositories
-/// never exhaust OS `inotify` watch limits or stall window startup.
+/// Filesystem watcher with platform-appropriate watch strategy:
+/// - On Windows, watches the workspace root recursively with a single handle so
+///   `ReadDirectoryChangesW` never blocks external renames of subdirectories.
+/// - On Linux/macOS, watches `.taggy`, `.taggy/oplog`, the workspace root, and
+///   prioritized active/managed directories non-recursively (capped at `MAX_WATCHED_DIRS`)
+///   so giant repositories never exhaust OS `inotify` watch limits.
 pub struct WorkspaceWatcher {
+    #[allow(dead_code)]
     watcher: RecommendedWatcher,
+    #[cfg(not(windows))]
     fixed_dirs: HashSet<PathBuf>,
+    #[cfg(not(windows))]
     dynamic_dirs: HashSet<PathBuf>,
-    stop_tx: Option<mpsc::Sender<()>>,
+    stop_tx: Option<mpsc::Sender<WorkerMsg>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -40,27 +54,39 @@ impl WorkspaceWatcher {
         initial_dirs: Vec<PathBuf>,
         debounce: Duration,
     ) -> Result<(Self, Receiver<WatchEvent>)> {
-        let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
+        let (msg_tx, msg_rx) = mpsc::channel::<WorkerMsg>();
+        let stop_tx = msg_tx.clone();
         let (out_tx, out_rx) = mpsc::channel::<WatchEvent>();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
         let mut watcher = notify::recommended_watcher(move |res| {
-            let _ = raw_tx.send(res);
+            let _ = msg_tx.send(WorkerMsg::Raw(res));
         })?;
 
-        let mut fixed_dirs = HashSet::new();
-        for dir in [root.clone(), taggy_dir(&root), oplog_dir(&root)] {
-            if dir.is_dir() && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
-                fixed_dirs.insert(dir);
+        #[cfg(windows)]
+        {
+            let _ = initial_dirs;
+            if root.is_dir() {
+                watcher.watch(&root, RecursiveMode::Recursive)?;
             }
         }
 
-        let mut dynamic_dirs = HashSet::new();
-        for dir in select_prioritized_dirs(initial_dirs, &fixed_dirs, MAX_WATCHED_DIRS) {
-            if dynamic_dirs.insert(dir.clone()) {
-                let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+        #[cfg(not(windows))]
+        let (fixed_dirs, dynamic_dirs) = {
+            let mut fixed_dirs = HashSet::new();
+            for dir in [root.clone(), taggy_dir(&root), oplog_dir(&root)] {
+                if dir.is_dir() && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                    fixed_dirs.insert(dir);
+                }
             }
-        }
+
+            let mut dynamic_dirs = HashSet::new();
+            for dir in select_prioritized_dirs(initial_dirs, &fixed_dirs, MAX_WATCHED_DIRS) {
+                if dynamic_dirs.insert(dir.clone()) {
+                    let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+                }
+            }
+            (fixed_dirs, dynamic_dirs)
+        };
 
         let own_oplog_name = format!("{own_device_id}.jsonl");
         let cfg = WorkspaceConfig {
@@ -76,19 +102,24 @@ impl WorkspaceWatcher {
             let max_wait = debounce.saturating_mul(3);
 
             loop {
-                if stop_rx.try_recv().is_ok() {
-                    break;
-                }
                 let has_pending = !pending_fs.is_empty() || pending_oplog;
-                let timeout = if !has_pending {
-                    Duration::from_millis(100)
-                } else if let Some(start) = first_pending {
-                    max_wait.saturating_sub(start.elapsed()).min(debounce)
+                let received = if !has_pending {
+                    match msg_rx.recv() {
+                        Ok(msg) => Ok(msg),
+                        Err(_) => break,
+                    }
                 } else {
-                    debounce
+                    let timeout = if let Some(start) = first_pending {
+                        max_wait.saturating_sub(start.elapsed()).min(debounce)
+                    } else {
+                        debounce
+                    };
+                    msg_rx.recv_timeout(timeout)
                 };
-                let flush = match raw_rx.recv_timeout(timeout) {
-                    Ok(Ok(event)) => {
+
+                let flush = match received {
+                    Ok(WorkerMsg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(WorkerMsg::Raw(Ok(event))) => {
                         for path in event.paths {
                             match classify_path(&worker_root, &path, &own_oplog_name, &cfg) {
                                 PathClass::Ignore => {}
@@ -108,9 +139,8 @@ impl WorkspaceWatcher {
                         }
                         first_pending.is_some_and(|start| start.elapsed() >= max_wait)
                     }
-                    Ok(Err(_)) => false,
+                    Ok(WorkerMsg::Raw(Err(_))) => false,
                     Err(RecvTimeoutError::Timeout) => true,
-                    Err(RecvTimeoutError::Disconnected) => break,
                 };
                 if flush {
                     first_pending = None;
@@ -134,7 +164,9 @@ impl WorkspaceWatcher {
         Ok((
             Self {
                 watcher,
+                #[cfg(not(windows))]
                 fixed_dirs,
+                #[cfg(not(windows))]
                 dynamic_dirs,
                 stop_tx: Some(stop_tx),
                 worker: Some(worker),
@@ -145,29 +177,38 @@ impl WorkspaceWatcher {
 
     /// Incrementally update the dynamic non-recursive watched directory set,
     /// preserving caller priority order (so active dir is never evicted by the cap).
+    /// On Windows, the workspace root is already watched recursively to avoid locking
+    /// subdirectories against external renames, so this is a no-op.
     pub fn update_watched_dirs(&mut self, dirs: Vec<PathBuf>) {
-        let desired: HashSet<PathBuf> =
-            select_prioritized_dirs(dirs, &self.fixed_dirs, MAX_WATCHED_DIRS)
-                .into_iter()
-                .collect();
-
-        let to_remove: Vec<PathBuf> = self
-            .dynamic_dirs
-            .difference(&desired)
-            .cloned()
-            .collect();
-        for dir in to_remove {
-            let _ = self.watcher.unwatch(&dir);
-            self.dynamic_dirs.remove(&dir);
+        #[cfg(windows)]
+        {
+            let _ = dirs;
         }
+        #[cfg(not(windows))]
+        {
+            let desired: HashSet<PathBuf> =
+                select_prioritized_dirs(dirs, &self.fixed_dirs, MAX_WATCHED_DIRS)
+                    .into_iter()
+                    .collect();
 
-        let to_add: Vec<PathBuf> = desired
-            .difference(&self.dynamic_dirs)
-            .cloned()
-            .collect();
-        for dir in to_add {
-            if self.watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
-                self.dynamic_dirs.insert(dir);
+            let to_remove: Vec<PathBuf> = self
+                .dynamic_dirs
+                .difference(&desired)
+                .cloned()
+                .collect();
+            for dir in to_remove {
+                let _ = self.watcher.unwatch(&dir);
+                self.dynamic_dirs.remove(&dir);
+            }
+
+            let to_add: Vec<PathBuf> = desired
+                .difference(&self.dynamic_dirs)
+                .cloned()
+                .collect();
+            for dir in to_add {
+                if self.watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                    self.dynamic_dirs.insert(dir);
+                }
             }
         }
     }
@@ -176,7 +217,7 @@ impl WorkspaceWatcher {
 impl Drop for WorkspaceWatcher {
     fn drop(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(WorkerMsg::Stop);
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -184,6 +225,7 @@ impl Drop for WorkspaceWatcher {
     }
 }
 
+#[cfg(not(windows))]
 fn select_prioritized_dirs(
     dirs: Vec<PathBuf>,
     fixed: &HashSet<PathBuf>,
@@ -361,5 +403,30 @@ mod tests {
             }
         }
         assert!(saw_rename, "expected FsChanged for ancestor rename");
+    }
+
+    #[test]
+    fn watcher_drop_returns_without_blocking() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cfg = init_workspace(&root).unwrap();
+        let own_dev = crate::workspace_fs::load_or_init_device_id(&root).unwrap();
+
+        let (watcher, _rx) = WorkspaceWatcher::start(
+            root,
+            own_dev,
+            cfg.ignore_patterns,
+            Vec::new(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        drop(watcher);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "watcher drop blocked too long: {:?}",
+            start.elapsed()
+        );
     }
 }

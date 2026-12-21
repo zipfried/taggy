@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
     AppContext, ClickEvent, Context, ExternalDragPayload, FileDragPaths, InteractiveElement,
@@ -7,7 +8,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px, rgba,
     uniform_list,
 };
-use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
+use taggy_core::{EntryKind, EntryStatus, SortOrder, path::join_rel_path};
 
 use crate::model::{ContextMenuTarget, DragEntries, ItemKey, ViewMode, format_bytes};
 use crate::preview::PreviewKind;
@@ -26,6 +27,9 @@ const GRID_THUMB_H: f32 = 108.0;
 const GRID_FOOTER_H: f32 = 36.0;
 const GRID_CARD_H: f32 = GRID_THUMB_H + GRID_FOOTER_H;
 const GRID_ROW_H: f32 = GRID_CARD_H + GRID_GAP;
+const LIST_HEADER_H: f32 = 20.0;
+const LIST_SIZE_COL_W: f32 = 56.0;
+const LIST_MODIFIED_COL_W: f32 = 108.0;
 
 pub fn render_main_pane(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     if app.workspace.is_none() {
@@ -277,12 +281,134 @@ fn render_parent_list_row(cx: &mut Context<TaggyApp>) -> impl IntoElement {
         }))
 }
 
+fn render_list_header(sort_order: SortOrder, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+    let name_ind = match sort_order {
+        SortOrder::NameAsc => " ↑",
+        SortOrder::NameDesc => " ↓",
+        _ => "",
+    };
+    let size_ind = if sort_order == SortOrder::SizeDesc {
+        " ↓"
+    } else {
+        ""
+    };
+    let date_ind = if sort_order == SortOrder::ModifiedDesc {
+        " ↓"
+    } else {
+        ""
+    };
+    let name_active = matches!(sort_order, SortOrder::NameAsc | SortOrder::NameDesc);
+    let size_active = sort_order == SortOrder::SizeDesc;
+    let date_active = sort_order == SortOrder::ModifiedDesc;
+
+    div()
+        .id("list-col-header")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .w_full()
+        .h(px(LIST_HEADER_H))
+        .pl(px(10.0))
+        .pr_2()
+        .gap_2()
+        .border_b_1()
+        .border_color(c(BORDER))
+        .bg(c(BG_SURFACE))
+        .text_xs()
+        .child(
+            div()
+                .id("col-sort-name")
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .text_color(c(if name_active { TEXT_PRIMARY } else { TEXT_MUTED }))
+                .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                .child(format!("Name{name_ind}"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = match this.sort_order {
+                        SortOrder::NameAsc => SortOrder::NameDesc,
+                        _ => SortOrder::NameAsc,
+                    };
+                    this.set_sort_order(next, cx);
+                })),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(c(TEXT_MUTED))
+                .child("Tags"),
+        )
+        .child(
+            div()
+                .id("col-sort-size")
+                .w(px(LIST_SIZE_COL_W))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .cursor_pointer()
+                .text_color(c(if size_active { TEXT_PRIMARY } else { TEXT_MUTED }))
+                .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                .child(format!("Size{size_ind}"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = if this.sort_order == SortOrder::SizeDesc {
+                        SortOrder::NameAsc
+                    } else {
+                        SortOrder::SizeDesc
+                    };
+                    this.set_sort_order(next, cx);
+                })),
+        )
+        .child(
+            div()
+                .id("col-sort-date")
+                .w(px(LIST_MODIFIED_COL_W))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .cursor_pointer()
+                .text_color(c(if date_active { TEXT_PRIMARY } else { TEXT_MUTED }))
+                .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                .child(format!("Modified{date_ind}"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = if this.sort_order == SortOrder::ModifiedDesc {
+                        SortOrder::NameAsc
+                    } else {
+                        SortOrder::ModifiedDesc
+                    };
+                    this.set_sort_order(next, cx);
+                })),
+        )
+}
+
+fn format_mtime_compact(mtime_ms: i64) -> String {
+    let secs = mtime_ms.div_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
 fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let browse_mode = app.is_browse_mode(cx);
     let show_parent = app.active_dir.is_some() && browse_mode;
     let is_empty = app.items.is_empty();
     let count = app.items.len() + usize::from(show_parent);
     let ws_root: Option<PathBuf> = app.workspace.as_ref().map(|w| w.root().to_path_buf());
+    let sort_order = app.sort_order;
+    let mono_font = cx.theme().mono_font_family.clone();
 
     div()
         .id("file-list-wrap")
@@ -291,18 +417,21 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
         .flex_1()
         .h_full()
         .bg(c(BG_BASE))
+        .child(render_list_header(sort_order, cx))
         .when(is_empty, |el| {
             el.when(show_parent, |e| e.child(render_parent_list_row(cx)))
                 .child(render_no_items_state(browse_mode, cx))
         })
         .when(!is_empty, |el| {
+            let root_for_rows = ws_root.clone();
+            let mono_for_rows = mono_font.clone();
             el.child(
                 uniform_list(
                     "file-list",
                     count,
                     cx.processor(move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
                         let mut rows = Vec::with_capacity(range.len());
-                        let root_ref = ws_root.as_deref();
+                        let root_ref = root_for_rows.as_deref();
                         let offset = usize::from(show_parent);
 
                         for raw_idx in range {
@@ -380,6 +509,13 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                 "—".to_string()
                             } else {
                                 item.size.map(format_bytes).unwrap_or_default()
+                            };
+                            let mtime_text = if is_missing || kind == EntryKind::Dir {
+                                "—".to_string()
+                            } else {
+                                item.mtime_ms
+                                    .map(format_mtime_compact)
+                                    .unwrap_or_else(|| "—".to_string())
                             };
 
                             let display_name = if browse_mode {
@@ -555,7 +691,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                 })
                                 .child(
                                     div()
-                                        .w(px(56.0))
+                                        .w(px(LIST_SIZE_COL_W))
                                         .flex_shrink_0()
                                         .flex()
                                         .justify_end()
@@ -566,6 +702,17 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                             TEXT_MUTED
                                         }))
                                         .child(size_text),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(LIST_MODIFIED_COL_W))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .font_family(mono_for_rows.clone())
+                                        .text_xs()
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(mtime_text),
                                 );
                             rows.push(row.into_any_element());
                         }

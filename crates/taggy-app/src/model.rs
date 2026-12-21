@@ -78,6 +78,7 @@ pub enum ModalKind {
 pub enum ContextMenuTarget {
     Tag(TagId),
     TagSidebarEmpty,
+    Dir(String),
     Entry(taggy_core::BrowseItem),
 }
 

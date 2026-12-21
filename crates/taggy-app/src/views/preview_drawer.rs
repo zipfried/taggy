@@ -3,14 +3,15 @@ use std::collections::HashMap;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    ClickEvent, Context, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px, rgba,
+    ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
+    prelude::FluentBuilder, px, rgba,
 };
 use taggy_core::{EntryKind, EntryStatus};
 
 use crate::model::{FlashSeverity, ModalKind, format_bytes};
 use crate::preview::{PreviewData, PreviewKind, format_duration};
-use crate::state::TaggyApp;
+use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_SURFACE, BORDER, DANGER,
     OVERLAY_BADGE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c, tag_color_for,
@@ -30,6 +31,15 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
         Some(PreviewData::Audio { path, .. }) => app.preview.audio_player.is_playing(path),
         _ => false,
     };
+    let audio_progress = if is_audio_playing {
+        app.preview.audio_player.progress()
+    } else {
+        None
+    };
+    let can_seek = app.preview.audio_player.can_seek();
+    let is_resizing = app
+        .active_resize
+        .is_some_and(|r| r.side == ResizeSide::Preview);
 
     let tag_paths = app.tag_paths.clone();
     let tag_has_parent: HashMap<_, _> = app
@@ -42,6 +52,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
 
     let drawer = div()
         .id("preview-drawer")
+        .relative()
         .flex()
         .flex_col()
         .flex_shrink_0()
@@ -50,7 +61,27 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
         .bg(c(BG_SURFACE))
         .border_l_1()
         .border_color(c(BORDER))
-        .overflow_hidden();
+        .overflow_hidden()
+        .child(
+            div()
+                .id("preview-resize-handle")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(4.0))
+                .cursor_col_resize()
+                .when(is_resizing, |s| s.bg(c(ACCENT)))
+                .hover(|s| s.bg(c(ACCENT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.start_resize(ResizeSide::Preview, ev.position.x.into());
+                        cx.notify();
+                    }),
+                ),
+        );
 
     let Some(entry) = entry else {
         return drawer
@@ -372,6 +403,10 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                             peaks,
                         } => {
                             let play_path = path.clone();
+                            let duration_ms = (duration_secs * 1000.0).max(0.0) as u64;
+                            let duration_ms_opt = (duration_ms > 0).then_some(duration_ms);
+                            let bar_count = peaks.len().max(1);
+                            let seek_enabled = can_seek && duration_ms > 0;
                             body.child(
                                 div()
                                     .flex()
@@ -382,7 +417,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                     .bg(c(BG_BASE))
                                     .border_1()
                                     .border_color(c(BORDER))
-                                    // 48-bar Ableton-style waveform
+                                    // 48-bar Ableton-style waveform with progress and click-to-seek
                                     .child(
                                         div()
                                             .flex()
@@ -390,17 +425,51 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .justify_between()
                                             .h(px(56.0))
                                             .gap(px(1.5))
-                                            .children(peaks.into_iter().map(|p| {
+                                            .children(peaks.into_iter().enumerate().map(|(i, p)| {
                                                 let h = (p * 52.0).max(3.0);
+                                                let frac = i as f32 / bar_count as f32;
+                                                let is_played = is_audio_playing
+                                                    && audio_progress
+                                                        .map(|prog| frac <= prog)
+                                                        .unwrap_or(true);
+                                                let seek_path = path.clone();
+                                                let offset_ms = (((i as f32 + 0.5)
+                                                    / bar_count as f32)
+                                                    * duration_ms as f32)
+                                                    as u64;
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "wf-bar-{i}"
+                                                    )))
                                                     .flex_1()
-                                                    .h(px(h))
-                                                    .rounded(px(1.0))
-                                                    .bg(c(if is_audio_playing {
-                                                        ACCENT
-                                                    } else {
-                                                        TEXT_MUTED
-                                                    }))
+                                                    .h_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(seek_enabled, |el| {
+                                                        el.cursor_pointer()
+                                                            .tooltip(text_tooltip("Click to seek"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.seek_audio(
+                                                                        seek_path.clone(),
+                                                                        offset_ms,
+                                                                        duration_ms_opt,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(h))
+                                                            .rounded(px(1.0))
+                                                            .bg(c(if is_played {
+                                                                ACCENT
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            })),
+                                                    )
                                             })),
                                     )
                                     // Transport strip
@@ -453,8 +522,9 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                             {
                                                                 this.stop_audio(cx);
                                                             } else {
-                                                                this.play_audio(
+                                                                this.play_audio_with_duration(
                                                                     play_path.clone(),
+                                                                    duration_ms_opt,
                                                                     cx,
                                                                 );
                                                             }

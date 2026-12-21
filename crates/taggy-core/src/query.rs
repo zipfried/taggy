@@ -11,7 +11,15 @@ use crate::path::join_rel_path;
 use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::{BrowseItem, MediaDimsCache, Workspace, sort_browse_items};
 
-const MAX_QUERY_RESULTS: usize = 5_000;
+pub const MAX_QUERY_RESULTS: usize = 5_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryOutput {
+    pub items: Vec<BrowseItem>,
+    pub truncated: bool,
+    pub total_matched: usize,
+    pub warnings: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirScope {
@@ -115,6 +123,10 @@ pub enum Term {
     ImageOrientation(ImageOrientation),
     /// Exclude image orientation.
     NotImageOrientation(ImageOrientation),
+    /// Negates a tag that does not exist in the workspace (`-unknown_tag`).
+    /// Evaluates to `true` consistently across AND/OR expressions while parse warnings
+    /// surface the unknown tag to the user.
+    UnknownNegatedTag(String),
     /// Filename/path substring search.
     Text(String),
 }
@@ -147,6 +159,8 @@ pub struct QuerySpec {
     pub groups: Vec<Vec<Term>>,
     pub dir_scope: Option<DirScope>,
     pub sort: SortOrder,
+    /// Non-fatal warnings produced while parsing the query.
+    pub warnings: Vec<String>,
 }
 
 impl QuerySpec {
@@ -311,6 +325,7 @@ pub fn eval_groups_in_mem(
             Term::NotImageOrientation(ori) => {
                 !(kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h)))
             }
+            Term::UnknownNegatedTag(_) => true,
             Term::Text(_) => lower.as_deref().is_some_and(|l| rel_lower.contains(l)),
         });
         if !ok {
@@ -353,11 +368,11 @@ fn tokenize_query(input: &str) -> Vec<String> {
 }
 
 impl Workspace {
-    /// Parse a user query string into a `QuerySpec`, resolving tag names/paths against
-    /// this workspace's current tag forest.
-    pub fn parse_query(&self, input: &str) -> Result<QuerySpec> {
+    /// Parse a user query string into a `QuerySpec` plus any non-fatal warnings.
+    pub fn parse_query_with_warnings(&self, input: &str) -> Result<(QuerySpec, Vec<String>)> {
         let tokens = tokenize_query(input);
         let mut groups: Vec<Vec<Term>> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         let mut pending_or = false;
 
         for tok in tokens {
@@ -365,7 +380,7 @@ impl Workspace {
                 pending_or = true;
                 continue;
             }
-            let terms = self.parse_single_token(&tok)?;
+            let terms = self.parse_single_token(&tok, &mut warnings)?;
             if terms.is_empty() {
                 pending_or = false;
                 continue;
@@ -378,14 +393,22 @@ impl Workspace {
             pending_or = false;
         }
 
-        Ok(QuerySpec {
+        let spec = QuerySpec {
             groups,
             dir_scope: None,
             sort: SortOrder::default(),
-        })
+            warnings: warnings.clone(),
+        };
+        Ok((spec, warnings))
     }
 
-    fn parse_single_token(&self, tok: &str) -> Result<Vec<Term>> {
+    /// Parse a user query string into a `QuerySpec`, resolving tag names/paths against
+    /// this workspace's current tag forest. Warnings are stored on `QuerySpec::warnings`.
+    pub fn parse_query(&self, input: &str) -> Result<QuerySpec> {
+        self.parse_query_with_warnings(input).map(|(spec, _)| spec)
+    }
+
+    fn parse_single_token(&self, tok: &str, warnings: &mut Vec<String>) -> Result<Vec<Term>> {
         let lower = tok.to_lowercase();
         match lower.as_str() {
             "type:file" => return Ok(vec![Term::Kind(EntryKind::File)]),
@@ -398,80 +421,94 @@ impl Workspace {
 
         if let Some(rest) = strip_prefix_ci(tok, "-ext:") {
             let exts = parse_ext_list(rest);
-            return Ok(if exts.is_empty() {
-                vec![]
-            } else {
-                vec![Term::NotExt(exts)]
-            });
+            if exts.is_empty() {
+                if !rest.trim().is_empty() {
+                    warnings.push(format!("Invalid filter '{tok}'"));
+                }
+                return Ok(vec![]);
+            }
+            return Ok(vec![Term::NotExt(exts)]);
         }
         if let Some(rest) = strip_prefix_ci(tok, "ext:") {
             let exts = parse_ext_list(rest);
-            return Ok(if exts.is_empty() {
-                vec![]
-            } else {
-                vec![Term::Ext(exts)]
-            });
+            if exts.is_empty() {
+                if !rest.trim().is_empty() {
+                    warnings.push(format!("Invalid filter '{tok}'"));
+                }
+                return Ok(vec![]);
+            }
+            return Ok(vec![Term::Ext(exts)]);
         }
         if let Some(rest) = strip_prefix_ci(tok, "size:") {
-            return Ok(parse_range(rest, parse_byte_size)
-                .map(Term::Size)
-                .into_iter()
-                .collect());
+            let parsed = parse_range(rest, parse_byte_size).map(Term::Size);
+            if parsed.is_none() && !is_incomplete_filter_value(rest) {
+                warnings.push(format!("Invalid size filter '{tok}'"));
+            }
+            return Ok(parsed.into_iter().collect());
         }
         if let Some(rest) = strip_prefix_ci(tok, "date:")
             .or_else(|| strip_prefix_ci(tok, "modified:"))
             .or_else(|| strip_prefix_ci(tok, "mtime:"))
         {
-            return Ok(parse_date_filter(rest)
-                .map(Term::ModifiedMs)
-                .into_iter()
-                .collect());
+            let parsed = parse_date_filter(rest).map(Term::ModifiedMs);
+            if parsed.is_none() && !is_incomplete_filter_value(rest) {
+                warnings.push(format!("Invalid date filter '{tok}'"));
+            }
+            return Ok(parsed.into_iter().collect());
         }
         if let Some(rest) = strip_prefix_ci(tok, "res:")
             .or_else(|| strip_prefix_ci(tok, "resolution:"))
             .or_else(|| strip_prefix_ci(tok, "dim:"))
         {
-            return Ok(parse_resolution_filter(rest).into_iter().collect());
+            let parsed = parse_resolution_filter(rest);
+            if parsed.is_none() && !is_incomplete_filter_value(rest) {
+                warnings.push(format!("Invalid resolution filter '{tok}'"));
+            }
+            return Ok(parsed.into_iter().collect());
         }
         if let Some(rest) = strip_prefix_ci(tok, "width:").or_else(|| strip_prefix_ci(tok, "w:")) {
-            return Ok(parse_range(rest, parse_u32)
-                .map(|width| Term::ImageResolution {
-                    width,
-                    height: RangeFilter::any(),
-                })
-                .into_iter()
-                .collect());
+            let parsed = parse_range(rest, parse_u32).map(|width| Term::ImageResolution {
+                width,
+                height: RangeFilter::any(),
+            });
+            if parsed.is_none() && !is_incomplete_filter_value(rest) {
+                warnings.push(format!("Invalid width filter '{tok}'"));
+            }
+            return Ok(parsed.into_iter().collect());
         }
         if let Some(rest) = strip_prefix_ci(tok, "height:").or_else(|| strip_prefix_ci(tok, "h:")) {
-            return Ok(parse_range(rest, parse_u32)
-                .map(|height| Term::ImageResolution {
-                    width: RangeFilter::any(),
-                    height,
-                })
-                .into_iter()
-                .collect());
+            let parsed = parse_range(rest, parse_u32).map(|height| Term::ImageResolution {
+                width: RangeFilter::any(),
+                height,
+            });
+            if parsed.is_none() && !is_incomplete_filter_value(rest) {
+                warnings.push(format!("Invalid height filter '{tok}'"));
+            }
+            return Ok(parsed.into_iter().collect());
         }
         for pfx in ["-orientation:", "-aspect:", "-ratio:", "-is:"] {
             if let Some(rest) = strip_prefix_ci(tok, pfx) {
-                return Ok(parse_orientation(rest)
-                    .map(Term::NotImageOrientation)
-                    .into_iter()
-                    .collect());
+                let parsed = parse_orientation(rest).map(Term::NotImageOrientation);
+                if parsed.is_none() && !rest.trim().is_empty() {
+                    warnings.push(format!("Invalid orientation filter '{tok}'"));
+                }
+                return Ok(parsed.into_iter().collect());
             }
         }
         for pfx in ["orientation:", "aspect:", "ratio:", "is:"] {
             if let Some(rest) = strip_prefix_ci(tok, pfx) {
-                return Ok(parse_orientation(rest)
-                    .map(Term::ImageOrientation)
-                    .into_iter()
-                    .collect());
+                let parsed = parse_orientation(rest).map(Term::ImageOrientation);
+                if parsed.is_none() && !rest.trim().is_empty() {
+                    warnings.push(format!("Invalid orientation filter '{tok}'"));
+                }
+                return Ok(parsed.into_iter().collect());
             }
         }
 
         if let Some(r) = tok.strip_prefix("-=").or_else(|| tok.strip_prefix("=-"))
             && !r.is_empty()
         {
-            return self.resolve_tag_term(r, true, true);
+            return self.resolve_tag_term(r, true, true, warnings);
         }
         let (negated, rest) = if let Some(r) = tok.strip_prefix('-') {
             (true, r)
@@ -485,7 +522,7 @@ impl Workspace {
         };
 
         if (negated || direct) && !rest.is_empty() {
-            return self.resolve_tag_term(rest, negated, direct);
+            return self.resolve_tag_term(rest, negated, direct, warnings);
         }
 
         // Plain token: try resolving as a tag path / leaf name first; fallback to text search.
@@ -499,7 +536,13 @@ impl Workspace {
         Ok(vec![Term::Text(tok.to_string())])
     }
 
-    fn resolve_tag_term(&self, raw: &str, negated: bool, direct: bool) -> Result<Vec<Term>> {
+    fn resolve_tag_term(
+        &self,
+        raw: &str,
+        negated: bool,
+        direct: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<Term>> {
         let ids: Vec<TagId> = if raw.contains('/') {
             self.resolve_tag_or_none(raw)?.into_iter().collect()
         } else {
@@ -512,7 +555,9 @@ impl Workspace {
         };
         if ids.is_empty() {
             if negated {
-                return Ok(vec![]);
+                let prefix = if direct { "-=" } else { "-" };
+                warnings.push(format!("Unknown tag '{prefix}{raw}'"));
+                return Ok(vec![Term::UnknownNegatedTag(raw.to_string())]);
             }
             return Ok(vec![Term::Text(raw.to_string())]);
         }
@@ -658,15 +703,15 @@ impl Workspace {
         to_probe
     }
 
-    /// Single unified in-memory query evaluator.
+    /// Single unified in-memory query evaluator returning truncation metadata and parse warnings.
     /// Sorts ALL matching items before truncating to `MAX_QUERY_RESULTS`.
-    pub fn eval_query(
+    pub fn eval_query_output(
         &self,
         spec: &QuerySpec,
         disk_items: &[ScannedItem],
         meta_cache: &HashMap<String, (u64, i64)>,
         media_dims: &MediaDimsCache,
-    ) -> Vec<BrowseItem> {
+    ) -> QueryOutput {
         let lower_groups = pre_lower_groups(&spec.groups);
         let closure = self.tag_closure_ancestors();
         let scope = spec.dir_scope.as_ref();
@@ -715,9 +760,7 @@ impl Workspace {
                     });
                 }
             }
-            sort_browse_items(&mut out, spec.sort);
-            out.truncate(MAX_QUERY_RESULTS);
-            return out;
+            return finalize_query_output(out, spec.sort, &spec.warnings);
         }
 
         let mut seen_paths = HashSet::new();
@@ -832,16 +875,27 @@ impl Workspace {
             }
         }
 
-        sort_browse_items(&mut out, spec.sort);
-        out.truncate(MAX_QUERY_RESULTS);
-        out
+        finalize_query_output(out, spec.sort, &spec.warnings)
     }
 
-    /// Convenience synchronous query used by tests and non-UI callers.
-    pub fn query(&self, spec: &QuerySpec) -> Result<Vec<BrowseItem>> {
+    /// Single unified in-memory query evaluator.
+    /// Sorts ALL matching items before truncating to `MAX_QUERY_RESULTS`.
+    pub fn eval_query(
+        &self,
+        spec: &QuerySpec,
+        disk_items: &[ScannedItem],
+        meta_cache: &HashMap<String, (u64, i64)>,
+        media_dims: &MediaDimsCache,
+    ) -> Vec<BrowseItem> {
+        self.eval_query_output(spec, disk_items, meta_cache, media_dims)
+            .items
+    }
+
+    /// Convenience synchronous query returning truncation metadata and parse warnings.
+    pub fn query_output(&self, spec: &QuerySpec) -> Result<QueryOutput> {
         let media_dims = self.load_media_dims_cache().unwrap_or_default();
         if spec.requires_managed() {
-            return Ok(self.eval_query(spec, &[], &HashMap::new(), &media_dims));
+            return Ok(self.eval_query_output(spec, &[], &HashMap::new(), &media_dims));
         }
         let disk_items = scan_workspace_parallel(&self.root, &self.config, &AtomicBool::new(false));
         let mut meta_cache = HashMap::new();
@@ -866,8 +920,38 @@ impl Workspace {
                 meta_cache.insert(rel, (sz, mt));
             }
         }
-        Ok(self.eval_query(spec, &disk_items, &meta_cache, &media_dims))
+        Ok(self.eval_query_output(spec, &disk_items, &meta_cache, &media_dims))
     }
+
+    /// Convenience synchronous query used by tests and non-UI callers.
+    pub fn query(&self, spec: &QuerySpec) -> Result<Vec<BrowseItem>> {
+        self.query_output(spec).map(|o| o.items)
+    }
+}
+
+fn finalize_query_output(
+    mut items: Vec<BrowseItem>,
+    sort: SortOrder,
+    warnings: &[String],
+) -> QueryOutput {
+    sort_browse_items(&mut items, sort);
+    let total_matched = items.len();
+    let truncated = total_matched > MAX_QUERY_RESULTS;
+    items.truncate(MAX_QUERY_RESULTS);
+    QueryOutput {
+        items,
+        truncated,
+        total_matched,
+        warnings: warnings.to_vec(),
+    }
+}
+
+fn is_incomplete_filter_value(raw: &str) -> bool {
+    let s = raw.trim();
+    s.is_empty()
+        || matches!(s, ">" | ">=" | "<" | "<=" | "=" | "..")
+        || s.ends_with('-')
+        || s.ends_with("..")
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -918,61 +1002,93 @@ fn parse_byte_size(raw: &str) -> Option<u64> {
     Some((val * mult).round() as u64)
 }
 
-fn parse_range<T: Ord + Copy>(
-    raw: &str,
-    parse_val: impl Fn(&str) -> Option<T>,
-) -> Option<RangeFilter<T>> {
+#[derive(Clone, Copy)]
+enum ParsedRangeOp<'a> {
+    Between(Option<&'a str>, Option<&'a str>),
+    Gte(&'a str),
+    Lte(&'a str),
+    Gt(&'a str),
+    Lt(&'a str),
+    Eq(&'a str),
+}
+
+fn parse_range_op(raw: &str) -> Option<ParsedRangeOp<'_>> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
     if let Some((a, b)) = s.split_once("..") {
-        let min = if a.trim().is_empty() {
-            None
-        } else {
-            Some((parse_val(a)?, true))
-        };
-        let max = if b.trim().is_empty() {
-            None
-        } else {
-            Some((parse_val(b)?, true))
-        };
+        let min = (!a.trim().is_empty()).then_some(a);
+        let max = (!b.trim().is_empty()).then_some(b);
         return if min.is_none() && max.is_none() {
             None
         } else {
-            Some(RangeFilter { min, max })
+            Some(ParsedRangeOp::Between(min, max))
         };
     }
     if let Some(rest) = s.strip_prefix(">=") {
-        return Some(RangeFilter {
-            min: Some((parse_val(rest)?, true)),
-            max: None,
-        });
+        return Some(ParsedRangeOp::Gte(rest));
     }
     if let Some(rest) = s.strip_prefix("<=") {
-        return Some(RangeFilter {
-            min: None,
-            max: Some((parse_val(rest)?, true)),
-        });
+        return Some(ParsedRangeOp::Lte(rest));
     }
     if let Some(rest) = s.strip_prefix('>') {
-        return Some(RangeFilter {
-            min: Some((parse_val(rest)?, false)),
-            max: None,
-        });
+        return Some(ParsedRangeOp::Gt(rest));
     }
     if let Some(rest) = s.strip_prefix('<') {
-        return Some(RangeFilter {
-            min: None,
-            max: Some((parse_val(rest)?, false)),
-        });
+        return Some(ParsedRangeOp::Lt(rest));
     }
-    let rest = s.strip_prefix('=').unwrap_or(s);
-    let v = parse_val(rest)?;
-    Some(RangeFilter {
-        min: Some((v, true)),
-        max: Some((v, true)),
-    })
+    Some(ParsedRangeOp::Eq(s.strip_prefix('=').unwrap_or(s)))
+}
+
+fn range_from_op<T: Ord + Copy>(
+    op: ParsedRangeOp<'_>,
+    parse_bounds: impl Fn(&str) -> Option<(T, T)>,
+) -> Option<RangeFilter<T>> {
+    match op {
+        ParsedRangeOp::Between(a, b) => {
+            let min = match a {
+                Some(s) => Some((parse_bounds(s)?.0, true)),
+                None => None,
+            };
+            let max = match b {
+                Some(s) => Some((parse_bounds(s)?.1, true)),
+                None => None,
+            };
+            Some(RangeFilter { min, max })
+        }
+        ParsedRangeOp::Gte(r) => Some(RangeFilter {
+            min: Some((parse_bounds(r)?.0, true)),
+            max: None,
+        }),
+        ParsedRangeOp::Lte(r) => Some(RangeFilter {
+            min: None,
+            max: Some((parse_bounds(r)?.1, true)),
+        }),
+        ParsedRangeOp::Gt(r) => Some(RangeFilter {
+            min: Some((parse_bounds(r)?.1, false)),
+            max: None,
+        }),
+        ParsedRangeOp::Lt(r) => Some(RangeFilter {
+            min: None,
+            max: Some((parse_bounds(r)?.0, false)),
+        }),
+        ParsedRangeOp::Eq(r) => {
+            let (lo, hi) = parse_bounds(r)?;
+            Some(RangeFilter {
+                min: Some((lo, true)),
+                max: Some((hi, true)),
+            })
+        }
+    }
+}
+
+fn parse_range<T: Ord + Copy>(
+    raw: &str,
+    parse_val: impl Fn(&str) -> Option<T>,
+) -> Option<RangeFilter<T>> {
+    let op = parse_range_op(raw)?;
+    range_from_op(op, |s| parse_val(s).map(|v| (v, v)))
 }
 
 fn parse_orientation(raw: &str) -> Option<ImageOrientation> {
@@ -1050,89 +1166,10 @@ fn parse_resolution_filter(raw: &str) -> Option<Term> {
         _ => {}
     }
 
-    if let Some((a, b)) = s.split_once("..") {
-        let mut width = RangeFilter::any();
-        let mut height = RangeFilter::any();
-        if !a.trim().is_empty() {
-            let (w, h) = parse_wxh(a)?;
-            width.min = Some((w, true));
-            height.min = Some((h, true));
-        }
-        if !b.trim().is_empty() {
-            let (w, h) = parse_wxh(b)?;
-            width.max = Some((w, true));
-            height.max = Some((h, true));
-        }
-        if width.is_unconstrained() && height.is_unconstrained() {
-            return None;
-        }
-        return Some(Term::ImageResolution { width, height });
-    }
-
-    if let Some(rest) = s.strip_prefix(">=") {
-        let (w, h) = parse_wxh(rest)?;
-        return Some(Term::ImageResolution {
-            width: RangeFilter {
-                min: Some((w, true)),
-                max: None,
-            },
-            height: RangeFilter {
-                min: Some((h, true)),
-                max: None,
-            },
-        });
-    }
-    if let Some(rest) = s.strip_prefix("<=") {
-        let (w, h) = parse_wxh(rest)?;
-        return Some(Term::ImageResolution {
-            width: RangeFilter {
-                min: None,
-                max: Some((w, true)),
-            },
-            height: RangeFilter {
-                min: None,
-                max: Some((h, true)),
-            },
-        });
-    }
-    if let Some(rest) = s.strip_prefix('>') {
-        let (w, h) = parse_wxh(rest)?;
-        return Some(Term::ImageResolution {
-            width: RangeFilter {
-                min: Some((w, false)),
-                max: None,
-            },
-            height: RangeFilter {
-                min: Some((h, false)),
-                max: None,
-            },
-        });
-    }
-    if let Some(rest) = s.strip_prefix('<') {
-        let (w, h) = parse_wxh(rest)?;
-        return Some(Term::ImageResolution {
-            width: RangeFilter {
-                min: None,
-                max: Some((w, false)),
-            },
-            height: RangeFilter {
-                min: None,
-                max: Some((h, false)),
-            },
-        });
-    }
-    let rest = s.strip_prefix('=').unwrap_or(s);
-    let (w, h) = parse_wxh(rest)?;
-    Some(Term::ImageResolution {
-        width: RangeFilter {
-            min: Some((w, true)),
-            max: Some((w, true)),
-        },
-        height: RangeFilter {
-            min: Some((h, true)),
-            max: Some((h, true)),
-        },
-    })
+    let op = parse_range_op(s)?;
+    let width = range_from_op(op, |x| parse_wxh(x).map(|(w, _)| (w, w)))?;
+    let height = range_from_op(op, |x| parse_wxh(x).map(|(_, h)| (h, h)))?;
+    Some(Term::ImageResolution { width, height })
 }
 
 const MS_PER_HOUR: i64 = 3_600_000;
@@ -1245,53 +1282,8 @@ fn parse_date_filter(raw: &str) -> Option<RangeFilter<i64>> {
             max: None,
         });
     }
-    if let Some((a, b)) = s.split_once("..") {
-        let min = if a.trim().is_empty() {
-            None
-        } else {
-            Some((parse_date_bounds(a)?.0, true))
-        };
-        let max = if b.trim().is_empty() {
-            None
-        } else {
-            Some((parse_date_bounds(b)?.1, true))
-        };
-        return if min.is_none() && max.is_none() {
-            None
-        } else {
-            Some(RangeFilter { min, max })
-        };
-    }
-    if let Some(rest) = s.strip_prefix(">=") {
-        return Some(RangeFilter {
-            min: Some((parse_date_bounds(rest)?.0, true)),
-            max: None,
-        });
-    }
-    if let Some(rest) = s.strip_prefix("<=") {
-        return Some(RangeFilter {
-            min: None,
-            max: Some((parse_date_bounds(rest)?.1, true)),
-        });
-    }
-    if let Some(rest) = s.strip_prefix('>') {
-        return Some(RangeFilter {
-            min: Some((parse_date_bounds(rest)?.1, false)),
-            max: None,
-        });
-    }
-    if let Some(rest) = s.strip_prefix('<') {
-        return Some(RangeFilter {
-            min: None,
-            max: Some((parse_date_bounds(rest)?.0, false)),
-        });
-    }
-    let rest = s.strip_prefix('=').unwrap_or(s);
-    let (start, end) = parse_date_bounds(rest)?;
-    Some(RangeFilter {
-        min: Some((start, true)),
-        max: Some((end, true)),
-    })
+    let op = parse_range_op(s)?;
+    range_from_op(op, parse_date_bounds)
 }
 
 #[cfg(test)]
@@ -1477,5 +1469,68 @@ mod tests {
         assert!(ws.parse_query("date:2025-").unwrap().groups.is_empty());
         assert!(ws.parse_query("res:").unwrap().groups.is_empty());
         assert!(ws.parse_query("orientation:").unwrap().groups.is_empty());
+    }
+
+    #[test]
+    fn query_unknown_negated_tag_warns_and_is_consistent() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.wav"), b"a").unwrap();
+        std::fs::write(root.join("b.wav"), b"b").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let drums = ws.ensure_tag_path("drums").unwrap();
+        ws.tag_path("a.wav", EntryKind::File, drums).unwrap();
+
+        let (spec_alone, warns_alone) = ws.parse_query_with_warnings("-nonexistent").unwrap();
+        assert_eq!(warns_alone, vec!["Unknown tag '-nonexistent'"]);
+        assert_eq!(spec_alone.warnings, warns_alone);
+        assert_eq!(
+            spec_alone.groups,
+            vec![vec![Term::UnknownNegatedTag("nonexistent".into())]]
+        );
+        let out_alone = ws.query_output(&spec_alone).unwrap();
+        assert_eq!(out_alone.total_matched, 2);
+        assert!(!out_alone.truncated);
+        assert_eq!(out_alone.warnings, warns_alone);
+
+        let (spec_and, warns_and) = ws.parse_query_with_warnings("drums -=missing_tag").unwrap();
+        assert_eq!(warns_and, vec!["Unknown tag '-=missing_tag'"]);
+        let out_and = ws.query_output(&spec_and).unwrap();
+        let paths_and: Vec<String> = out_and.items.into_iter().map(|r| r.rel_path).collect();
+        assert_eq!(paths_and, vec!["a.wav"]);
+        assert_eq!(out_and.warnings, warns_and);
+
+        let (spec_or, warns_or) = ws.parse_query_with_warnings("drums | -nonexistent").unwrap();
+        assert_eq!(warns_or, vec!["Unknown tag '-nonexistent'"]);
+        let out_or = ws.query_output(&spec_or).unwrap();
+        assert_eq!(out_or.total_matched, 2);
+
+        // Malformed structured filters surface warnings; incomplete ones do not.
+        let (_, w_bad) = ws.parse_query_with_warnings("size:abc res:nope orientation:diag").unwrap();
+        assert_eq!(w_bad.len(), 3);
+        let (_, w_inc) = ws.parse_query_with_warnings("ext: size:> date:2025- res:").unwrap();
+        assert!(w_inc.is_empty());
+    }
+
+    #[test]
+    fn query_output_reports_truncation_metadata() {
+        let dir = tempdir().unwrap();
+        let ws = Workspace::init_and_open(dir.path()).unwrap();
+        let total = MAX_QUERY_RESULTS + 5;
+        let disk_items: Vec<ScannedItem> = (0..total)
+            .map(|i| ScannedItem {
+                rel_path: format!("f_{i:05}.bin"),
+                kind: EntryKind::File,
+                ino: None,
+            })
+            .collect();
+
+        let spec = ws.parse_query("").unwrap();
+        let out = ws.eval_query_output(&spec, &disk_items, &HashMap::new(), &HashMap::new());
+        assert!(out.truncated);
+        assert_eq!(out.total_matched, total);
+        assert_eq!(out.items.len(), MAX_QUERY_RESULTS);
+        assert!(out.warnings.is_empty());
     }
 }

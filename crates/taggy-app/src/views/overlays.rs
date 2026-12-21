@@ -5,7 +5,7 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
     px,
 };
-use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
+use taggy_core::{EntryStatus, path::join_rel_path};
 
 use crate::model::{ContextMenuTarget, FlashSeverity, ModalKind};
 use crate::state::{QuickJumpItem, QuickTagCandidate, TaggyApp};
@@ -15,7 +15,6 @@ use crate::theme::{
     TEXT_SECONDARY, WARNING, c, tag_color_for,
 };
 use crate::views::components::{kbd_badge, menu_separator, tag_pill};
-use crate::views::sidebar::SIDEBAR_DIR_MENU_SENTINEL;
 
 #[cfg(target_os = "macos")]
 const MOD: &str = "⌘";
@@ -1257,15 +1256,11 @@ pub fn render_context_menu(
                 ))
                 .into_any_element(),
         ),
-        ContextMenuTarget::Entry(entry)
-            if entry.kind == EntryKind::Dir
-                && entry.entry_id.is_none()
-                && entry.size == Some(SIDEBAR_DIR_MENU_SENTINEL) =>
-        {
-            let rel_open = entry.rel_path.clone();
-            let rel_new = entry.rel_path.clone();
-            let rel_reveal = entry.rel_path.clone();
-            let rel_copy = entry.rel_path.clone();
+        ContextMenuTarget::Dir(rel_path) => {
+            let rel_open = rel_path.clone();
+            let rel_new = rel_path.clone();
+            let rel_reveal = rel_path.clone();
+            let rel_copy = rel_path;
             let el = div()
                 .flex()
                 .flex_col()

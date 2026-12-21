@@ -6,12 +6,10 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
     px, uniform_list,
 };
-use taggy_core::{BrowseItem, EntryKind, EntryStatus};
-
 use crate::model::{
     ContextMenuTarget, DragEntries, DragTag, ModalKind, SidebarMode, SidebarTagRow,
 };
-use crate::state::TaggyApp;
+use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER, BG_SELECTED,
     BG_SURFACE, BORDER, DANGER, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, tag_color_for,
@@ -19,8 +17,6 @@ use crate::theme::{
 use crate::views::components::{empty_state, text_tooltip, text_tooltip_with_kbd};
 
 const MAX_VISUAL_DEPTH: usize = 6;
-/// Sentinel `size` marking a synthetic `BrowseItem` coming from a sidebar Dir row.
-pub const SIDEBAR_DIR_MENU_SENTINEL: u64 = u64::MAX;
 
 static TAG_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -46,8 +42,13 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
     }
     let is_dragging_tag = has_active_drag && TAG_DRAG_ACTIVE.load(Ordering::Relaxed);
 
+    let is_resizing = app
+        .active_resize
+        .is_some_and(|r| r.side == ResizeSide::Sidebar);
+
     div()
         .id("sidebar")
+        .relative()
         .flex()
         .flex_col()
         .flex_shrink_0()
@@ -72,8 +73,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                     "Tags",
                     mode == SidebarMode::Tags,
                     cx.listener(|this, _, _, cx| {
-                        this.sidebar_mode = SidebarMode::Tags;
-                        cx.notify();
+                        this.set_sidebar_mode(SidebarMode::Tags, cx);
                     }),
                 ))
                 .child(tab_pill(
@@ -81,8 +81,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                     "Dirs",
                     mode == SidebarMode::Dirs,
                     cx.listener(|this, _, _, cx| {
-                        this.sidebar_mode = SidebarMode::Dirs;
-                        cx.notify();
+                        this.set_sidebar_mode(SidebarMode::Dirs, cx);
                     }),
                 ))
                 .child(div().flex_1())
@@ -344,20 +343,9 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                                       _,
                                                                       cx| {
                                                                     cx.stop_propagation();
-                                                                    let synthetic = BrowseItem {
-                                                                        entry_id: None,
-                                                                        kind: EntryKind::Dir,
-                                                                        rel_path: rel_menu.clone(),
-                                                                        size: Some(
-                                                                            SIDEBAR_DIR_MENU_SENTINEL,
-                                                                        ),
-                                                                        mtime_ms: None,
-                                                                        status: EntryStatus::Present,
-                                                                        explicit_tags: Vec::new(),
-                                                                    };
                                                                     this.open_context_menu(
-                                                                        ContextMenuTarget::Entry(
-                                                                            synthetic,
+                                                                        ContextMenuTarget::Dir(
+                                                                            rel_menu.clone(),
                                                                         ),
                                                                         ev.position,
                                                                         cx,
@@ -457,6 +445,26 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                             })),
                     )
                 }),
+        )
+        .child(
+            div()
+                .id("sidebar-resize-handle")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(4.0))
+                .cursor_col_resize()
+                .when(is_resizing, |s| s.bg(c(ACCENT)))
+                .hover(|s| s.bg(c(ACCENT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.start_resize(ResizeSide::Sidebar, ev.position.x.into());
+                        cx.notify();
+                    }),
+                ),
         )
 }
 

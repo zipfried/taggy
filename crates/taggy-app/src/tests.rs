@@ -1160,3 +1160,240 @@ fn switch_workspace_recent_filtering(cx: &mut TestAppContext) {
         assert!(app.filtered_recent_workspaces("nonexistent").is_empty());
     });
 }
+
+#[gpui_kit::test]
+fn ui_prefs_clamping_and_save_syncs_state(cx: &mut TestAppContext) {
+    use crate::model::{SidebarMode, ViewMode};
+    use crate::state::ResizeSide;
+    use crate::theme::{DRAWER_MAX_W, DRAWER_MIN_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W};
+    use taggy_core::SortOrder;
+
+    let app = setup(cx, None);
+    app.update(cx, |app, cx| {
+        // Sidebar width resize clamping
+        app.start_resize(ResizeSide::Sidebar, 100.0);
+        app.update_resize(-500.0, cx);
+        assert_eq!(f32::from(app.sidebar_width), SIDEBAR_MIN_W);
+        app.update_resize(900.0, cx);
+        assert_eq!(f32::from(app.sidebar_width), SIDEBAR_MAX_W);
+        app.finish_resize(cx);
+        assert_eq!(app.ui_prefs.sidebar_width, SIDEBAR_MAX_W);
+
+        // Preview drawer width resize clamping (drag direction is inverted)
+        app.start_resize(ResizeSide::Preview, 500.0);
+        app.update_resize(-500.0, cx);
+        assert_eq!(f32::from(app.preview_width), DRAWER_MAX_W);
+        app.update_resize(1500.0, cx);
+        assert_eq!(f32::from(app.preview_width), DRAWER_MIN_W);
+        app.finish_resize(cx);
+        assert_eq!(app.ui_prefs.preview_width, DRAWER_MIN_W);
+
+        // Mode & visibility toggles persist into ui_prefs
+        let was_sidebar_visible = app.sidebar_visible;
+        let was_sidebar_mode = app.sidebar_mode;
+        let was_view_mode = app.view_mode;
+        let was_preview_open = app.preview.open;
+
+        app.set_sort_order(SortOrder::ModifiedDesc, cx);
+        assert_eq!(app.ui_prefs.sort_order, "date");
+
+        app.toggle_sidebar(cx);
+        assert_eq!(app.ui_prefs.sidebar_visible, !was_sidebar_visible);
+
+        app.toggle_sidebar_mode(cx);
+        assert_eq!(
+            app.ui_prefs.sidebar_mode,
+            match was_sidebar_mode {
+                SidebarMode::Tags => "dirs",
+                SidebarMode::Dirs => "tags",
+            }
+        );
+
+        app.toggle_view_mode(cx);
+        assert_eq!(
+            app.ui_prefs.view_mode,
+            match was_view_mode {
+                ViewMode::List => "grid",
+                ViewMode::Grid => "list",
+            }
+        );
+
+        app.toggle_preview_drawer(cx);
+        assert_eq!(app.ui_prefs.preview_open, !was_preview_open);
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_extend_selection_and_edge_page_navigation(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    for i in 0..20 {
+        std::fs::write(dir.path().join(format!("f{i:02}.txt")), b"x").unwrap();
+    }
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        assert_eq!(app.items.len(), 20);
+        // Ensure deterministic ascending name order independent of persisted ui_prefs
+        app.set_sort_order(taggy_core::SortOrder::NameAsc, cx);
+
+        let selected_names = |app: &TaggyApp| -> Vec<String> {
+            let mut names: Vec<String> = app
+                .items
+                .iter()
+                .filter(|it| app.selected_keys.contains(&ItemKey::from_browse(it)))
+                .map(|it| it.rel_path.clone())
+                .collect();
+            names.sort();
+            names
+        };
+
+        app.select_row(2, false, false, cx);
+        assert_eq!(app.focused_index, Some(2));
+        assert_eq!(selected_names(app), vec!["f02.txt"]);
+
+        // Shift+Down twice expands forward from anchor f02
+        app.extend_vertical(1, cx);
+        assert_eq!(app.focused_index, Some(3));
+        assert_eq!(selected_names(app), vec!["f02.txt", "f03.txt"]);
+
+        app.extend_vertical(1, cx);
+        assert_eq!(app.focused_index, Some(4));
+        assert_eq!(selected_names(app), vec!["f02.txt", "f03.txt", "f04.txt"]);
+
+        // Shift+Up shrinks back to anchor and then extends upward past anchor
+        app.extend_vertical(-1, cx);
+        assert_eq!(app.focused_index, Some(3));
+        assert_eq!(selected_names(app), vec!["f02.txt", "f03.txt"]);
+
+        app.extend_vertical(-1, cx);
+        assert_eq!(app.focused_index, Some(2));
+        assert_eq!(selected_names(app), vec!["f02.txt"]);
+
+        app.extend_vertical(-1, cx);
+        assert_eq!(app.focused_index, Some(1));
+        assert_eq!(selected_names(app), vec!["f01.txt", "f02.txt"]);
+
+        // End / PageUp / Home / PageDown
+        app.move_to_edge(true, cx);
+        assert_eq!(app.focused_index, Some(19));
+        assert_eq!(selected_names(app), vec!["f19.txt"]);
+
+        app.move_page(-1, cx);
+        assert_eq!(app.focused_index, Some(3));
+        assert_eq!(selected_names(app), vec!["f03.txt"]);
+
+        app.move_to_edge(false, cx);
+        assert_eq!(app.focused_index, Some(0));
+        assert_eq!(selected_names(app), vec!["f00.txt"]);
+
+        app.move_page(1, cx);
+        assert_eq!(app.focused_index, Some(16));
+        assert_eq!(selected_names(app), vec!["f16.txt"]);
+
+        app.move_page(1, cx);
+        assert_eq!(app.focused_index, Some(19));
+        assert_eq!(selected_names(app), vec!["f19.txt"]);
+    });
+}
+
+#[gpui_kit::test]
+fn query_warnings_propagate_to_status_flash(cx: &mut TestAppContext) {
+    use crate::model::FlashSeverity;
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.wav"), b"a").unwrap();
+    std::fs::write(dir.path().join("b.wav"), b"b").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            app.search_input
+                .update(cx, |s, cx| s.set_value("-nonexistent_tag", window, cx));
+            app.refresh_items(cx);
+
+            assert_eq!(app.items.len(), 2);
+            assert!(!app.query_truncated);
+            assert_eq!(app.query_total_matched, 2);
+            let flash1 = app.status_flash.clone().unwrap();
+            assert_eq!(flash1.severity, FlashSeverity::Warn);
+            assert!(
+                flash1.message.contains("nonexistent_tag"),
+                "expected unknown tag warning in flash, got: {}",
+                flash1.message
+            );
+
+            // Invalid structured query syntax also updates warning flash.
+            app.search_input
+                .update(cx, |s, cx| s.set_value("size:notanumber", window, cx));
+            app.refresh_items(cx);
+            let flash2 = app.status_flash.clone().unwrap();
+            assert_eq!(flash2.severity, FlashSeverity::Warn);
+            assert!(flash2.seq > flash1.seq);
+
+            // Clearing query resets warning & truncation state without re-warning.
+            app.clear_flash(cx);
+            app.search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            app.refresh_items(cx);
+            assert!(app.status_flash.is_none());
+            assert!(!app.query_truncated);
+
+            // Re-entering the same unknown tag warns again (confirming cached warning was cleared).
+            app.search_input
+                .update(cx, |s, cx| s.set_value("-nonexistent_tag", window, cx));
+            app.refresh_items(cx);
+            let flash3 = app.status_flash.clone().unwrap();
+            assert_eq!(flash3.severity, FlashSeverity::Warn);
+            assert!(flash3.message.contains("nonexistent_tag"));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("kick.wav"), b"not-real-wav").unwrap();
+    std::fs::write(dir.path().join("note.txt"), b"hello").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        app.preview.open = false;
+
+        // Non-audio file: Space toggles preview drawer open then closed.
+        let note_idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "note.txt")
+            .unwrap();
+        app.select_row(note_idx, false, false, cx);
+        app.handle_space_key(cx);
+        assert!(app.preview.open);
+        app.handle_space_key(cx);
+        assert!(!app.preview.open);
+
+        // Audio file: when closed, Space opens drawer; when open, Space does NOT close it.
+        let kick_idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "kick.wav")
+            .unwrap();
+        app.select_row(kick_idx, false, false, cx);
+        app.handle_space_key(cx);
+        assert!(app.preview.open);
+        app.handle_space_key(cx);
+        assert!(
+            app.preview.open,
+            "Space on open audio preview must control playback instead of closing drawer"
+        );
+        app.stop_audio(cx);
+    });
+}

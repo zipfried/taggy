@@ -16,6 +16,50 @@ use crate::theme::{
 };
 use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
 
+const SYNTAX_HINT: &str =
+    "ext:  size:  date:  res:  orientation:  type:dir  untagged  status:missing";
+
+#[derive(IntoElement)]
+struct QuerySyntaxHint {
+    input: Entity<InputState>,
+}
+
+impl RenderOnce for QuerySyntaxHint {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = self.input.read(cx);
+        let focused = state.focus_handle(cx).is_focused(window);
+        let val = state.value();
+        let show = focused
+            && (val.is_empty()
+                || val
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|tok| tok.contains(':') || tok.starts_with('-')));
+        if !show {
+            return div().into_any_element();
+        }
+        div()
+            .id("query-syntax-hint")
+            .occlude()
+            .absolute()
+            .top(px(TOPBAR_H))
+            .left(px(0.0))
+            .right(px(0.0))
+            .h(px(22.0))
+            .px_3()
+            .flex()
+            .items_center()
+            .bg(c(BG_ELEVATED))
+            .border_b_1()
+            .border_color(c(BORDER_STRONG))
+            .text_xs()
+            .text_color(c(TEXT_MUTED))
+            .truncate()
+            .child(SYNTAX_HINT)
+            .into_any_element()
+    }
+}
+
 #[cfg(target_os = "macos")]
 const MOD: &str = "⌘";
 #[cfg(not(target_os = "macos"))]
@@ -335,8 +379,11 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         ViewMode::Grid => "Switch to List view",
     };
 
+    let search_input_for_hint = app.search_input.clone();
+
     div()
         .id("topbar")
+        .relative()
         .flex()
         .items_center()
         .h(px(TOPBAR_H))
@@ -346,6 +393,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         .bg(c(BG_SURFACE))
         .border_b_1()
         .border_color(c(BORDER))
+        .child(QuerySyntaxHint {
+            input: search_input_for_hint,
+        })
         // Sidebar toggle
         .child(
             icon_btn(
@@ -354,8 +404,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 sidebar_visible,
                 false,
                 cx.listener(|this, _, _, cx| {
-                    this.sidebar_visible = !this.sidebar_visible;
-                    cx.notify();
+                    this.toggle_sidebar(cx);
                 }),
             )
             .tooltip(text_tooltip_with_kbd("Toggle sidebar", sidebar_kbd)),
@@ -439,11 +488,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 .into_any_element(),
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.view_mode = match this.view_mode {
-                                ViewMode::List => ViewMode::Grid,
-                                ViewMode::Grid => ViewMode::List,
-                            };
-                            cx.notify();
+                            this.toggle_view_mode(cx);
                         })),
                 )
                 .child(
