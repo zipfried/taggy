@@ -847,8 +847,9 @@ fn meta_row(
         .text_xs()
         .child(
             div()
-                .w(px(52.0))
+                .min_w(px(64.0))
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_color(c(TEXT_MUTED))
                 .child(label),
         )
