@@ -24,6 +24,8 @@ actions!(
         RenameSelected,
         TrashSelected,
         CopySelectedPaths,
+        CopyPlainPaths,
+        RevealInFileManager,
         NewFolder,
         NewTag,
         RefreshReconcile,
@@ -98,5 +100,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", CopySelectedPaths, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", CopySelectedPaths, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-c", CopyPlainPaths, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", CopyPlainPaths, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-alt-r", RevealInFileManager, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-r", RevealInFileManager, Some(CONTEXT)),
     ]);
 }

@@ -12,7 +12,7 @@ mod views;
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
-    AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Size,
+    AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
     Styled, TaskExt, Window, WindowBounds, WindowOptions, bounds, div, point,
     prelude::FluentBuilder, px, size,
 };
@@ -34,9 +34,15 @@ impl Render for TaggyApp {
         } else {
             0.0
         };
-        let pv_w: f32 = if preview_open { 280.0 } else { 0.0 };
-        let avail = (vp_w - sb_w - pv_w - 16.0).max(160.0);
-        self.grid_cols = ((avail / 160.0).floor() as usize).clamp(2, 10);
+        let pv_w: f32 = if preview_open {
+            self.preview_width.into()
+        } else {
+            0.0
+        };
+        let avail = (vp_w - sb_w - pv_w - 16.0).max(theme::GRID_CELL_W);
+        self.grid_cols = (((avail + theme::GRID_GAP) / (theme::GRID_CELL_W + theme::GRID_GAP))
+            .floor() as usize)
+            .clamp(2, 10);
         let overlay = views::overlays::render_overlay(self, cx);
         let context_menu = views::overlays::render_context_menu(self, window.viewport_size(), cx);
 
@@ -44,21 +50,36 @@ impl Render for TaggyApp {
             .id("root")
             .key_context(actions::GLOBAL_CONTEXT)
             .on_action(cx.listener(|this, _: &actions::FocusSearch, window, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 this.search_input.update(cx, |s, cx| s.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &actions::OpenCommandPalette, window, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 this.open_modal(ModalKind::CommandPalette, "", window, cx);
             }))
             .on_action(cx.listener(|this, _: &actions::OpenQuickJump, window, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 if this.workspace.is_some() {
                     this.open_modal(ModalKind::QuickJump, "", window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleSidebar, _, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleSidebarMode, _, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 this.sidebar_mode = match this.sidebar_mode {
                     model::SidebarMode::Tags => model::SidebarMode::Dirs,
                     model::SidebarMode::Dirs => model::SidebarMode::Tags,
@@ -66,6 +87,9 @@ impl Render for TaggyApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleViewMode, _, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 this.view_mode = match this.view_mode {
                     model::ViewMode::List => model::ViewMode::Grid,
                     model::ViewMode::Grid => model::ViewMode::List,
@@ -73,16 +97,25 @@ impl Render for TaggyApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &actions::NewFolder, window, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 if this.workspace.is_some() {
                     this.open_modal(ModalKind::NewFolder, "", window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::NewTag, window, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 if this.workspace.is_some() {
                     this.open_modal(ModalKind::NewTag(None), "", window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::RefreshReconcile, _, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
                 this.reconcile_now(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::CloseModal, window, cx| {
@@ -151,6 +184,12 @@ impl Render for TaggyApp {
                     .on_action(cx.listener(|this, _: &actions::CopySelectedPaths, _, cx| {
                         this.copy_selected_paths(cx);
                     }))
+                    .on_action(cx.listener(|this, _: &actions::CopyPlainPaths, _, cx| {
+                        this.copy_plain_paths(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::RevealInFileManager, _, cx| {
+                        this.reveal_selected_in_file_manager(cx);
+                    }))
                     .flex()
                     .flex_1()
                     .min_h_0()
@@ -181,10 +220,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds(
                     point(px(120.0), px(80.0)),
-                    Size {
-                        width: size(px(1200.0), px(760.0)).width,
-                        height: size(px(1200.0), px(760.0)).height,
-                    },
+                    size(px(1200.0), px(760.0)),
                 ))),
                 ..Default::default()
             };

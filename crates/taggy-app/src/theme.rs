@@ -4,21 +4,34 @@ use gpui_kit::{Hsla, rgb};
 pub const BG_BASE: u32 = 0x18191c;
 pub const BG_SURFACE: u32 = 0x1e2025;
 pub const BG_ELEVATED: u32 = 0x262930;
-pub const BG_HOVER: u32 = 0x24272f;
+pub const BG_HOVER: u32 = 0x2a2e37;
+pub const BG_ELEVATED_HOVER: u32 = 0x30343e;
 pub const BG_SELECTED: u32 = 0x2b3445;
+pub const BG_DANGER_SUBTLE: u32 = 0x3a2325;
+pub const BG_INFO_SUBTLE: u32 = 0x28323e;
 pub const BORDER: u32 = 0x2c2f36;
+pub const BORDER_STRONG: u32 = 0x3a3e48;
+pub const OVERLAY_SCRIM: u32 = 0x00000066;
+pub const OVERLAY_BADGE: u32 = 0x000000aa;
 pub const ACCENT: u32 = 0xd98a3c;
 pub const ACCENT_SUBTLE: u32 = 0x3b2c1d;
 pub const TEXT_PRIMARY: u32 = 0xd8dce3;
 pub const TEXT_SECONDARY: u32 = 0xa7aebc;
-pub const TEXT_MUTED: u32 = 0x7b818f;
-pub const DANGER: u32 = 0xd9534f;
+pub const TEXT_MUTED: u32 = 0x9097a6;
+pub const DANGER: u32 = 0xe66a66;
 pub const WARNING: u32 = 0xd99b3c;
 
 pub const TOPBAR_H: f32 = 34.0;
 pub const STATUSBAR_H: f32 = 22.0;
 pub const ROW_H: f32 = 24.0;
 pub const SIDEBAR_DEFAULT_W: f32 = 224.0;
+pub const SIDEBAR_MIN_W: f32 = 160.0;
+pub const SIDEBAR_MAX_W: f32 = 420.0;
+pub const DRAWER_DEFAULT_W: f32 = 280.0;
+pub const DRAWER_MIN_W: f32 = 220.0;
+pub const DRAWER_MAX_W: f32 = 560.0;
+pub const GRID_CELL_W: f32 = 160.0;
+pub const GRID_GAP: f32 = 8.0;
 
 pub const TAG_PALETTE: &[u32] = &[
     0xd98a3c, // amber
@@ -43,4 +56,10 @@ pub fn parse_hex_color(hex: &str) -> Option<Hsla> {
     }
     let val = u32::from_str_radix(trimmed, 16).ok()?;
     Some(c(val))
+}
+
+pub fn tag_color_for(color: Option<&str>, fallback_idx: usize) -> Hsla {
+    color
+        .and_then(parse_hex_color)
+        .unwrap_or_else(|| c(TAG_PALETTE[fallback_idx % TAG_PALETTE.len()]))
 }

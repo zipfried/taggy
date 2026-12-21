@@ -714,3 +714,449 @@ fn child_dividers_promote_when_parent_deleted(cx: &mut TestAppContext) {
         assert_eq!(app.tag_paths.get(&kick).map(String::as_str), Some("kick"));
     });
 }
+
+#[gpui_kit::test]
+fn status_flash_severity_seq_and_clear(cx: &mut TestAppContext) {
+    use crate::model::FlashSeverity;
+
+    let app = setup(cx, None);
+    app.update(cx, |app, cx| {
+        assert!(app.status_flash.is_none());
+
+        app.set_flash(FlashSeverity::Info, "saved", cx);
+        let f1 = app.status_flash.clone().unwrap();
+        assert_eq!(f1.severity, FlashSeverity::Info);
+        assert_eq!(f1.message, "saved");
+
+        app.set_flash(FlashSeverity::Warn, "careful", cx);
+        let f2 = app.status_flash.clone().unwrap();
+        assert_eq!(f2.severity, FlashSeverity::Warn);
+        assert_eq!(f2.message, "careful");
+        assert!(f2.seq > f1.seq);
+
+        app.set_flash(FlashSeverity::Error, "boom", cx);
+        let f3 = app.status_flash.clone().unwrap();
+        assert_eq!(f3.severity, FlashSeverity::Error);
+        assert_eq!(f3.message, "boom");
+        assert!(f3.seq > f2.seq);
+
+        app.clear_flash(cx);
+        assert!(app.status_flash.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn confirm_modal_delete_tag_subtree_and_purge_missing(cx: &mut TestAppContext) {
+    use crate::model::{ConfirmAction, ModalKind};
+
+    let dir = tempdir().unwrap();
+    let gone_path = dir.path().join("gone.wav");
+    std::fs::write(&gone_path, b"audio").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    let (drums_id, kick_id, gone_id) = vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            let ws = app.workspace.as_mut().unwrap();
+            let drums = ws.create_tag(None, "drums", None).unwrap();
+            let kick = ws.create_tag(Some(drums), "kick", None).unwrap();
+            let keep = ws.create_tag(None, "keep", None).unwrap();
+            let gone = ws
+                .tag_path("gone.wav", taggy_core::EntryKind::File, keep)
+                .unwrap();
+            app.refresh_all(cx);
+            (drums, kick, gone)
+        })
+    });
+
+    // DeleteTagSubtree opens Confirm modal and cascades only after execution.
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.request_delete_tag_subtree(drums_id, window, cx);
+            match app.modal.clone() {
+                ModalKind::Confirm {
+                    detail,
+                    action: ConfirmAction::DeleteTagSubtree(tid),
+                    ..
+                } => {
+                    assert_eq!(tid, drums_id);
+                    assert!(
+                        detail.contains("1 descendant"),
+                        "expected descendant count in confirm detail, got: {detail}"
+                    );
+                    app.execute_confirm_action(ConfirmAction::DeleteTagSubtree(tid), window, cx);
+                }
+                other => panic!("expected Confirm DeleteTagSubtree modal, got {other:?}"),
+            }
+            assert_eq!(app.modal, ModalKind::None);
+            assert!(!app.tags.iter().any(|t| t.id == drums_id));
+            assert!(!app.tags.iter().any(|t| t.id == kick_id));
+        });
+    });
+
+    // PurgeMissing opens Confirm modal and removes missing record after execution.
+    std::fs::remove_file(&gone_path).unwrap();
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let ws = app.workspace.as_mut().unwrap();
+            let input = ws.prepare_reconcile_missing(false).unwrap();
+            let plan = taggy_core::plan_reconcile_missing(ws.root(), &input, &[]);
+            ws.apply_reconcile_plan(plan).unwrap();
+            app.refresh_all(cx);
+            assert_eq!(app.missing_count, 1);
+
+            app.toggle_special_term(taggy_core::Term::Status(taggy_core::EntryStatus::Missing), cx);
+            app.request_purge_missing(gone_id, window, cx);
+            match app.modal.clone() {
+                ModalKind::Confirm {
+                    detail,
+                    action: ConfirmAction::PurgeMissing(eid),
+                    ..
+                } => {
+                    assert_eq!(eid, gone_id);
+                    assert!(
+                        detail.contains("gone.wav"),
+                        "expected filename in confirm detail, got: {detail}"
+                    );
+                    app.execute_confirm_action(ConfirmAction::PurgeMissing(eid), window, cx);
+                }
+                other => panic!("expected Confirm PurgeMissing modal, got {other:?}"),
+            }
+            assert_eq!(app.modal, ModalKind::None);
+            assert_eq!(app.missing_count, 0);
+            assert!(!app.items.iter().any(|i| i.entry_id == Some(gone_id)));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn command_palette_context_filtering(cx: &mut TestAppContext) {
+    use crate::state::CommandId;
+
+    let dir = tempdir().unwrap();
+    let keep_path = dir.path().join("keep.wav");
+    let missing_path = dir.path().join("missing.wav");
+    std::fs::write(&keep_path, b"k").unwrap();
+    std::fs::write(&missing_path, b"m").unwrap();
+
+    let cmd_ids = |app: &TaggyApp| -> Vec<CommandId> {
+        app.filtered_commands("").into_iter().map(|c| c.id).collect()
+    };
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+
+    // Uninitialized directory: InitWorkspace available, workspace actions hidden, no Replay Oplogs.
+    app.read_with(cx, |app, _| {
+        let cmds = app.filtered_commands("");
+        assert!(cmds.iter().any(|c| c.id == CommandId::InitWorkspace));
+        assert!(!cmds.iter().any(|c| c.id == CommandId::NewTag));
+        assert!(!cmds.iter().any(|c| c.id == CommandId::FilterMissing));
+        assert!(!cmds.iter().any(|c| {
+            let l = c.label.to_lowercase();
+            l.contains("replay") || l.contains("oplog")
+        }));
+    });
+
+    // Initialized workspace with no missing entries, no filter, and no selection.
+    let foo_id = app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        let foo = ws.create_tag(None, "foo", None).unwrap();
+        ws.tag_path("missing.wav", taggy_core::EntryKind::File, foo)
+            .unwrap();
+        app.refresh_all(cx);
+        let ids = cmd_ids(app);
+        assert!(!ids.contains(&CommandId::InitWorkspace));
+        assert!(!ids.contains(&CommandId::FilterMissing));
+        assert!(!ids.contains(&CommandId::ClearFilters));
+        assert!(!ids.contains(&CommandId::RelinkMissing));
+        assert!(!ids.contains(&CommandId::PurgeMissing));
+        assert!(!ids.contains(&CommandId::DeleteActiveTag));
+        assert!(!ids.contains(&CommandId::MergeActiveTag));
+        assert!(!ids.contains(&CommandId::RevealInFileManager));
+        assert!(!ids.contains(&CommandId::CopyPlainPaths));
+        assert!(ids.contains(&CommandId::NewTag));
+        assert!(ids.contains(&CommandId::FilterUntagged));
+        assert!(!app.filtered_commands("").iter().any(|c| {
+            let l = c.label.to_lowercase();
+            l.contains("replay") || l.contains("oplog")
+        }));
+        foo
+    });
+
+    // Selecting 1 tag filter chip enables ClearFilters / DeleteActiveTag / MergeActiveTag.
+    app.update(cx, |app, cx| {
+        app.set_tag_filter(foo_id, false, false, cx);
+        let ids = cmd_ids(app);
+        assert!(ids.contains(&CommandId::ClearFilters));
+        assert!(ids.contains(&CommandId::DeleteActiveTag));
+        assert!(ids.contains(&CommandId::MergeActiveTag));
+        app.remove_tag_chip(foo_id, cx);
+    });
+
+    // Focusing a present file enables RevealInFileManager & CopyPlainPaths.
+    app.update(cx, |app, cx| {
+        let keep_idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "keep.wav")
+            .unwrap();
+        app.select_row(keep_idx, false, false, cx);
+        let ids = cmd_ids(app);
+        assert!(ids.contains(&CommandId::RevealInFileManager));
+        assert!(ids.contains(&CommandId::CopyPlainPaths));
+        assert!(!ids.contains(&CommandId::RelinkMissing));
+        assert!(!ids.contains(&CommandId::PurgeMissing));
+    });
+
+    // Removing managed file makes FilterMissing, RelinkMissing, PurgeMissing visible when focused.
+    std::fs::remove_file(&missing_path).unwrap();
+    app.update(cx, |app, cx| {
+        let ws = app.workspace.as_mut().unwrap();
+        let input = ws.prepare_reconcile_missing(false).unwrap();
+        let plan = taggy_core::plan_reconcile_missing(ws.root(), &input, &[]);
+        ws.apply_reconcile_plan(plan).unwrap();
+        app.refresh_all(cx);
+        assert_eq!(app.missing_count, 1);
+        assert!(cmd_ids(app).contains(&CommandId::FilterMissing));
+
+        app.toggle_special_term(taggy_core::Term::Status(taggy_core::EntryStatus::Missing), cx);
+        let miss_idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "missing.wav")
+            .unwrap();
+        app.select_row(miss_idx, false, false, cx);
+        let ids = cmd_ids(app);
+        assert!(ids.contains(&CommandId::FilterMissing));
+        assert!(ids.contains(&CommandId::RelinkMissing));
+        assert!(ids.contains(&CommandId::PurgeMissing));
+        assert!(!ids.contains(&CommandId::RevealInFileManager));
+    });
+}
+
+#[gpui_kit::test]
+fn quick_jump_smart_filter_retention_and_ranking(cx: &mut TestAppContext) {
+    use crate::state::QuickJumpItem;
+    use taggy_core::{EntryKind, ScannedItem};
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("keep.wav"), b"k").unwrap();
+    std::fs::write(dir.path().join("other.wav"), b"o").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    let foo_id = vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            let ws = app.workspace.as_mut().unwrap();
+            let foo = ws.create_tag(None, "foo", None).unwrap();
+            ws.tag_path("keep.wav", EntryKind::File, foo).unwrap();
+            app.refresh_all(cx);
+            app.set_tag_filter(foo, false, false, cx);
+            foo
+        })
+    });
+
+    // Jumping to a file that still matches the active filter keeps the filter intact.
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.search_input
+                .update(cx, |s, cx| s.set_value("keep", window, cx));
+            app.refresh_items(cx);
+            app.jump_to_quick_item(
+                QuickJumpItem::Path {
+                    rel_path: "keep.wav".into(),
+                    is_dir: false,
+                },
+                window,
+                cx,
+            );
+            assert_eq!(app.filter_chips.len(), 1);
+            assert_eq!(app.filter_chips[0].tag_id, foo_id);
+            assert_eq!(app.search_input.read(cx).value().as_ref(), "keep");
+            assert_eq!(
+                app.focused_item().map(|i| i.rel_path.as_str()),
+                Some("keep.wav")
+            );
+        });
+    });
+
+    // Jumping to a file excluded by the active filter clears filters and selects the target.
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.jump_to_quick_item(
+                QuickJumpItem::Path {
+                    rel_path: "other.wav".into(),
+                    is_dir: false,
+                },
+                window,
+                cx,
+            );
+            assert!(app.filter_chips.is_empty());
+            assert!(app.special_terms.is_empty());
+            assert!(app.search_input.read(cx).value().is_empty());
+            assert_eq!(
+                app.focused_item().map(|i| i.rel_path.as_str()),
+                Some("other.wav")
+            );
+        });
+    });
+
+    // Ranking priority: exact filename > filename prefix > filename substring > full path substring.
+    vcx.update(|_, cx| {
+        app.update(cx, |app, _| {
+            app.path_index = vec![
+                ScannedItem {
+                    rel_path: "deep/kick/other.txt".into(),
+                    kind: EntryKind::File,
+                    ino: None,
+                },
+                ScannedItem {
+                    rel_path: "sub/my_kick_loop.wav".into(),
+                    kind: EntryKind::File,
+                    ino: None,
+                },
+                ScannedItem {
+                    rel_path: "sub/kick_snare.wav".into(),
+                    kind: EntryKind::File,
+                    ino: None,
+                },
+                ScannedItem {
+                    rel_path: "sub/kick".into(),
+                    kind: EntryKind::Dir,
+                    ino: None,
+                },
+            ];
+            let ranked: Vec<String> = app
+                .filtered_quick_jump("kick")
+                .into_iter()
+                .filter_map(|it| match it {
+                    QuickJumpItem::Path { rel_path, .. } => Some(rel_path),
+                    QuickJumpItem::Tag(_) => None,
+                })
+                .collect();
+            assert_eq!(
+                ranked,
+                vec![
+                    "sub/kick",
+                    "sub/kick_snare.wav",
+                    "sub/my_kick_loop.wav",
+                    "deep/kick/other.txt",
+                ]
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn quick_tag_multi_select_union_counts_and_comma_batch(cx: &mut TestAppContext) {
+    use crate::model::FlashSeverity;
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.wav"), b"a").unwrap();
+    std::fs::write(dir.path().join("b.wav"), b"b").unwrap();
+    std::fs::write(dir.path().join("c.wav"), b"c").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        let alpha = ws.create_tag(None, "alpha", None).unwrap();
+        let beta = ws.create_tag(None, "beta", None).unwrap();
+        let a_id = ws.tag_path("a.wav", taggy_core::EntryKind::File, alpha).unwrap();
+        ws.tag_entry(a_id, beta).unwrap();
+        ws.tag_path("b.wav", taggy_core::EntryKind::File, beta).unwrap();
+        app.refresh_all(cx);
+
+        app.select_all(cx);
+        let summary: Vec<(String, usize, usize)> = app
+            .quick_tag_selection_tags()
+            .into_iter()
+            .map(|(tag, count, total)| (tag.name, count, total))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("alpha".to_string(), 1, 3), ("beta".to_string(), 2, 3)]
+        );
+
+        // Comma-separated batch creation deduplicates case-insensitively and applies to all selected.
+        app.apply_quick_tag_text("gamma, delta/sub, GAMMA", cx);
+        let flash = app.status_flash.as_ref().unwrap();
+        assert_eq!(flash.severity, FlashSeverity::Info);
+        assert_eq!(flash.message, "+gamma, delta/sub");
+
+        let ws = app.workspace.as_ref().unwrap();
+        let gamma = ws.resolve_tag_path("gamma").unwrap().unwrap();
+        let delta_sub = ws.resolve_tag_path("delta/sub").unwrap().unwrap();
+        for item in &app.items {
+            assert!(
+                item.explicit_tags.contains(&gamma) && item.explicit_tags.contains(&delta_sub),
+                "expected {} to have both gamma and delta/sub",
+                item.rel_path
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn cycle_tag_chip_covers_all_four_states(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let foo = app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .create_tag(None, "foo", None)
+            .unwrap();
+        app.refresh_all(cx);
+
+        let state = |app: &TaggyApp| {
+            let c = app.filter_chips.iter().find(|c| c.tag_id == foo).unwrap();
+            (c.negated, c.direct_only)
+        };
+
+        app.set_tag_filter(foo, false, false, cx);
+        assert_eq!(state(app), (false, false)); // ""
+        app.cycle_tag_chip(foo, cx);
+        assert_eq!(state(app), (false, true)); // "="
+        app.cycle_tag_chip(foo, cx);
+        assert_eq!(state(app), (true, false)); // "-"
+        app.cycle_tag_chip(foo, cx);
+        assert_eq!(state(app), (true, true)); // "-="
+        app.cycle_tag_chip(foo, cx);
+        assert_eq!(state(app), (false, false)); // ""
+    });
+}
+
+#[gpui_kit::test]
+fn switch_workspace_recent_filtering(cx: &mut TestAppContext) {
+    use std::path::PathBuf;
+
+    let app = setup(cx, None);
+    app.update(cx, |app, _| {
+        let p1 = PathBuf::from(r"C:\Music\Drums");
+        let p2 = PathBuf::from(r"C:\Photos\Travel");
+        let p3 = PathBuf::from(r"C:\Work\drums_backup");
+        app.recent.recent = vec![p1.clone(), p2.clone(), p3.clone()];
+
+        assert_eq!(app.filtered_recent_workspaces(""), vec![p1.clone(), p2.clone(), p3.clone()]);
+        assert_eq!(app.filtered_recent_workspaces("DRUMS"), vec![p1, p3]);
+        assert_eq!(app.filtered_recent_workspaces("  travel  "), vec![p2]);
+        assert!(app.filtered_recent_workspaces("nonexistent").is_empty());
+    });
+}

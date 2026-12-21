@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AppContext, Context, ExternalDragPayload, FileDragPaths, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px,
+    AppContext, ClickEvent, Context, ExternalDragPayload, FileDragPaths, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px, rgba,
     uniform_list,
 };
 use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
@@ -13,9 +13,19 @@ use crate::model::{ContextMenuTarget, DragEntries, ItemKey, ViewMode, format_byt
 use crate::preview::PreviewKind;
 use crate::state::TaggyApp;
 use crate::theme::{
-    ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_HOVER, BG_SELECTED, BG_SURFACE, BORDER, ROW_H,
-    TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c,
+    ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER, BG_SELECTED,
+    BG_SURFACE, BORDER, GRID_GAP, OVERLAY_BADGE, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    WARNING, c, tag_color_for,
 };
+
+use super::components::{empty_state, tag_pill, text_tooltip};
+
+const MAX_LIST_TAGS: usize = 3;
+const MAX_GRID_DOTS: usize = 4;
+const GRID_THUMB_H: f32 = 108.0;
+const GRID_FOOTER_H: f32 = 36.0;
+const GRID_CARD_H: f32 = GRID_THUMB_H + GRID_FOOTER_H;
+const GRID_ROW_H: f32 = GRID_CARD_H + GRID_GAP;
 
 pub fn render_main_pane(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     if app.workspace.is_none() {
@@ -40,31 +50,61 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
         .justify_center()
         .gap_3()
         .bg(c(BG_BASE))
-        .when_some(uninit, |el, dir| {
-            let label = dir.display().to_string();
-            el.child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(label))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(action_btn(
-                            "btn-init-ws",
-                            "Init .taggy",
-                            true,
-                            cx.listener(|this, _, _, cx| {
-                                this.init_current_dir(cx);
-                            }),
-                        ))
-                        .child(action_btn(
-                            "btn-open-other",
-                            "Open…",
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                this.prompt_open_workspace(cx);
-                            }),
-                        )),
+                        .text_lg()
+                        .text_color(c(TEXT_PRIMARY))
+                        .child("Taggy"),
                 )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c(TEXT_MUTED))
+                        .child("Stores metadata in .taggy/ — never moves or modifies your files."),
+                ),
+        )
+        .when_some(uninit, |el, dir| {
+            let label = dir.display().to_string();
+            el.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(c(BG_SURFACE))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .text_xs()
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(action_btn(
+                        "btn-init-ws",
+                        "Init .taggy",
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.init_current_dir(cx);
+                        }),
+                    ))
+                    .child(action_btn(
+                        "btn-open-other",
+                        "Open…",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.prompt_open_workspace(cx);
+                        }),
+                    )),
+            )
         })
         .when(app.uninitialized_dir.is_none(), |el| {
             el.child(action_btn(
@@ -80,13 +120,15 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
                     div()
                         .flex()
                         .flex_col()
-                        .w(px(360.0))
-                        .mt_2()
+                        .w(px(380.0))
+                        .mt_1()
                         .border_1()
                         .border_color(c(BORDER))
                         .rounded(px(4.0))
+                        .bg(c(BG_SURFACE))
                         .overflow_hidden()
                         .children(recent.into_iter().enumerate().map(|(i, p)| {
+                            let exists = p.is_dir();
                             let name = p
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
@@ -100,31 +142,61 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
                                 .group(recent_group.clone())
                                 .flex()
                                 .items_center()
-                                .h(px(28.0))
+                                .h(px(30.0))
                                 .px_2()
                                 .gap_2()
                                 .cursor_pointer()
+                                .when(i > 0, |s| s.border_t_1().border_color(c(BORDER)))
                                 .hover(|s| s.bg(c(BG_HOVER)))
                                 .child(
-                                    Icon::new(IconName::Folder)
-                                        .with_size(Size::XSmall)
-                                        .text_color(c(TEXT_MUTED)),
+                                    Icon::new(if exists {
+                                        IconName::Folder
+                                    } else {
+                                        IconName::TriangleAlert
+                                    })
+                                    .with_size(Size::XSmall)
+                                    .flex_shrink_0()
+                                    .text_color(c(if exists { TEXT_MUTED } else { WARNING })),
                                 )
-                                .child(div().text_xs().text_color(c(TEXT_PRIMARY)).child(name))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(c(if exists {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            WARNING
+                                        }))
+                                        .child(name),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(c(TEXT_MUTED))
                                         .truncate()
                                         .child(path_str),
                                 )
+                                .when(!exists, |s| {
+                                    s.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(4.0))
+                                            .rounded(px(2.0))
+                                            .bg(c(BG_ELEVATED))
+                                            .text_xs()
+                                            .text_color(c(WARNING))
+                                            .child("missing"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("recent-delete-{i}")))
                                         .flex()
                                         .items_center()
                                         .justify_center()
+                                        .flex_shrink_0()
                                         .w(px(20.0))
                                         .h(px(20.0))
                                         .rounded(px(3.0))
@@ -132,7 +204,11 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
                                         .text_color(c(TEXT_MUTED))
                                         .opacity(0.0)
                                         .group_hover(recent_group, |s| s.opacity(1.0))
-                                        .hover(|s| s.bg(c(BG_ELEVATED)).text_color(c(TEXT_PRIMARY)))
+                                        .hover(|s| {
+                                            s.bg(c(BG_ELEVATED_HOVER))
+                                                .text_color(c(TEXT_PRIMARY))
+                                        })
+                                        .tooltip(text_tooltip("Remove from recent"))
                                         .child("×")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
@@ -148,9 +224,63 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
         })
 }
 
+fn render_no_items_state(browse_mode: bool, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .child(if browse_mode {
+            empty_state(
+                IconName::FolderOpen,
+                "Empty folder",
+                Some("No files or subfolders here yet.".into()),
+            )
+        } else {
+            empty_state(
+                IconName::Search,
+                "No matching files",
+                Some("Try adjusting or clearing your active filters.".into()),
+            )
+            .action(
+                "btn-clear-filters",
+                "Clear filters",
+                cx.listener(|this, _, window, cx| {
+                    this.clear_all_filters(window, cx);
+                }),
+            )
+        })
+}
+
+fn render_parent_list_row(cx: &mut Context<TaggyApp>) -> impl IntoElement {
+    div()
+        .id("row-parent")
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(ROW_H))
+        .px_2()
+        .gap_2()
+        .border_l_2()
+        .border_color(rgba(0x00000000))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(BG_HOVER)))
+        .child(
+            Icon::new(IconName::FolderOpen)
+                .with_size(Size::XSmall)
+                .flex_shrink_0()
+                .text_color(c(TEXT_MUTED)),
+        )
+        .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(".."))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.go_parent_dir(cx);
+        }))
+}
+
 fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let browse_mode = app.is_browse_mode(cx);
     let show_parent = app.active_dir.is_some() && browse_mode;
+    let is_empty = app.items.is_empty();
     let count = app.items.len() + usize::from(show_parent);
     let ws_root: Option<PathBuf> = app.workspace.as_ref().map(|w| w.root().to_path_buf());
 
@@ -161,256 +291,228 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
         .flex_1()
         .h_full()
         .bg(c(BG_BASE))
-        .child(
-            uniform_list(
-                "file-list",
-                count,
-                cx.processor(move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
-                    let mut rows = Vec::with_capacity(range.len());
-                    let root_ref = ws_root.as_deref();
-                    let offset = usize::from(show_parent);
+        .when(is_empty, |el| {
+            el.when(show_parent, |e| e.child(render_parent_list_row(cx)))
+                .child(render_no_items_state(browse_mode, cx))
+        })
+        .when(!is_empty, |el| {
+            el.child(
+                uniform_list(
+                    "file-list",
+                    count,
+                    cx.processor(move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
+                        let mut rows = Vec::with_capacity(range.len());
+                        let root_ref = ws_root.as_deref();
+                        let offset = usize::from(show_parent);
 
-                    for raw_idx in range {
-                        if show_parent && raw_idx == 0 {
-                            rows.push(
-                                div()
-                                    .id("row-parent")
-                                    .flex()
-                                    .items_center()
-                                    .w_full()
-                                    .h(px(ROW_H))
-                                    .px_2()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c(BG_HOVER)))
-                                    .child(
-                                        Icon::new(IconName::FolderOpen)
-                                            .with_size(Size::XSmall)
-                                            .text_color(c(TEXT_MUTED)),
-                                    )
-                                    .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(".."))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.go_parent_dir(cx);
-                                    })),
-                            );
-                            continue;
-                        }
+                        for raw_idx in range {
+                            if show_parent && raw_idx == 0 {
+                                rows.push(render_parent_list_row(cx).into_any_element());
+                                continue;
+                            }
 
-                        let idx = raw_idx - offset;
-                        let Some(item) = this.items.get(idx).cloned() else {
-                            continue;
-                        };
-                        let key = ItemKey::from_browse(&item);
-                        let is_selected = this.selected_keys.contains(&key);
-                        let is_focused = this.focused_index == Some(idx);
-                        let is_missing = item.status == EntryStatus::Missing;
-                        let rel = item.rel_path.clone();
-                        let kind = item.kind;
-                        let eid_opt = item.entry_id;
+                            let idx = raw_idx - offset;
+                            let Some(item) = this.items.get(idx).cloned() else {
+                                continue;
+                            };
+                            let key = ItemKey::from_browse(&item);
+                            let is_selected = this.selected_keys.contains(&key);
+                            let is_focused = this.focused_index == Some(idx);
+                            let is_missing = item.status == EntryStatus::Missing;
+                            let rel = item.rel_path.clone();
+                            let kind = item.kind;
+                            let eid_opt = item.entry_id;
 
-                        let icon_name = if is_missing {
-                            IconName::TriangleAlert
-                        } else if kind == EntryKind::Dir {
-                            IconName::Folder
-                        } else if PreviewKind::classify(&rel, false) == PreviewKind::Video {
-                            IconName::Play
-                        } else if is_text_like(&rel) {
-                            IconName::FileText
-                        } else {
-                            IconName::File
-                        };
-                        let icon_color = if is_missing {
-                            WARNING
-                        } else if kind == EntryKind::Dir {
-                            ACCENT
-                        } else {
-                            TEXT_MUTED
-                        };
+                            let (icon_name, icon_color) = entry_icon(&rel, kind, is_missing);
 
-                        let drag_items = if is_selected && !this.selected_keys.is_empty() {
-                            this.selected_or_focused_targets()
-                        } else {
-                            vec![(eid_opt, rel.clone(), kind)]
-                        };
-                        let drag_label = if drag_items.len() == 1 {
-                            rel.rsplit_once('/')
-                                .map(|(_, n)| n)
-                                .unwrap_or(&rel)
-                                .to_string()
-                        } else {
-                            format!("{} items", drag_items.len())
-                        };
-                        let drag_payload = DragEntries {
-                            items: drag_items,
-                            label: drag_label,
-                        };
-                        let root_for_drag = root_ref.map(PathBuf::from);
-
-                        let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
-                        let tag_pills: Vec<_> = ordered_tags
-                            .iter()
-                            .enumerate()
-                            .map(|(ti, &tid)| {
-                                let label = this
-                                    .display_tag_names
-                                    .get(&tid)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let dot_color = this
-                                    .tag_colors
-                                    .get(&tid)
-                                    .copied()
-                                    .unwrap_or_else(|| c(TAG_PALETTE[ti % TAG_PALETTE.len()]));
-                                (tid, label, dot_color)
-                            })
-                            .collect();
-
-                        let size_text = if is_missing {
-                            "missing".to_string()
-                        } else if kind == EntryKind::Dir {
-                            "—".to_string()
-                        } else {
-                            item.size.map(format_bytes).unwrap_or_default()
-                        };
-
-                        let display_name = if browse_mode {
-                            taggy_core::path::rel_name(&rel).to_string()
-                        } else {
-                            rel.clone()
-                        };
-
-                        let item_for_menu = item.clone();
-                        let row = div()
-                            .id(SharedString::from(format!("row-{rel}")))
-                            .flex()
-                            .items_center()
-                            .w_full()
-                            .h(px(ROW_H))
-                            .px_2()
-                            .gap_2()
-                            .cursor_pointer()
-                            .bg(if is_selected {
-                                c(BG_SELECTED)
+                            let drag_items = if is_selected && !this.selected_keys.is_empty() {
+                                this.selected_or_focused_targets()
                             } else {
-                                c(BG_BASE)
-                            })
-                            .when(is_focused, |el| el.border_l_2().border_color(c(ACCENT)))
-                            .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    let k = ItemKey::from_browse(&item_for_menu);
-                                    if !this.selected_keys.contains(&k) {
-                                        this.select_row(idx, false, false, cx);
+                                vec![(eid_opt, rel.clone(), kind)]
+                            };
+                            let drag_label = if drag_items.len() == 1 {
+                                taggy_core::path::rel_name(&rel).to_string()
+                            } else {
+                                format!("{} items", drag_items.len())
+                            };
+                            let drag_payload = DragEntries {
+                                items: drag_items,
+                                label: drag_label,
+                            };
+                            let root_for_drag = root_ref.map(PathBuf::from);
+
+                            let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
+                            let visible_tags: Vec<_> = ordered_tags
+                                .iter()
+                                .take(MAX_LIST_TAGS)
+                                .enumerate()
+                                .map(|(ti, &tid)| {
+                                    let label = this
+                                        .display_tag_names
+                                        .get(&tid)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let dot_color = this
+                                        .tag_colors
+                                        .get(&tid)
+                                        .copied()
+                                        .unwrap_or_else(|| tag_color_for(None, ti));
+                                    (tid, label, dot_color)
+                                })
+                                .collect();
+                            let overflow_count = ordered_tags.len().saturating_sub(MAX_LIST_TAGS);
+                            let overflow_tooltip = if overflow_count > 0 {
+                                Some(
+                                    ordered_tags[MAX_LIST_TAGS..]
+                                        .iter()
+                                        .filter_map(|tid| this.display_tag_names.get(tid))
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                )
+                            } else {
+                                None
+                            };
+
+                            let size_text = if is_missing {
+                                "missing".to_string()
+                            } else if kind == EntryKind::Dir {
+                                "—".to_string()
+                            } else {
+                                item.size.map(format_bytes).unwrap_or_default()
+                            };
+
+                            let display_name = if browse_mode {
+                                taggy_core::path::rel_name(&rel).to_string()
+                            } else {
+                                rel.clone()
+                            };
+
+                            let item_for_menu = item.clone();
+                            let row = div()
+                                .id(SharedString::from(format!("row-{rel}")))
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .h(px(ROW_H))
+                                .px_2()
+                                .gap_2()
+                                .border_l_2()
+                                .border_color(if is_focused {
+                                    c(ACCENT)
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .cursor_pointer()
+                                .bg(if is_selected {
+                                    c(BG_SELECTED)
+                                } else {
+                                    c(BG_BASE)
+                                })
+                                .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let k = ItemKey::from_browse(&item_for_menu);
+                                        if !this.selected_keys.contains(&k) {
+                                            this.select_row(idx, false, false, cx);
+                                        }
+                                        this.open_context_menu(
+                                            ContextMenuTarget::Entry(item_for_menu.clone()),
+                                            ev.position,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                                .external_drag_payload(move |drag: &DragEntries, _, _| {
+                                    let root = root_for_drag.as_ref()?;
+                                    let files: Vec<(PathBuf, bool)> = drag
+                                        .items
+                                        .iter()
+                                        .map(|(_, r, k)| {
+                                            (join_rel_path(root, r), *k == EntryKind::Dir)
+                                        })
+                                        .filter(|(p, _)| p.exists())
+                                        .collect();
+                                    if files.is_empty() {
+                                        None
+                                    } else {
+                                        Some(ExternalDragPayload::Files(FileDragPaths::new(files)))
                                     }
-                                    this.open_context_menu(
-                                        ContextMenuTarget::Entry(item_for_menu.clone()),
-                                        ev.position,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                            .external_drag_payload(move |drag: &DragEntries, _, _| {
-                                let root = root_for_drag.as_ref()?;
-                                let files: Vec<(PathBuf, bool)> = drag
-                                    .items
-                                    .iter()
-                                    .map(|(_, r, k)| {
-                                        (join_rel_path(root, r), *k == EntryKind::Dir)
-                                    })
-                                    .filter(|(p, _)| p.exists())
-                                    .collect();
-                                if files.is_empty() {
-                                    None
-                                } else {
-                                    Some(ExternalDragPayload::Files(FileDragPaths::new(files)))
-                                }
-                            })
-                            .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _, cx| {
-                                let mods = ev.modifiers();
-                                if ev.click_count() >= 2 {
-                                    this.select_row(idx, false, false, cx);
-                                    this.open_selected_entry(cx);
-                                } else {
-                                    this.select_row(
-                                        idx,
-                                        mods.shift,
-                                        mods.platform || mods.control,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .child(
-                                Icon::new(icon_name)
-                                    .with_size(Size::XSmall)
-                                    .text_color(c(icon_color)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(c(if is_missing { WARNING } else { TEXT_PRIMARY }))
-                                    .truncate()
-                                    .child(display_name),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .children(tag_pills.into_iter().filter_map(|(tid, label, dot)| {
-                                        let tag_eid = eid_opt?;
-                                        Some(
+                                })
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                    let mods = ev.modifiers();
+                                    if ev.click_count() >= 2 {
+                                        this.select_row(idx, false, false, cx);
+                                        this.open_selected_entry(cx);
+                                    } else {
+                                        this.select_row(
+                                            idx,
+                                            mods.shift,
+                                            mods.platform || mods.control,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    Icon::new(icon_name)
+                                        .with_size(Size::XSmall)
+                                        .flex_shrink_0()
+                                        .text_color(c(icon_color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(c(if is_missing {
+                                            WARNING
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }))
+                                        .truncate()
+                                        .child(display_name),
+                                )
+                                .when_some(eid_opt, |el, tag_eid| {
+                                    el.when(!visible_tags.is_empty(), |e| {
+                                        e.child(
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "epill-{tag_eid}-{tid}"
-                                                )))
                                                 .flex()
                                                 .items_center()
                                                 .gap_1()
-                                                .px(px(5.0))
-                                                .h(px(17.0))
-                                                .rounded(px(3.0))
-                                                .bg(c(BG_ELEVATED))
-                                                .text_xs()
-                                                .text_color(c(TEXT_SECONDARY))
-                                                .child(
-                                                    div()
-                                                        .w(px(5.0))
-                                                        .h(px(5.0))
-                                                        .rounded(px(2.5))
-                                                        .bg(dot),
-                                                )
-                                                .child(label)
-                                                .on_click(cx.listener(
-                                                    move |this, ev: &gpui_kit::ClickEvent, _, cx| {
-                                                        cx.stop_propagation();
-                                                        let mods = ev.modifiers();
-                                                        this.set_tag_filter(
-                                                            tid,
-                                                            mods.shift,
-                                                            mods.alt,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "epill-x-{tag_eid}-{tid}"
-                                                        )))
-                                                        .text_color(c(TEXT_MUTED))
-                                                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
-                                                        .child("×")
+                                                .min_w_0()
+                                                .max_w(px(320.0))
+                                                .children(visible_tags.into_iter().map(
+                                                    |(tid, label, dot)| {
+                                                        tag_pill(
+                                                            format!("epill-{tag_eid}-{tid}"),
+                                                            label,
+                                                            dot,
+                                                        )
+                                                        .compact(true)
+                                                        .max_w(px(100.0))
                                                         .on_click(cx.listener(
                                                             move |this,
-                                                                  ev: &gpui_kit::ClickEvent,
+                                                                  ev: &ClickEvent,
                                                                   _,
                                                                   cx| {
                                                                 cx.stop_propagation();
+                                                                let mods = ev.modifiers();
+                                                                this.set_tag_filter(
+                                                                    tid,
+                                                                    mods.shift,
+                                                                    mods.alt,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .on_remove(cx.listener(
+                                                            move |this,
+                                                                  ev: &ClickEvent,
+                                                                  _,
+                                                                  cx| {
                                                                 if ev.modifiers().shift {
                                                                     this.promote_entry_tag(
                                                                         tag_eid, tid, cx,
@@ -421,28 +523,59 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                                     );
                                                                 }
                                                             },
-                                                        )),
-                                                ),
+                                                        ))
+                                                    },
+                                                ))
+                                                .when(overflow_count > 0, |row_tags| {
+                                                    let tip = overflow_tooltip
+                                                        .clone()
+                                                        .unwrap_or_default();
+                                                    row_tags.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "epill-more-{tag_eid}"
+                                                            )))
+                                                            .flex_shrink_0()
+                                                            .h(px(16.0))
+                                                            .px(px(4.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .rounded(px(3.0))
+                                                            .bg(c(BG_ELEVATED))
+                                                            .border_1()
+                                                            .border_color(c(BORDER))
+                                                            .text_xs()
+                                                            .text_color(c(TEXT_MUTED))
+                                                            .tooltip(text_tooltip(tip))
+                                                            .child(format!("+{overflow_count}")),
+                                                    )
+                                                }),
                                         )
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .w(px(56.0))
-                                    .flex()
-                                    .justify_end()
-                                    .text_xs()
-                                    .text_color(c(if is_missing { WARNING } else { TEXT_MUTED }))
-                                    .child(size_text),
-                            );
-                        rows.push(row);
-                    }
-                    rows
-                }),
+                                    })
+                                })
+                                .child(
+                                    div()
+                                        .w(px(56.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .text_xs()
+                                        .text_color(c(if is_missing {
+                                            WARNING
+                                        } else {
+                                            TEXT_MUTED
+                                        }))
+                                        .child(size_text),
+                                );
+                            rows.push(row.into_any_element());
+                        }
+                        rows
+                    }),
+                )
+                .size_full()
+                .track_scroll(&app.list_scroll),
             )
-            .size_full()
-            .track_scroll(&app.list_scroll),
-        )
+        })
 }
 
 /// Virtualized thumbnail grid powered by `uniform_list` chunked into rows of `grid_cols`.
@@ -451,6 +584,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
     let cols = app.grid_cols.max(1);
     let browse_mode = app.is_browse_mode(cx);
     let show_parent = app.active_dir.is_some() && browse_mode;
+    let is_empty = app.items.is_empty();
     let offset = usize::from(show_parent);
     let total_slots = app.items.len() + offset;
     let row_count = total_slots.div_ceil(cols);
@@ -462,58 +596,298 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
         .flex_col()
         .flex_1()
         .h_full()
-        .p_2()
         .bg(c(BG_BASE))
-        .child(
-            uniform_list(
-                "file-grid",
-                row_count,
-                cx.processor(move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
-                    let start_slot = range.start * cols;
-                    let end_slot = (range.end * cols).min(this.items.len() + offset);
-                    let start_item = start_slot.saturating_sub(offset);
-                    let end_item = end_slot.saturating_sub(offset);
-                    if start_item < end_item {
-                        this.request_thumbnails_for_slice(start_item..end_item, cx);
-                    }
+        .when(is_empty, |el| {
+            el.when(show_parent, |e| e.child(render_parent_list_row(cx)))
+                .child(render_no_items_state(browse_mode, cx))
+        })
+        .when(!is_empty, |el| {
+            el.px(px(GRID_GAP)).pt(px(GRID_GAP)).child(
+                uniform_list(
+                    "file-grid",
+                    row_count,
+                    cx.processor(move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
+                        let start_slot = range.start * cols;
+                        let end_slot = (range.end * cols).min(this.items.len() + offset);
+                        let start_item = start_slot.saturating_sub(offset);
+                        let end_item = end_slot.saturating_sub(offset);
+                        if start_item < end_item {
+                            this.request_thumbnails_for_slice(start_item..end_item, cx);
+                        }
 
-                    let mut out_rows = Vec::with_capacity(range.len());
-                    for row_idx in range {
-                        let base = row_idx * cols;
-                        let mut cards = Vec::with_capacity(cols);
-                        for col in 0..cols {
-                            let slot = base + col;
-                            if show_parent && slot == 0 {
+                        let mut out_rows = Vec::with_capacity(range.len());
+                        for row_idx in range {
+                            let base = row_idx * cols;
+                            let mut cards = Vec::with_capacity(cols);
+                            for col in 0..cols {
+                                let slot = base + col;
+                                if show_parent && slot == 0 {
+                                    cards.push(
+                                        div()
+                                            .id("gcard-parent")
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(GRID_CARD_H))
+                                            .rounded(px(4.0))
+                                            .bg(c(BG_SURFACE))
+                                            .border_1()
+                                            .border_color(c(BORDER))
+                                            .overflow_hidden()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(c(BG_HOVER)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.go_parent_dir(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(GRID_THUMB_H))
+                                                    .bg(c(BG_BASE))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        Icon::new(IconName::FolderOpen)
+                                                            .with_size(Size::Large)
+                                                            .text_color(c(TEXT_MUTED)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_1()
+                                                    .px(px(6.0))
+                                                    .text_xs()
+                                                    .text_color(c(TEXT_SECONDARY))
+                                                    .child(".."),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                    continue;
+                                }
+                                let idx = slot - offset;
+                                let Some(item) = this.items.get(idx).cloned() else {
+                                    cards.push(
+                                        div().flex_1().h(px(GRID_CARD_H)).into_any_element(),
+                                    );
+                                    continue;
+                                };
+                                let key = ItemKey::from_browse(&item);
+                                let is_selected = this.selected_keys.contains(&key);
+                                let is_focused = this.focused_index == Some(idx);
+                                let is_missing = item.status == EntryStatus::Missing;
+                                let rel = item.rel_path.clone();
+                                let name = taggy_core::path::rel_name(&rel).to_string();
+                                let display_label = if browse_mode {
+                                    name.clone()
+                                } else {
+                                    rel.clone()
+                                };
+                                let thumb = this.preview.thumb_paths.get(&rel).cloned();
+                                let has_thumb = thumb.is_some();
+                                let is_pending =
+                                    !has_thumb && this.preview.pending_thumbs.contains(&rel);
+                                let is_failed =
+                                    !has_thumb && this.preview.failed_thumbs.contains(&rel);
+                                let preview_kind =
+                                    PreviewKind::classify(&rel, item.kind == EntryKind::Dir);
+                                let is_video = preview_kind == PreviewKind::Video;
+                                let (icon_name, icon_color) =
+                                    entry_icon(&rel, item.kind, is_missing);
+
+                                let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
+                                let dot_colors: Vec<_> = ordered_tags
+                                    .iter()
+                                    .take(MAX_GRID_DOTS)
+                                    .enumerate()
+                                    .map(|(ti, tid)| {
+                                        this.tag_colors
+                                            .get(tid)
+                                            .copied()
+                                            .unwrap_or_else(|| tag_color_for(None, ti))
+                                    })
+                                    .collect();
+                                let dot_overflow =
+                                    ordered_tags.len().saturating_sub(MAX_GRID_DOTS);
+
+                                let drag_items = if is_selected && !this.selected_keys.is_empty() {
+                                    this.selected_or_focused_targets()
+                                } else {
+                                    vec![(item.entry_id, rel.clone(), item.kind)]
+                                };
+                                let drag_label = if drag_items.len() == 1 {
+                                    name.clone()
+                                } else {
+                                    format!("{} items", drag_items.len())
+                                };
+                                let drag_payload = DragEntries {
+                                    items: drag_items,
+                                    label: drag_label,
+                                };
+                                let root_for_drag = ws_root.clone();
+                                let item_for_menu = item.clone();
+
                                 cards.push(
                                     div()
-                                        .id("gcard-parent")
+                                        .id(SharedString::from(format!("gcard-{rel}")))
                                         .flex()
                                         .flex_col()
                                         .flex_1()
                                         .min_w_0()
-                                        .h(px(144.0))
+                                        .h(px(GRID_CARD_H))
                                         .rounded(px(4.0))
-                                        .bg(c(BG_SURFACE))
+                                        .bg(c(if is_selected { BG_SELECTED } else { BG_SURFACE }))
                                         .border_1()
-                                        .border_color(c(BORDER))
+                                        .border_color(c(if is_focused { ACCENT } else { BORDER }))
                                         .overflow_hidden()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(c(BG_HOVER)))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.go_parent_dir(cx);
-                                        }))
+                                        .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                let k = ItemKey::from_browse(&item_for_menu);
+                                                if !this.selected_keys.contains(&k) {
+                                                    this.select_row(idx, false, false, cx);
+                                                }
+                                                this.open_context_menu(
+                                                    ContextMenuTarget::Entry(item_for_menu.clone()),
+                                                    ev.position,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .on_drag(drag_payload, |drag, _, _, cx| {
+                                            cx.new(|_| drag.clone())
+                                        })
+                                        .external_drag_payload(
+                                            move |drag: &DragEntries, _, _| {
+                                                let root = root_for_drag.as_ref()?;
+                                                let files: Vec<(PathBuf, bool)> = drag
+                                                    .items
+                                                    .iter()
+                                                    .map(|(_, r, k)| {
+                                                        (
+                                                            join_rel_path(root, r),
+                                                            *k == EntryKind::Dir,
+                                                        )
+                                                    })
+                                                    .filter(|(p, _)| p.exists())
+                                                    .collect();
+                                                if files.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(ExternalDragPayload::Files(
+                                                        FileDragPaths::new(files),
+                                                    ))
+                                                }
+                                            },
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, ev: &ClickEvent, _, cx| {
+                                                let mods = ev.modifiers();
+                                                if ev.click_count() >= 2 {
+                                                    this.select_row(idx, false, false, cx);
+                                                    this.open_selected_entry(cx);
+                                                } else {
+                                                    this.select_row(
+                                                        idx,
+                                                        mods.shift,
+                                                        mods.platform || mods.control,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
                                         .child(
                                             div()
+                                                .relative()
                                                 .w_full()
-                                                .h(px(108.0))
-                                                .bg(c(BG_BASE))
+                                                .h(px(GRID_THUMB_H))
+                                                .bg(c(if is_pending { BG_SURFACE } else { BG_BASE }))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(
-                                                    Icon::new(IconName::FolderOpen)
-                                                        .with_size(Size::Large)
-                                                        .text_color(c(TEXT_MUTED)),
+                                                .overflow_hidden()
+                                                .when_some(thumb, |el, p| {
+                                                    el.child(
+                                                        img(p)
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Cover),
+                                                    )
+                                                })
+                                                .when(has_thumb && is_video, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .absolute()
+                                                            .right(px(4.0))
+                                                            .bottom(px(4.0))
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
+                                                            .rounded(px(9.0))
+                                                            .bg(rgba(OVERLAY_BADGE))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                Icon::new(IconName::Play)
+                                                                    .with_size(Size::XSmall)
+                                                                    .text_color(c(TEXT_PRIMARY)),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(!has_thumb && is_pending, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                Icon::new(IconName::LoaderCircle)
+                                                                    .with_size(Size::Medium)
+                                                                    .text_color(c(TEXT_MUTED)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(c(TEXT_MUTED))
+                                                                    .child("Loading…"),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(!has_thumb && is_failed, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                Icon::new(icon_name.clone())
+                                                                    .with_size(Size::Medium)
+                                                                    .text_color(c(TEXT_MUTED)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(c(TEXT_MUTED))
+                                                                    .child("No preview"),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(
+                                                    !has_thumb && !is_pending && !is_failed,
+                                                    |el| {
+                                                        el.child(
+                                                            Icon::new(icon_name)
+                                                                .with_size(Size::Large)
+                                                                .text_color(c(icon_color)),
+                                                        )
+                                                    },
                                                 ),
                                         )
                                         .child(
@@ -522,241 +896,87 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                 .items_center()
                                                 .flex_1()
                                                 .px(px(6.0))
-                                                .text_xs()
-                                                .text_color(c(TEXT_SECONDARY))
-                                                .child(".."),
-                                        )
-                                        .into_any_element(),
-                                );
-                                continue;
-                            }
-                            let idx = slot - offset;
-                            let Some(item) = this.items.get(idx).cloned() else {
-                                cards.push(div().flex_1().h(px(144.0)).into_any_element());
-                                continue;
-                            };
-                            let key = ItemKey::from_browse(&item);
-                            let is_selected = this.selected_keys.contains(&key);
-                            let is_focused = this.focused_index == Some(idx);
-                            let is_missing = item.status == EntryStatus::Missing;
-                            let rel = item.rel_path.clone();
-                            let name = taggy_core::path::rel_name(&rel).to_string();
-                            let thumb = this.preview.thumb_paths.get(&rel).cloned();
-                            let has_thumb = thumb.is_some();
-                            let is_video = PreviewKind::classify(&rel, item.kind == EntryKind::Dir)
-                                == PreviewKind::Video;
-                            let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
-                            let dot_colors: Vec<_> = ordered_tags
-                                .iter()
-                                .take(4)
-                                .enumerate()
-                                .map(|(ti, tid)| {
-                                    this.tag_colors
-                                        .get(tid)
-                                        .copied()
-                                        .unwrap_or_else(|| c(TAG_PALETTE[ti % TAG_PALETTE.len()]))
-                                })
-                                .collect();
-                            let drag_items = if is_selected && !this.selected_keys.is_empty() {
-                                this.selected_or_focused_targets()
-                            } else {
-                                vec![(item.entry_id, rel.clone(), item.kind)]
-                            };
-                            let drag_payload = DragEntries {
-                                items: drag_items,
-                                label: name.clone(),
-                            };
-                            let root_for_drag = ws_root.clone();
-                            let item_for_menu = item.clone();
-
-                            cards.push(
-                                div()
-                                    .id(SharedString::from(format!("gcard-{rel}")))
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(144.0))
-                                    .rounded(px(4.0))
-                                    .bg(c(if is_selected { BG_SELECTED } else { BG_SURFACE }))
-                                    .border_1()
-                                    .border_color(c(if is_focused { ACCENT } else { BORDER }))
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let k = ItemKey::from_browse(&item_for_menu);
-                                            if !this.selected_keys.contains(&k) {
-                                                this.select_row(idx, false, false, cx);
-                                            }
-                                            this.open_context_menu(
-                                                ContextMenuTarget::Entry(item_for_menu.clone()),
-                                                ev.position,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .on_drag(drag_payload, |drag, _, _, cx| {
-                                        cx.new(|_| drag.clone())
-                                    })
-                                    .external_drag_payload(move |drag: &DragEntries, _, _| {
-                                        let root = root_for_drag.as_ref()?;
-                                        let files: Vec<(PathBuf, bool)> = drag
-                                            .items
-                                            .iter()
-                                            .map(|(_, r, k)| {
-                                                (join_rel_path(root, r), *k == EntryKind::Dir)
-                                            })
-                                            .filter(|(p, _)| p.exists())
-                                            .collect();
-                                        if files.is_empty() {
-                                            None
-                                        } else {
-                                            Some(ExternalDragPayload::Files(FileDragPaths::new(
-                                                files,
-                                            )))
-                                        }
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, ev: &gpui_kit::ClickEvent, _, cx| {
-                                            let mods = ev.modifiers();
-                                            if ev.click_count() >= 2 {
-                                                this.select_row(idx, false, false, cx);
-                                                this.open_selected_entry(cx);
-                                            } else {
-                                                this.select_row(
-                                                    idx,
-                                                    mods.shift,
-                                                    mods.platform || mods.control,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w_full()
-                                            .h(px(108.0))
-                                            .bg(c(BG_BASE))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .overflow_hidden()
-                                            .when_some(thumb, |el, p| {
-                                                el.child(
-                                                    img(p).size_full().object_fit(ObjectFit::Cover),
-                                                )
-                                            })
-                                            .when(has_thumb && is_video, |el| {
-                                                el.child(
+                                                .gap_1()
+                                                .child(
                                                     div()
-                                                        .absolute()
-                                                        .right(px(4.0))
-                                                        .bottom(px(4.0))
-                                                        .w(px(18.0))
-                                                        .h(px(18.0))
-                                                        .rounded(px(9.0))
-                                                        .bg(gpui_kit::rgba(0x000000aa))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .child(
-                                                            Icon::new(IconName::Play)
-                                                                .with_size(Size::XSmall)
-                                                                .text_color(c(TEXT_PRIMARY)),
-                                                        ),
-                                                )
-                                            })
-                                            .when(!has_thumb && item.kind == EntryKind::Dir, |el| {
-                                                el.child(
-                                                    Icon::new(IconName::Folder)
-                                                        .with_size(Size::Large)
-                                                        .text_color(c(ACCENT)),
-                                                )
-                                            })
-                                            .when(
-                                                !has_thumb && item.kind == EntryKind::File,
-                                                |el| {
-                                                    el.child(
-                                                        Icon::new(if is_missing {
-                                                            IconName::TriangleAlert
-                                                        } else if is_video {
-                                                            IconName::Play
-                                                        } else {
-                                                            IconName::File
-                                                        })
-                                                        .with_size(Size::Large)
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
                                                         .text_color(c(if is_missing {
                                                             WARNING
                                                         } else {
-                                                            TEXT_MUTED
-                                                        })),
-                                                    )
-                                                },
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .flex_1()
-                                            .px(px(6.0))
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(c(if is_missing {
-                                                        WARNING
-                                                    } else {
-                                                        TEXT_PRIMARY
-                                                    }))
-                                                    .truncate()
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div().flex().items_center().gap(px(2.0)).children(
-                                                    dot_colors.into_iter().map(|col| {
-                                                        div()
-                                                            .w(px(5.0))
-                                                            .h(px(5.0))
-                                                            .rounded(px(2.5))
-                                                            .bg(col)
-                                                    }),
+                                                            TEXT_PRIMARY
+                                                        }))
+                                                        .truncate()
+                                                        .child(display_label),
+                                                )
+                                                .when(
+                                                    !dot_colors.is_empty() || dot_overflow > 0,
+                                                    |footer| {
+                                                        footer.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .flex_shrink_0()
+                                                                .gap(px(2.0))
+                                                                .children(
+                                                                    dot_colors.into_iter().map(
+                                                                        |col| {
+                                                                            div()
+                                                                                .w(px(5.0))
+                                                                                .h(px(5.0))
+                                                                                .rounded(px(2.5))
+                                                                                .bg(col)
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .when(
+                                                                    dot_overflow > 0,
+                                                                    |dots| {
+                                                                        dots.child(
+                                                                            div()
+                                                                                .ml(px(1.0))
+                                                                                .text_xs()
+                                                                                .text_color(c(
+                                                                                    TEXT_MUTED,
+                                                                                ))
+                                                                                .child(format!(
+                                                                                    "+{dot_overflow}"
+                                                                                )),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                    },
                                                 ),
-                                            ),
-                                    )
-                                    .into_any_element(),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                            out_rows.push(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .h(px(GRID_ROW_H))
+                                    .gap(px(GRID_GAP))
+                                    .pb(px(GRID_GAP))
+                                    .children(cards),
                             );
                         }
-                        out_rows.push(
-                            div()
-                                .flex()
-                                .w_full()
-                                .h(px(152.0))
-                                .gap_2()
-                                .pb_2()
-                                .children(cards),
-                        );
-                    }
-                    out_rows
-                }),
+                        out_rows
+                    }),
+                )
+                .size_full()
+                .track_scroll(&app.grid_scroll),
             )
-            .size_full()
-            .track_scroll(&app.grid_scroll),
-        )
+        })
 }
 
 fn action_btn(
     id: &'static str,
     label: &'static str,
     primary: bool,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    on_click: impl Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -771,15 +991,49 @@ fn action_btn(
         .border_1()
         .border_color(c(if primary { ACCENT } else { BORDER }))
         .text_color(c(if primary { ACCENT } else { TEXT_PRIMARY }))
-        .hover(|s| s.bg(c(BG_HOVER)))
+        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
         .child(label)
         .on_click(on_click)
 }
 
-fn is_text_like(rel: &str) -> bool {
+fn entry_icon(rel: &str, kind: EntryKind, is_missing: bool) -> (IconName, u32) {
+    if is_missing {
+        return (IconName::TriangleAlert, WARNING);
+    }
+    match PreviewKind::classify(rel, kind == EntryKind::Dir) {
+        PreviewKind::Dir => (IconName::Folder, ACCENT),
+        PreviewKind::Image => (IconName::Frame, TEXT_MUTED),
+        PreviewKind::Video => (IconName::Play, TEXT_MUTED),
+        PreviewKind::Audio => (IconName::Mic, TEXT_MUTED),
+        PreviewKind::Text => {
+            if is_code_like(rel) {
+                (IconName::SquareTerminal, TEXT_MUTED)
+            } else {
+                (IconName::FileText, TEXT_MUTED)
+            }
+        }
+        PreviewKind::Other => (IconName::File, TEXT_MUTED),
+    }
+}
+
+fn is_code_like(rel: &str) -> bool {
     let lower = rel.to_lowercase();
     matches!(
         lower.rsplit_once('.').map(|(_, ext)| ext),
-        Some("md" | "txt" | "rs" | "toml" | "json" | "jsonl" | "yaml" | "yml" | "csv" | "log")
+        Some(
+            "rs" | "toml"
+                | "json"
+                | "jsonl"
+                | "yaml"
+                | "yml"
+                | "nix"
+                | "sh"
+                | "py"
+                | "js"
+                | "ts"
+                | "html"
+                | "css"
+                | "xml"
+        )
     )
 }

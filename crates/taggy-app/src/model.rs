@@ -32,12 +32,33 @@ impl ItemKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashSeverity {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusFlash {
+    pub message: String,
+    pub severity: FlashSeverity,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    DeleteTagSubtree(TagId),
+    PurgeMissing(EntryId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalKind {
     None,
     QuickTag,
     CommandPalette,
     QuickJump,
+    SwitchWorkspace,
     RenamePath(String),
     NewFolder,
     NewTag(Option<TagId>),
@@ -45,6 +66,12 @@ pub enum ModalKind {
     RecolorTag(TagId),
     MergeTag(TagId),
     RelinkEntry(EntryId),
+    Confirm {
+        title: String,
+        detail: String,
+        confirm_label: String,
+        action: ConfirmAction,
+    },
 }
 
 #[derive(Debug, Clone)]

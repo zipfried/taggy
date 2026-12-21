@@ -1,3 +1,4 @@
+pub mod components;
 pub mod file_list;
 pub mod overlays;
 pub mod preview_drawer;

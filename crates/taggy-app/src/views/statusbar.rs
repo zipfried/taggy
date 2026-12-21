@@ -4,8 +4,12 @@ use gpui_kit::{
 };
 use taggy_core::{EntryStatus, Term};
 
+use crate::model::FlashSeverity;
 use crate::state::TaggyApp;
-use crate::theme::{BG_SURFACE, BORDER, STATUSBAR_H, TEXT_MUTED, WARNING, c};
+use crate::theme::{
+    BG_ELEVATED, BG_SURFACE, BORDER, DANGER, STATUSBAR_H, TEXT_MUTED, TEXT_SECONDARY, WARNING, c,
+};
+use crate::views::components::text_tooltip;
 
 pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let item_count = app.items.len();
@@ -28,24 +32,50 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
         .border_color(c(BORDER))
         .text_xs()
         .text_color(c(TEXT_MUTED))
-        .child(format!("{item_count} items"))
-        .when(scanning, |el| el.child("scanning…"))
-        .when(probing, |el| el.child("indexing…"))
+        .child(div().flex_shrink_0().child(format!("{item_count} items")))
+        .when(scanning, |el| el.child(div().flex_shrink_0().child("scanning…")))
+        .when(probing, |el| el.child(div().flex_shrink_0().child("indexing…")))
         .when(missing_count > 0, |el| {
             el.child(
                 div()
                     .id("status-missing")
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded(px(2.0))
                     .cursor_pointer()
                     .text_color(c(WARNING))
+                    .hover(|s| s.bg(c(BG_ELEVATED)).underline())
+                    .tooltip(text_tooltip("Filter missing entries"))
                     .child(format!("{missing_count} missing"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_special_term(Term::Status(EntryStatus::Missing), cx);
                     })),
             )
         })
-        .when_some(flash, |el, msg| el.child(msg))
-        .child(div().flex_1())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .when_some(flash, |el, flash| {
+                    let color = match flash.severity {
+                        FlashSeverity::Info => TEXT_SECONDARY,
+                        FlashSeverity::Warn => WARNING,
+                        FlashSeverity::Error => DANGER,
+                    };
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(c(color))
+                            .child(flash.message),
+                    )
+                }),
+        )
         .when(selected_count > 0, |el| {
-            el.child(format!("{selected_count} selected"))
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .child(format!("{selected_count} selected")),
+            )
         })
 }
