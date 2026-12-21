@@ -30,6 +30,57 @@ const GRID_ROW_H: f32 = GRID_CARD_H + GRID_GAP;
 const LIST_HEADER_H: f32 = 20.0;
 const LIST_SIZE_COL_W: f32 = 56.0;
 const LIST_MODIFIED_COL_W: f32 = 108.0;
+const LIST_MIN_NAME_COL_W: f32 = 150.0;
+
+#[derive(Clone, Copy, Debug)]
+struct ListColumns {
+    tags_width: f32,
+    max_tags: usize,
+    pill_max_w: f32,
+    show_size: bool,
+    show_modified: bool,
+}
+
+impl ListColumns {
+    fn from_width(pane_w: f32) -> Self {
+        let show_modified = pane_w >= 540.0;
+        let show_size = pane_w >= 280.0;
+
+        let mut reserved = 38.0;
+        if show_size {
+            reserved += LIST_SIZE_COL_W + 8.0;
+        }
+        if show_modified {
+            reserved += LIST_MODIFIED_COL_W + 8.0;
+        }
+
+        let avail_for_tags = pane_w - reserved - LIST_MIN_NAME_COL_W - 8.0;
+        let tags_width = if avail_for_tags >= 84.0 {
+            let cap = (pane_w - reserved) * 0.44;
+            avail_for_tags.min(cap).clamp(84.0, 280.0)
+        } else {
+            0.0
+        };
+
+        let (max_tags, pill_max_w) = if tags_width >= 216.0 {
+            (MAX_LIST_TAGS, 96.0)
+        } else if tags_width >= 140.0 {
+            (2, 82.0)
+        } else if tags_width > 0.0 {
+            (1, (tags_width - 30.0).max(52.0))
+        } else {
+            (0, 0.0)
+        };
+
+        Self {
+            tags_width,
+            max_tags,
+            pill_max_w,
+            show_size,
+            show_modified,
+        }
+    }
+}
 
 pub fn render_main_pane(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     if app.workspace.is_none() {
@@ -286,7 +337,11 @@ fn render_parent_list_row(cx: &mut Context<TaggyApp>) -> impl IntoElement {
         }))
 }
 
-fn render_list_header(sort_order: SortOrder, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+fn render_list_header(
+    sort_order: SortOrder,
+    cols: ListColumns,
+    cx: &mut Context<TaggyApp>,
+) -> impl IntoElement {
     let name_ind = match sort_order {
         SortOrder::NameAsc => " ↑",
         SortOrder::NameDesc => " ↓",
@@ -324,7 +379,7 @@ fn render_list_header(sort_order: SortOrder, cx: &mut Context<TaggyApp>) -> impl
             div()
                 .id("col-sort-name")
                 .flex_1()
-                .min_w_0()
+                .min_w(px(100.0))
                 .cursor_pointer()
                 .text_color(c(if name_active {
                     TEXT_PRIMARY
@@ -341,60 +396,67 @@ fn render_list_header(sort_order: SortOrder, cx: &mut Context<TaggyApp>) -> impl
                     this.set_sort_order(next, cx);
                 })),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(c(TEXT_MUTED))
-                .child("Tags"),
-        )
-        .child(
-            div()
-                .id("col-sort-size")
-                .w(px(LIST_SIZE_COL_W))
-                .flex_shrink_0()
-                .flex()
-                .justify_end()
-                .cursor_pointer()
-                .text_color(c(if size_active {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_MUTED
-                }))
-                .hover(|s| s.text_color(c(TEXT_PRIMARY)))
-                .child(format!("Size{size_ind}"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let next = if this.sort_order == SortOrder::SizeDesc {
-                        SortOrder::NameAsc
+        .when(cols.tags_width > 0.0, |el| {
+            el.child(
+                div()
+                    .w(px(cols.tags_width))
+                    .flex_shrink_0()
+                    .text_color(c(TEXT_MUTED))
+                    .child("Tags"),
+            )
+        })
+        .when(cols.show_size, |el| {
+            el.child(
+                div()
+                    .id("col-sort-size")
+                    .w(px(LIST_SIZE_COL_W))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .cursor_pointer()
+                    .text_color(c(if size_active {
+                        TEXT_PRIMARY
                     } else {
-                        SortOrder::SizeDesc
-                    };
-                    this.set_sort_order(next, cx);
-                })),
-        )
-        .child(
-            div()
-                .id("col-sort-date")
-                .w(px(LIST_MODIFIED_COL_W))
-                .flex_shrink_0()
-                .flex()
-                .justify_end()
-                .cursor_pointer()
-                .text_color(c(if date_active {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_MUTED
-                }))
-                .hover(|s| s.text_color(c(TEXT_PRIMARY)))
-                .child(format!("Modified{date_ind}"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let next = if this.sort_order == SortOrder::ModifiedDesc {
-                        SortOrder::NameAsc
+                        TEXT_MUTED
+                    }))
+                    .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                    .child(format!("Size{size_ind}"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = if this.sort_order == SortOrder::SizeDesc {
+                            SortOrder::NameAsc
+                        } else {
+                            SortOrder::SizeDesc
+                        };
+                        this.set_sort_order(next, cx);
+                    })),
+            )
+        })
+        .when(cols.show_modified, |el| {
+            el.child(
+                div()
+                    .id("col-sort-date")
+                    .w(px(LIST_MODIFIED_COL_W))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .cursor_pointer()
+                    .text_color(c(if date_active {
+                        TEXT_PRIMARY
                     } else {
-                        SortOrder::ModifiedDesc
-                    };
-                    this.set_sort_order(next, cx);
-                })),
-        )
+                        TEXT_MUTED
+                    }))
+                    .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                    .child(format!("Modified{date_ind}"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = if this.sort_order == SortOrder::ModifiedDesc {
+                            SortOrder::NameAsc
+                        } else {
+                            SortOrder::ModifiedDesc
+                        };
+                        this.set_sort_order(next, cx);
+                    })),
+            )
+        })
 }
 
 fn format_mtime_compact(mtime_ms: i64) -> String {
@@ -425,6 +487,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
     let count = app.items.len() + usize::from(show_parent);
     let ws_root: Option<PathBuf> = app.workspace.as_ref().map(|w| w.root().to_path_buf());
     let sort_order = app.sort_order;
+    let cols = ListColumns::from_width(app.main_pane_width);
     let mono_font = cx.theme().mono_font_family.clone();
 
     div()
@@ -432,9 +495,10 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
         .flex()
         .flex_col()
         .flex_1()
+        .min_w_0()
         .h_full()
         .bg(c(BG_BASE))
-        .child(render_list_header(sort_order, cx))
+        .child(render_list_header(sort_order, cols, cx))
         .when(is_empty, |el| {
             el.when(show_parent, |e| e.child(render_parent_list_row(cx)))
                 .child(render_no_items_state(browse_mode, cx))
@@ -491,7 +555,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                 let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
                                 let visible_tags: Vec<_> = ordered_tags
                                     .iter()
-                                    .take(MAX_LIST_TAGS)
+                                    .take(cols.max_tags)
                                     .enumerate()
                                     .map(|(ti, &tid)| {
                                         let label = this
@@ -508,10 +572,10 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                     })
                                     .collect();
                                 let overflow_count =
-                                    ordered_tags.len().saturating_sub(MAX_LIST_TAGS);
+                                    ordered_tags.len().saturating_sub(cols.max_tags);
                                 let overflow_tooltip = if overflow_count > 0 {
                                     Some(
-                                        ordered_tags[MAX_LIST_TAGS..]
+                                        ordered_tags[cols.max_tags..]
                                             .iter()
                                             .filter_map(|tid| this.display_tag_names.get(tid))
                                             .cloned()
@@ -624,7 +688,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w_0()
+                                            .min_w(px(100.0))
                                             .text_xs()
                                             .text_color(c(if is_missing {
                                                 WARNING
@@ -634,111 +698,127 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                             .truncate()
                                             .child(display_name),
                                     )
-                                    .when_some(eid_opt, |el, tag_eid| {
-                                        el.when(!visible_tags.is_empty(), |e| {
-                                            e.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .min_w_0()
-                                                    .max_w(px(320.0))
-                                                    .children(visible_tags.into_iter().map(
-                                                        |(tid, label, dot)| {
-                                                            tag_pill(
-                                                            format!("epill-{tag_eid}-{tid}"),
-                                                            label,
-                                                            dot,
-                                                        )
-                                                        .compact(true)
-                                                        .max_w(px(100.0))
-                                                        .on_click(cx.listener(
-                                                            move |this,
-                                                                  ev: &ClickEvent,
-                                                                  _,
-                                                                  cx| {
-                                                                cx.stop_propagation();
-                                                                let mods = ev.modifiers();
-                                                                this.set_tag_filter(
-                                                                    tid,
-                                                                    mods.shift,
-                                                                    mods.alt,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .on_remove(cx.listener(
-                                                            move |this,
-                                                                  ev: &ClickEvent,
-                                                                  _,
-                                                                  cx| {
-                                                                if ev.modifiers().shift {
-                                                                    this.promote_entry_tag(
-                                                                        tag_eid, tid, cx,
-                                                                    );
-                                                                } else {
-                                                                    this.untag_entry(
-                                                                        tag_eid, tid, cx,
-                                                                    );
-                                                                }
-                                                            },
-                                                        ))
-                                                        },
-                                                    ))
-                                                    .when(overflow_count > 0, |row_tags| {
-                                                        let tip = overflow_tooltip
-                                                            .clone()
-                                                            .unwrap_or_default();
-                                                        row_tags.child(
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "epill-more-{tag_eid}"
-                                                                )))
-                                                                .flex_shrink_0()
-                                                                .h(px(16.0))
-                                                                .px(px(4.0))
-                                                                .flex()
-                                                                .items_center()
-                                                                .rounded(px(3.0))
-                                                                .bg(c(BG_ELEVATED))
-                                                                .border_1()
-                                                                .border_color(c(BORDER))
-                                                                .text_xs()
-                                                                .text_color(c(TEXT_MUTED))
-                                                                .tooltip(text_tooltip(tip))
-                                                                .child(format!(
-                                                                    "+{overflow_count}"
-                                                                )),
-                                                        )
-                                                    }),
-                                            )
-                                        })
+                                    .when(cols.tags_width > 0.0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .w(px(cols.tags_width))
+                                                .flex_shrink_0()
+                                                .overflow_hidden()
+                                                .when_some(eid_opt, |e, tag_eid| {
+                                                    e.when(!visible_tags.is_empty(), |row_tags| {
+                                                        row_tags
+                                                            .children(visible_tags.into_iter().map(
+                                                                |(tid, label, dot)| {
+                                                                    tag_pill(
+                                                                        format!(
+                                                                            "epill-{tag_eid}-{tid}"
+                                                                        ),
+                                                                        label,
+                                                                        dot,
+                                                                    )
+                                                                    .compact(true)
+                                                                    .max_w(px(cols.pill_max_w))
+                                                                    .on_click(cx.listener(
+                                                                        move |this,
+                                                                              ev: &ClickEvent,
+                                                                              _,
+                                                                              cx| {
+                                                                            cx.stop_propagation();
+                                                                            let mods =
+                                                                                ev.modifiers();
+                                                                            this.set_tag_filter(
+                                                                                tid,
+                                                                                mods.shift,
+                                                                                mods.alt,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .on_remove(cx.listener(
+                                                                        move |this,
+                                                                              ev: &ClickEvent,
+                                                                              _,
+                                                                              cx| {
+                                                                            if ev.modifiers().shift
+                                                                            {
+                                                                                this.promote_entry_tag(
+                                                                                    tag_eid, tid,
+                                                                                    cx,
+                                                                                );
+                                                                            } else {
+                                                                                this.untag_entry(
+                                                                                    tag_eid, tid,
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                },
+                                                            ))
+                                                            .when(overflow_count > 0, |row_tags| {
+                                                                let tip = overflow_tooltip
+                                                                    .clone()
+                                                                    .unwrap_or_default();
+                                                                row_tags.child(
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "epill-more-{tag_eid}"
+                                                                            ),
+                                                                        ))
+                                                                        .flex_shrink_0()
+                                                                        .h(px(16.0))
+                                                                        .px(px(4.0))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .rounded(px(3.0))
+                                                                        .bg(c(BG_ELEVATED))
+                                                                        .border_1()
+                                                                        .border_color(c(BORDER))
+                                                                        .text_xs()
+                                                                        .text_color(c(TEXT_MUTED))
+                                                                        .tooltip(text_tooltip(tip))
+                                                                        .child(format!(
+                                                                            "+{overflow_count}"
+                                                                        )),
+                                                                )
+                                                            })
+                                                    })
+                                                }),
+                                        )
                                     })
-                                    .child(
-                                        div()
-                                            .w(px(LIST_SIZE_COL_W))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .justify_end()
-                                            .text_xs()
-                                            .text_color(c(if is_missing {
-                                                WARNING
-                                            } else {
-                                                TEXT_MUTED
-                                            }))
-                                            .child(size_text),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(LIST_MODIFIED_COL_W))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .justify_end()
-                                            .font_family(mono_for_rows.clone())
-                                            .text_xs()
-                                            .text_color(c(TEXT_MUTED))
-                                            .child(mtime_text),
-                                    );
+                                    .when(cols.show_size, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(LIST_SIZE_COL_W))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .justify_end()
+                                                .text_xs()
+                                                .text_color(c(if is_missing {
+                                                    WARNING
+                                                } else {
+                                                    TEXT_MUTED
+                                                }))
+                                                .child(size_text),
+                                        )
+                                    })
+                                    .when(cols.show_modified, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(LIST_MODIFIED_COL_W))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .justify_end()
+                                                .font_family(mono_for_rows.clone())
+                                                .text_xs()
+                                                .text_color(c(TEXT_MUTED))
+                                                .child(mtime_text),
+                                        )
+                                    });
                                 rows.push(row.into_any_element());
                             }
                             rows

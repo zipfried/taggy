@@ -50,7 +50,9 @@ impl Render for TaggyApp {
         } else {
             0.0
         };
-        let avail = (vp_w - sb_w - pv_w - 16.0).max(theme::GRID_CELL_W);
+        let main_w = (vp_w - sb_w - pv_w).max(0.0);
+        self.main_pane_width = main_w;
+        let avail = (main_w - 16.0).max(theme::GRID_CELL_W);
         self.grid_cols = (((avail + theme::GRID_GAP) / (theme::GRID_CELL_W + theme::GRID_GAP))
             .floor() as usize)
             .clamp(2, 10);
