@@ -18,9 +18,6 @@ pub enum TaggyError {
     #[error("tag not found: {0}")]
     TagNotFound(TagId),
 
-    #[error("tag path not found: {0}")]
-    TagPathNotFound(String),
-
     #[error("cannot use divider as tag or parent: {0}")]
     CannotTagDivider(TagId),
 
@@ -38,9 +35,6 @@ pub enum TaggyError {
 
     #[error("invalid path: {0}")]
     InvalidPath(String),
-
-    #[error("query parse error: {0}")]
-    QueryParse(String),
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

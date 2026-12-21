@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 
 use crate::config::WorkspaceConfig;
-use crate::oplog::EntryKind;
+use crate::domain::EntryKind;
 use crate::path::{TAGGY_DIR, normalize_rel_str};
 use crate::workspace_fs::is_nested_workspace_dir;
 

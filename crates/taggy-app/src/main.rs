@@ -218,6 +218,12 @@ impl Render for TaggyApp {
                     .on_action(cx.listener(|this, _: &actions::RevealInFileManager, _, cx| {
                         this.reveal_selected_in_file_manager(cx);
                     }))
+                    .on_action(cx.listener(|this, _: &actions::Undo, _, cx| {
+                        this.undo_action(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::Redo, _, cx| {
+                        this.redo_action(cx);
+                    }))
                     .flex()
                     .flex_1()
                     .min_h_0()

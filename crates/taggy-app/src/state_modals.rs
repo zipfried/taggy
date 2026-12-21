@@ -607,6 +607,14 @@ impl TaggyApp {
         match id {
             CommandId::OpenWorkspace | CommandId::SwitchWorkspace => true,
             CommandId::InitWorkspace => self.uninitialized_dir.is_some(),
+            CommandId::Undo => self
+                .workspace
+                .as_ref()
+                .is_some_and(taggy_core::Workspace::can_undo),
+            CommandId::Redo => self
+                .workspace
+                .as_ref()
+                .is_some_and(taggy_core::Workspace::can_redo),
             CommandId::NewFolder
             | CommandId::NewTag
             | CommandId::NewDivider
@@ -720,6 +728,8 @@ impl TaggyApp {
             CommandId::OpenWorkspace => self.prompt_open_workspace(cx),
             CommandId::SwitchWorkspace => self.open_workspace_switcher(window, cx),
             CommandId::InitWorkspace => self.init_current_dir(cx),
+            CommandId::Undo => self.undo_action(cx),
+            CommandId::Redo => self.redo_action(cx),
             CommandId::NewFolder => self.open_modal(ModalKind::NewFolder, "", window, cx),
             CommandId::NewTag => self.open_modal(ModalKind::NewTag(None), "", window, cx),
             CommandId::NewDivider => {
@@ -781,6 +791,8 @@ pub enum CommandId {
     OpenWorkspace,
     SwitchWorkspace,
     InitWorkspace,
+    Undo,
+    Redo,
     NewFolder,
     NewTag,
     NewDivider,
@@ -819,6 +831,16 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
         id: CommandId::InitWorkspace,
         label: "Init .taggy",
         shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::Undo,
+        label: "Undo",
+        shortcut: Some("⌘Z"),
+    },
+    CommandItem {
+        id: CommandId::Redo,
+        label: "Redo",
+        shortcut: Some("⌘⇧Z"),
     },
     CommandItem {
         id: CommandId::NewFolder,
@@ -903,6 +925,16 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
         id: CommandId::InitWorkspace,
         label: "Init .taggy",
         shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::Undo,
+        label: "Undo",
+        shortcut: Some("Ctrl+Z"),
+    },
+    CommandItem {
+        id: CommandId::Redo,
+        label: "Redo",
+        shortcut: Some("Ctrl+Shift+Z"),
     },
     CommandItem {
         id: CommandId::NewFolder,

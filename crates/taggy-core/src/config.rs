@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::id::DeviceId;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_EAGER_HASH_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -46,24 +45,6 @@ impl WorkspaceConfig {
         self.ignore_patterns
             .iter()
             .any(|pattern| matches_simple_glob(pattern, name))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceConfig {
-    pub device_id: DeviceId,
-}
-
-impl DeviceConfig {
-    pub fn load(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&content)?)
-    }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let content = toml::to_string_pretty(self)?;
-        std::fs::write(path, content)?;
-        Ok(())
     }
 }
 

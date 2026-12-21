@@ -6,7 +6,7 @@ use rayon::prelude::*;
 
 use crate::error::Result;
 use crate::id::TagId;
-use crate::oplog::{EntryKind, EntryStatus};
+use crate::domain::{EntryKind, EntryStatus};
 use crate::path::join_rel_path;
 use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::{BrowseItem, MediaDimsCache, Workspace, sort_browse_items};
@@ -615,7 +615,7 @@ impl Workspace {
                 return Vec::new();
             }
             for e in self.state.entries.values() {
-                if e.deleted || e.kind != EntryKind::File {
+                if e.kind != EntryKind::File {
                     continue;
                 }
                 let status = self
@@ -720,7 +720,7 @@ impl Workspace {
 
         if spec.requires_managed() {
             for e in self.state.entries.values() {
-                if e.deleted || !matches_dir_scope(&e.rel_path, scope) {
+                if !matches_dir_scope(&e.rel_path, scope) {
                     continue;
                 }
                 let status = self
@@ -839,7 +839,7 @@ impl Workspace {
 
         if spec.can_match_missing() {
             for e in self.state.entries.values() {
-                if e.deleted || !matches_dir_scope(&e.rel_path, scope) {
+                if !matches_dir_scope(&e.rel_path, scope) {
                     continue;
                 }
                 let status = self

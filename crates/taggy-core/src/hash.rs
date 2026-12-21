@@ -6,8 +6,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorkspaceConfig;
+use crate::domain::EntryKind;
 use crate::error::Result;
-use crate::oplog::EntryKind;
 
 const SAMPLE_CHUNK_BYTES: usize = 16 * 1024;
 const FULL_QUICK_THRESHOLD: u64 = (SAMPLE_CHUNK_BYTES * 3) as u64;

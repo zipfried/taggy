@@ -1397,3 +1397,194 @@ fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
         app.stop_audio(cx);
     });
 }
+
+#[gpui_kit::test]
+fn undo_redo_actions_flash_and_command_palette_visibility(cx: &mut TestAppContext) {
+    use crate::model::FlashSeverity;
+    use crate::state::CommandId;
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.wav"), b"a").unwrap();
+    std::fs::write(dir.path().join("b.wav"), b"b").unwrap();
+    std::fs::write(dir.path().join("c.wav"), b"c").unwrap();
+
+    let cmd_ids = |app: &TaggyApp| -> Vec<CommandId> {
+        app.filtered_commands("").into_iter().map(|c| c.id).collect()
+    };
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+
+        // Fresh workspace: Undo/Redo hidden from palette and flash light hints when invoked.
+        assert!(!cmd_ids(app).contains(&CommandId::Undo));
+        assert!(!cmd_ids(app).contains(&CommandId::Redo));
+
+        app.undo_action(cx);
+        let f = app.status_flash.as_ref().unwrap();
+        assert_eq!(f.severity, FlashSeverity::Info);
+        assert_eq!(f.message, "Nothing to undo");
+
+        app.redo_action(cx);
+        let f = app.status_flash.as_ref().unwrap();
+        assert_eq!(f.severity, FlashSeverity::Info);
+        assert_eq!(f.message, "Nothing to redo");
+
+        // Create tag -> Undo becomes visible, Redo stays hidden.
+        let rock_id = app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .create_tag(None, "rock", None)
+            .unwrap();
+        app.refresh_all(cx);
+        assert!(cmd_ids(app).contains(&CommandId::Undo));
+        assert!(!cmd_ids(app).contains(&CommandId::Redo));
+
+        // Batch drag-tag 3 items with `rock` -> single Undo step via `Workspace::tag_paths`.
+        app.select_all(cx);
+        let targets = app.selected_or_focused_targets();
+        assert_eq!(targets.len(), 3);
+        app.tag_dragged_items(&targets, rock_id, cx);
+        assert!(app.items.iter().all(|i| i.explicit_tags.contains(&rock_id)));
+
+        app.undo_action(cx);
+        let f = app.status_flash.as_ref().unwrap();
+        assert_eq!(f.severity, FlashSeverity::Info);
+        assert!(f.message.starts_with("Undid: "), "got: {}", f.message);
+        assert!(app.items.iter().all(|i| !i.explicit_tags.contains(&rock_id)));
+        assert!(cmd_ids(app).contains(&CommandId::Redo));
+
+        app.redo_action(cx);
+        let f = app.status_flash.as_ref().unwrap();
+        assert_eq!(f.severity, FlashSeverity::Info);
+        assert!(f.message.starts_with("Redid: "), "got: {}", f.message);
+        assert!(app.items.iter().all(|i| i.explicit_tags.contains(&rock_id)));
+        assert!(!cmd_ids(app).contains(&CommandId::Redo));
+
+        // Single untag + undo/redo round-trip.
+        let a_id = app
+            .items
+            .iter()
+            .find(|i| i.rel_path == "a.wav")
+            .unwrap()
+            .entry_id
+            .unwrap();
+        app.untag_entry(a_id, rock_id, cx);
+        assert!(
+            !app.items
+                .iter()
+                .find(|i| i.rel_path == "a.wav")
+                .unwrap()
+                .explicit_tags
+                .contains(&rock_id)
+        );
+        app.undo_action(cx);
+        assert!(
+            app.items
+                .iter()
+                .find(|i| i.rel_path == "a.wav")
+                .unwrap()
+                .explicit_tags
+                .contains(&rock_id)
+        );
+
+        // Batch quick-tag on all 3 selected items -> single Undo reverts all 3.
+        app.select_all(cx);
+        app.apply_quick_tag_text("indie", cx);
+        let indie_id = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .resolve_tag_path("indie")
+            .unwrap()
+            .unwrap();
+        assert!(app.items.iter().all(|i| i.explicit_tags.contains(&indie_id)));
+        // Filter by `indie` then undo tagging (chip still valid since tag itself exists)
+        app.undo_action(cx);
+        assert!(app.items.iter().all(|i| !i.explicit_tags.contains(&indie_id)));
+
+        // Filter by `indie`, then undo creating `indie` -> stale filter chip is pruned!
+        app.set_tag_filter(indie_id, false, false, cx);
+        assert_eq!(app.filter_chips.len(), 1);
+        app.undo_action(cx);
+        assert!(app.filter_chips.is_empty());
+        assert!(!app.tags.iter().any(|t| t.id == indie_id));
+    });
+}
+
+#[gpui_kit::test]
+fn video_metadata_uses_unified_media_meta_without_sidecar(cx: &mut TestAppContext) {
+    use crate::preview::{PreviewData, fnv1a_64, load_preview_in_workspace};
+    use taggy_core::{MediaMeta, workspace_fs::thumbs_dir};
+
+    let dir = tempdir().unwrap();
+    let rel = "clip.mp4";
+    let src = dir.path().join(rel);
+    std::fs::write(&src, b"not-a-real-video").unwrap();
+    let fs_meta = std::fs::symlink_metadata(&src).unwrap();
+    let mtime = fs_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let expected = MediaMeta {
+        size: fs_meta.len(),
+        mtime_ms: mtime,
+        width: Some(1280),
+        height: Some(720),
+        duration_ms: Some(12_345),
+    };
+
+    let key = format!("vpv_{}_{}_{}", fnv1a_64(rel), fs_meta.len(), mtime);
+    let td = thumbs_dir(dir.path());
+    std::fs::create_dir_all(&td).unwrap();
+    let cached_poster = td.join(format!("{key}.jpg"));
+    std::fs::write(&cached_poster, b"cached-jpg").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        ws.upsert_media_meta(&[(rel.to_string(), expected)]).unwrap();
+        app.index.upsert_media_meta_entry(rel.to_string(), expected);
+    });
+
+    // Reopening the workspace loads unified MediaMeta into both index caches.
+    app.update(cx, |app, cx| {
+        app.open_workspace_path(dir.path(), cx);
+        assert_eq!(app.index.media_meta_cache.get(rel), Some(&expected));
+        assert_eq!(
+            app.index.media_dims_cache.get(rel),
+            Some(&(fs_meta.len(), mtime, Some((1280, 720))))
+        );
+
+        let ws = app.workspace.as_ref().unwrap();
+        let stored = ws.get_media_meta(rel).unwrap();
+        assert_eq!(stored, Some(expected));
+
+        let loaded = load_preview_in_workspace(Some(dir.path()), &src, rel, false, stored);
+        assert!(loaded.probed_meta.is_none());
+        match loaded.data {
+            PreviewData::Video {
+                poster,
+                duration_secs,
+                dimensions,
+                ..
+            } => {
+                assert_eq!(poster.as_deref(), Some(cached_poster.as_path()));
+                assert_eq!(duration_secs, Some(12.345));
+                assert_eq!(dimensions, Some((1280, 720)));
+            }
+            other => panic!("expected video preview, got {other:?}"),
+        }
+    });
+
+    // Confirm no `.meta` sidecar exists anywhere in the thumbs cache directory.
+    let any_meta = std::fs::read_dir(&td)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("meta"));
+    assert!(!any_meta);
+}

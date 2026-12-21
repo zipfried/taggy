@@ -2,26 +2,27 @@
 
 pub mod config;
 pub mod db;
+pub mod domain;
 pub mod error;
 pub mod hash;
-pub mod hlc;
 pub mod id;
-pub mod oplog;
+pub mod migrate;
 pub mod os_id;
 pub mod path;
 pub mod query;
 pub mod reconciler;
 pub mod scanner;
+pub mod undo;
 pub mod watcher;
 pub mod workspace;
 pub mod workspace_fs;
 
-pub use config::{DeviceConfig, WorkspaceConfig};
+pub use config::WorkspaceConfig;
+pub use db::{MediaMeta, MediaMetaCache};
+pub use domain::{DeleteTagMode, DomainState, EntryKind, EntryState, EntryStatus, TagState};
 pub use error::{Result, TaggyError};
 pub use hash::{DirSignature, compute_full_hash, compute_quick_hash};
-pub use hlc::{Hlc, HlcClock};
-pub use id::{DeviceId, EntryId, OpId, TagId};
-pub use oplog::{DeleteTagMode, DomainState, EntryKind, EntryStatus, Op, OpKind};
+pub use id::{EntryId, TagId};
 pub use os_id::OsFileId;
 pub use query::{
     DirScope, ImageOrientation, MAX_QUERY_RESULTS, QueryOutput, QuerySpec, RangeFilter, SortOrder,
@@ -32,6 +33,7 @@ pub use reconciler::{
     compute_entry_fingerprints, plan_reconcile_missing,
 };
 pub use scanner::{ScannedItem, scan_workspace_parallel};
+pub use undo::MAX_UNDO_STEPS;
 pub use watcher::{WatchEvent, WorkspaceWatcher};
 pub use workspace::{
     BrowseItem, EntryRecord, MediaDimsCache, MediaDimsRow, TagCounts, TagRecord, Workspace,

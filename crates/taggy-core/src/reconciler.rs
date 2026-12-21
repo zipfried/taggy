@@ -6,12 +6,14 @@ use std::time::UNIX_EPOCH;
 use rayon::prelude::*;
 
 use crate::config::WorkspaceConfig;
-use crate::db::{delete_local_file_id, load_local_file_ids, rename_media_meta, set_local_file_id};
+use crate::db::{
+    current_wall_ms, delete_local_file_id, load_local_file_ids, rename_media_meta,
+    set_local_file_id, get_local_file_id_row,
+};
+use crate::domain::{DomainPatch, EntryKind, EntryStatus};
 use crate::error::{Result, TaggyError};
 use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
-use crate::hlc::current_wall_ms;
 use crate::id::{EntryId, TagId};
-use crate::oplog::{EntryKind, EntryStatus, Op, OpKind};
 use crate::os_id::OsFileId;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::path::normalize_rel_path;
@@ -21,7 +23,6 @@ use crate::workspace::Workspace;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyReport {
-    pub synced_oplogs: bool,
     /// Managed entries previously `present` that are now absent on disk.
     pub newly_missing_ids: Vec<EntryId>,
     /// Managed entries already marked `missing` that remain absent on disk.
@@ -30,7 +31,7 @@ pub struct VerifyReport {
     pub stale_hashes: Vec<(EntryId, EntryKind, String)>,
     pub restored_present: usize,
     pub case_updated: usize,
-    /// Managed entries whose `size` or `mtime_ms` changed and was persisted to the oplog.
+    /// Managed entries whose `size` or `mtime_ms` changed and was persisted to SQLite.
     pub metadata_updated: usize,
 }
 
@@ -111,7 +112,6 @@ impl MissingReconcileInput {
 struct PlannedMove {
     entry_id: EntryId,
     old_rel_path: String,
-    was_missing: bool,
     new_rel_path: String,
     size: Option<u64>,
     mtime_ms: Option<i64>,
@@ -138,7 +138,6 @@ impl ReconcilePlan {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
-    pub synced_oplogs: bool,
     pub moved_l2: usize,
     pub moved_l3: usize,
     pub marked_missing: usize,
@@ -189,7 +188,6 @@ fn load_managed_entries(ws: &Workspace) -> Result<Vec<DbEntry>> {
         .state
         .entries
         .values()
-        .filter(|e| !e.deleted)
         .map(|e| {
             let status = ws
                 .state
@@ -227,20 +225,19 @@ fn path_affinity_score(old_rel: &str, new_rel: &str) -> (u8, u8, usize) {
 
 impl Workspace {
     /// Stage 1 (O(managed), zero full-disk scan, zero file hashing):
-    /// Sync foreign oplogs and `symlink_metadata` only managed entries at their recorded paths.
+    /// `symlink_metadata` only managed entries at their recorded paths and persist
+    /// any `size`/`mtime_ms`/case/restored updates to SQLite.
+    /// Does not push to or clear the Undo/Redo stack.
     pub fn verify_managed(&mut self) -> Result<VerifyReport> {
-        let mut report = VerifyReport {
-            synced_oplogs: self.sync_oplogs_if_needed()?,
-            ..Default::default()
-        };
+        let mut report = VerifyReport::default();
 
         let managed = load_managed_entries(self)?;
         if managed.is_empty() {
             return Ok(report);
         }
 
-        let now_ms = current_wall_ms() as i64;
-        let mut ops: Vec<Op> = Vec::new();
+        let now_ms = current_wall_ms();
+        let mut patch = DomainPatch::default();
 
         for db in managed {
             let abs = join_rel_path(&self.root, &db.rel_path);
@@ -297,23 +294,16 @@ impl Workspace {
             }
 
             let changed = db.size != size || db.mtime_ms != mtime_ms;
-            if changed {
-                ops.push(self.make_op(OpKind::UpsertEntry {
-                    entry_id: db.id,
-                    entry_kind: db.kind,
-                    rel_path: effective_rel.clone(),
-                    size,
-                    mtime_ms,
-                    quick_hash: None,
-                    content_hash: None,
-                    dir_sig: None,
-                }));
-                report.metadata_updated += 1;
-            } else if rel_or_status_changed {
-                ops.push(self.make_op(OpKind::MoveEntry {
-                    entry_id: db.id,
-                    rel_path: effective_rel.clone(),
-                }));
+            if changed || rel_or_status_changed {
+                let mut updated = self.state.entries[&db.id].clone();
+                updated.rel_path = effective_rel.clone();
+                updated.status = EntryStatus::Present;
+                if changed {
+                    updated.size = size;
+                    updated.mtime_ms = mtime_ms;
+                    report.metadata_updated += 1;
+                }
+                patch.record_entry(&self.state, db.id, Some(updated));
             }
 
             if let Some(ref f) = fid
@@ -331,19 +321,20 @@ impl Workspace {
             }
         }
 
-        self.commit_ops(&ops)?;
+        self.commit_system_patch(patch)?;
         Ok(report)
     }
 
-    /// Persist background-computed fingerprints to oplog and `DomainState` so they
-    /// survive `replay_oplogs()` and sync to other devices.
+    /// Persist background-computed fingerprints to SQLite and `DomainState`.
+    /// Does not push to or clear the Undo/Redo stack.
     pub fn apply_computed_fingerprints(&mut self, fps: &[ComputedFingerprint]) -> Result<usize> {
         if fps.is_empty() {
             return Ok(0);
         }
-        let mut ops = Vec::new();
+        let mut patch = DomainPatch::default();
+        let mut updated_count = 0;
         for fp in fps {
-            let Some(e) = self.state.entries.get(&fp.entry_id).filter(|e| !e.deleted) else {
+            let Some(e) = self.state.entries.get(&fp.entry_id) else {
                 continue;
             };
             let qh_changed = fp.quick_hash.is_some() && fp.quick_hash != e.quick_hash;
@@ -352,24 +343,21 @@ impl Workspace {
             if !qh_changed && !ch_changed && !ds_changed {
                 continue;
             }
-            ops.push(Op {
-                hlc: self.clock.now(),
-                op_id: crate::id::OpId::new_v7(),
-                kind: OpKind::UpsertEntry {
-                    entry_id: e.id,
-                    entry_kind: e.kind,
-                    rel_path: e.rel_path.clone(),
-                    size: e.size,
-                    mtime_ms: e.mtime_ms,
-                    quick_hash: fp.quick_hash.clone(),
-                    content_hash: fp.content_hash.clone(),
-                    dir_sig: fp.dir_sig.clone(),
-                },
-            });
+            let mut next = e.clone();
+            if fp.quick_hash.is_some() {
+                next.quick_hash = fp.quick_hash.clone();
+            }
+            if fp.content_hash.is_some() {
+                next.content_hash = fp.content_hash.clone();
+            }
+            if fp.dir_sig.is_some() {
+                next.dir_sig = fp.dir_sig.clone();
+            }
+            patch.record_entry(&self.state, e.id, Some(next));
+            updated_count += 1;
         }
-        let updated = ops.len();
-        self.commit_ops(&ops)?;
-        Ok(updated)
+        self.commit_system_patch(patch)?;
+        Ok(updated_count)
     }
 
     /// Prepare a snapshot of missing managed entries by reusing the missing IDs
@@ -435,15 +423,16 @@ impl Workspace {
         })
     }
 
-    /// Apply a precomputed `ReconcilePlan` into `DomainState`, oplog, and local caches.
+    /// Apply a precomputed `ReconcilePlan` into `DomainState`, SQLite, and local caches.
+    /// Does not push to or clear the Undo/Redo stack.
     pub fn apply_reconcile_plan(&mut self, plan: ReconcilePlan) -> Result<ReconcileReport> {
         let mut report = ReconcileReport::default();
         if plan.is_empty() {
             return Ok(report);
         }
 
-        let mut ops: Vec<Op> = Vec::new();
-        let now_ms = current_wall_ms() as i64;
+        let mut patch = DomainPatch::default();
+        let now_ms = current_wall_ms();
 
         for mv in plan.moves {
             if let Some(ref f) = mv.os_id {
@@ -452,15 +441,13 @@ impl Workspace {
             if mv.old_rel_path != mv.new_rel_path {
                 let _ = rename_media_meta(&self.conn, &mv.old_rel_path, &mv.new_rel_path);
             }
-            if let Some(entry_state) = self.state.entries.get_mut(&mv.entry_id) {
-                entry_state.size = mv.size;
-                entry_state.mtime_ms = mv.mtime_ms;
-            }
-            if mv.old_rel_path != mv.new_rel_path || mv.was_missing {
-                ops.push(self.make_op(OpKind::MoveEntry {
-                    entry_id: mv.entry_id,
-                    rel_path: mv.new_rel_path,
-                }));
+            if let Some(entry_state) = self.state.entries.get(&mv.entry_id) {
+                let mut next = entry_state.clone();
+                next.size = mv.size;
+                next.mtime_ms = mv.mtime_ms;
+                next.rel_path = mv.new_rel_path;
+                next.status = EntryStatus::Present;
+                patch.record_entry(&self.state, mv.entry_id, Some(next));
             }
             if mv.is_l3 {
                 report.moved_l3 += 1;
@@ -470,14 +457,18 @@ impl Workspace {
         }
 
         for (eid, status) in plan.unmatched_missing_ids {
-            if status == EntryStatus::Present {
+            if status == EntryStatus::Present
+                && let Some(entry_state) = self.state.entries.get(&eid)
+            {
                 let _ = delete_local_file_id(&self.conn, eid);
-                ops.push(self.make_op(OpKind::MarkMissing { entry_id: eid }));
+                let mut next = entry_state.clone();
+                next.status = EntryStatus::Missing;
+                patch.record_entry(&self.state, eid, Some(next));
                 report.marked_missing += 1;
             }
         }
 
-        self.commit_ops(&ops)?;
+        self.commit_system_patch(patch)?;
         Ok(report)
     }
 
@@ -507,7 +498,6 @@ impl Workspace {
         };
         if vr.newly_missing_ids.is_empty() && vr.known_missing_ids.is_empty() {
             return Ok(ReconcileReport {
-                synced_oplogs: vr.synced_oplogs,
                 refreshed_hashes,
                 ..Default::default()
             });
@@ -520,7 +510,6 @@ impl Workspace {
             let plan = plan_reconcile_missing(&self.root, &input, &scanned);
             self.apply_reconcile_plan(plan)?
         };
-        rep.synced_oplogs = vr.synced_oplogs;
         rep.refreshed_hashes = refreshed_hashes;
         Ok(rep)
     }
@@ -548,7 +537,6 @@ impl Workspace {
             .state
             .entries
             .get(&entry_id)
-            .filter(|e| !e.deleted)
             .map(|e| e.rel_path.clone())
             .ok_or(TaggyError::EntryNotFound(entry_id))?;
         self.rename_path(&old_rel, new_name)
@@ -559,7 +547,6 @@ impl Workspace {
             .state
             .entries
             .get(&entry_id)
-            .filter(|e| !e.deleted)
             .map(|e| e.rel_path.clone())
             .ok_or(TaggyError::EntryNotFound(entry_id))?;
         self.move_path(&old_rel, dest_dir_rel)
@@ -592,19 +579,18 @@ impl Workspace {
             .filter(|&&id| id != missing_entry_id)
         {
             let tag_ids: Vec<TagId> = self.state.active_entry_tags(missing_entry_id).to_vec();
-            let mut ops = Vec::new();
+            let mut patch = DomainPatch::default();
             for tid in tag_ids {
-                ops.push(self.make_op(OpKind::TagEntry {
-                    entry_id: target_id,
-                    tag_id: tid,
-                }));
+                patch.record_entry_tag(&self.state, target_id, tid, true);
             }
-            ops.push(self.make_op(OpKind::DeleteEntry {
-                entry_id: missing_entry_id,
-            }));
+            patch.record_entry(&self.state, missing_entry_id, None);
+            for &(e, t) in &self.state.entry_tags {
+                if e == missing_entry_id {
+                    patch.record_entry_tag(&self.state, e, t, false);
+                }
+            }
             let _ = delete_local_file_id(&self.conn, missing_entry_id);
-            self.commit_ops(&ops)?;
-            return Ok(());
+            return self.commit_system_patch(patch);
         }
 
         let size = if meta.is_file() {
@@ -615,27 +601,41 @@ impl Workspace {
         let mtime_ms = meta_mtime_ms(&meta);
         let os_id = os_id_from_meta(&abs, &meta);
         if let Some(ref fid) = os_id {
-            let _ = set_local_file_id(&self.conn, missing_entry_id, fid, current_wall_ms() as i64);
+            let _ = set_local_file_id(&self.conn, missing_entry_id, fid, current_wall_ms());
         }
-        if let Some(entry_state) = self.state.entries.get_mut(&missing_entry_id) {
-            entry_state.size = size;
-            entry_state.mtime_ms = mtime_ms;
-        }
-
-        let op = self.make_op(OpKind::MoveEntry {
-            entry_id: missing_entry_id,
-            rel_path: target_rel,
-        });
-        self.commit_ops(&[op])
+        let Some(entry_state) = self.state.entries.get(&missing_entry_id) else {
+            return Err(TaggyError::EntryNotFound(missing_entry_id));
+        };
+        let mut next = entry_state.clone();
+        next.rel_path = target_rel;
+        next.size = size;
+        next.mtime_ms = mtime_ms;
+        next.status = EntryStatus::Present;
+        let mut patch = DomainPatch::default();
+        patch.record_entry(&self.state, missing_entry_id, Some(next));
+        self.commit_system_patch(patch)
     }
 
-    /// Permanently delete a missing entry and its tag associations.
+    /// Permanently delete a missing entry and its tag associations (undoable).
     pub fn purge_missing(&mut self, missing_entry_id: EntryId) -> Result<()> {
-        let _ = delete_local_file_id(&self.conn, missing_entry_id);
-        let op = self.make_op(OpKind::DeleteEntry {
-            entry_id: missing_entry_id,
-        });
-        self.commit_ops(&[op])
+        let Some(entry) = self.state.entries.get(&missing_entry_id) else {
+            return Ok(());
+        };
+        let name = rel_name(&entry.rel_path).to_string();
+        let mut patch = DomainPatch::default();
+        patch.record_entry(&self.state, missing_entry_id, None);
+        for &(e, t) in &self.state.entry_tags {
+            if e == missing_entry_id {
+                patch.record_entry_tag(&self.state, e, t, false);
+            }
+        }
+        let old_fid = get_local_file_id_row(&self.conn, missing_entry_id)
+            .ok()
+            .flatten();
+        if old_fid.is_some() {
+            patch.record_file_id(missing_entry_id, old_fid, None);
+        }
+        self.commit_patch(patch, format!("Purge missing '{name}'"))
     }
 
     pub fn missing_count(&self) -> usize {
@@ -797,7 +797,6 @@ pub fn plan_reconcile_missing(
         moves.push(PlannedMove {
             entry_id: db.id,
             old_rel_path: db.rel_path,
-            was_missing: db.status == EntryStatus::Missing,
             new_rel_path: item.rel_path.clone(),
             size,
             mtime_ms,
@@ -968,7 +967,6 @@ fn match_l3(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace_fs::oplog_dir;
     use tempfile::tempdir;
 
     #[test]
@@ -1050,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_computed_fingerprints_persists_across_replay_oplogs() {
+    fn apply_computed_fingerprints_persists_in_sqlite() {
         let dir = tempdir().unwrap();
         let f = dir.path().join("big.bin");
         std::fs::write(&f, b"initial").unwrap();
@@ -1068,7 +1066,7 @@ mod tests {
         let n = ws.apply_computed_fingerprints(&[fp]).unwrap();
         assert_eq!(n, 1);
 
-        ws.replay_oplogs().unwrap();
+        ws.reload_state().unwrap();
         let state = ws.state().entries.get(&e).unwrap();
         assert_eq!(state.quick_hash.as_deref(), Some("qhash-updated"));
         assert_eq!(state.content_hash.as_deref(), Some("chash-updated"));
@@ -1160,30 +1158,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_device_oplog_sync_converges() {
-        let d_a = tempdir().unwrap();
-        let d_b = tempdir().unwrap();
-        std::fs::write(d_a.path().join("song.wav"), b"audio").unwrap();
-        std::fs::write(d_b.path().join("song.wav"), b"audio").unwrap();
-
-        let mut ws_a = Workspace::init_and_open(d_a.path()).unwrap();
-        let mut ws_b = Workspace::init_and_open(d_b.path()).unwrap();
-
-        let drums = ws_a.ensure_tag_path("drums").unwrap();
-        let e_a = ws_a.tag_path("song.wav", EntryKind::File, drums).unwrap();
-
-        for f in std::fs::read_dir(oplog_dir(d_a.path())).unwrap() {
-            let f = f.unwrap();
-            std::fs::copy(f.path(), oplog_dir(d_b.path()).join(f.file_name())).unwrap();
-        }
-
-        let rep = ws_b.reconcile().unwrap();
-        assert!(rep.synced_oplogs);
-        assert_eq!(ws_b.resolve_tag_path("drums").unwrap(), Some(drums));
-        assert_eq!(ws_b.entry_explicit_tags(e_a), vec![drums]);
-    }
-
-    #[test]
     fn relink_missing_merges_into_existing_managed_entry() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("old.wav"), b"old").unwrap();
@@ -1234,7 +1208,6 @@ mod tests {
         std::fs::write(d.join("track.wav"), b"music").unwrap();
         std::fs::write(d.join("temp.scratch"), b"ignored-1").unwrap();
 
-        // Initialize workspace with custom ignore pattern "*.scratch".
         crate::workspace_fs::init_workspace(dir.path()).unwrap();
         let cfg_path = crate::workspace_fs::config_path(dir.path());
         let mut cfg = WorkspaceConfig::load(&cfg_path).unwrap();
@@ -1245,9 +1218,6 @@ mod tests {
         let tag = ws.ensure_tag_path("music").unwrap();
         let ed = ws.tag_path("album", EntryKind::Dir, tag).unwrap();
 
-        // Copy + delete with different custom-ignored files in the destination dir.
-        // Without respecting custom ignore_patterns, Jaccard similarity drops below 0.8
-        // (1 shared / 4 total = 0.25) and L3 fails to match.
         let d_new = dir.path().join("album_moved");
         std::fs::create_dir_all(&d_new).unwrap();
         std::fs::copy(d.join("track.wav"), d_new.join("track.wav")).unwrap();
@@ -1263,7 +1233,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_managed_persists_size_and_mtime_across_replay_oplogs() {
+    fn verify_managed_persists_size_and_mtime_in_sqlite() {
         let dir = tempdir().unwrap();
         let f = dir.path().join("clip.wav");
         std::fs::write(&f, b"short").unwrap();
@@ -1281,8 +1251,7 @@ mod tests {
         assert_eq!(vr.metadata_updated, 1);
         assert_eq!(vr.stale_hashes.len(), 1);
 
-        // Must survive replay_oplogs even without apply_computed_fingerprints.
-        ws.replay_oplogs().unwrap();
+        ws.reload_state().unwrap();
         let entry = ws.state().entries.get(&e).unwrap();
         assert_eq!(entry.size, Some(expected_size));
         assert_eq!(ws.entry_explicit_tags(e), vec![t]);
@@ -1310,7 +1279,6 @@ mod tests {
         assert!(input.present_paths.contains("keep.wav"));
         assert!(!input.present_paths.contains("gone.wav"));
 
-        // After marking missing, include_known_missing=false yields empty input.
         ws.reconcile().unwrap();
         let vr2 = ws.verify_managed().unwrap();
         assert!(vr2.newly_missing_ids.is_empty());

@@ -42,11 +42,3 @@ macro_rules! define_id {
 
 define_id!(TagId);
 define_id!(EntryId);
-define_id!(OpId);
-define_id!(DeviceId);
-
-impl DeviceId {
-    pub fn new_v4() -> Self {
-        Self(Uuid::new_v4())
-    }
-}

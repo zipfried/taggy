@@ -17,7 +17,7 @@ impl RecentWorkspaces {
         #[cfg(test)]
         {
             // Keep unit tests from polluting the user's real recent-workspace history.
-            return Some(dirs.cache_dir().join("test-recent.toml"));
+            Some(dirs.cache_dir().join("test-recent.toml"))
         }
         #[cfg(not(test))]
         {
@@ -29,7 +29,11 @@ impl RecentWorkspaces {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(content) = std::fs::read_to_string(path) else {
             return Self::default();
         };
         toml::from_str(&content).unwrap_or_default()
@@ -39,6 +43,10 @@ impl RecentWorkspaces {
         let Some(path) = Self::config_path() else {
             return;
         };
+        self.save_to(&path);
+    }
+
+    pub fn save_to(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -74,7 +82,6 @@ mod tests {
         let drop = PathBuf::from("drop-workspace");
         let mut recent = RecentWorkspaces {
             recent: vec![keep.clone(), drop.clone()],
-            ..Default::default()
         };
 
         recent.remove(&drop);
@@ -90,7 +97,7 @@ fn default_sidebar_visible() -> bool {
 }
 
 fn default_sidebar_width() -> f32 {
-    224.0
+    crate::theme::SIDEBAR_DEFAULT_W
 }
 
 fn default_sidebar_mode() -> String {
@@ -98,7 +105,7 @@ fn default_sidebar_mode() -> String {
 }
 
 fn default_preview_width() -> f32 {
-    280.0
+    crate::theme::DRAWER_DEFAULT_W
 }
 
 fn default_view_mode() -> String {
@@ -162,7 +169,7 @@ impl UiPrefs {
         #[cfg(test)]
         {
             // Keep unit tests from polluting the user's real UI preferences.
-            return Some(dirs.cache_dir().join("test-ui.toml"));
+            Some(dirs.cache_dir().join("test-ui.toml"))
         }
         #[cfg(not(test))]
         {
@@ -174,7 +181,11 @@ impl UiPrefs {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(content) = std::fs::read_to_string(path) else {
             return Self::default();
         };
         toml::from_str(&content).unwrap_or_default()
@@ -184,6 +195,10 @@ impl UiPrefs {
         let Some(path) = Self::config_path() else {
             return;
         };
+        self.save_to(&path);
+    }
+
+    pub fn save_to(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -236,12 +251,14 @@ mod ui_prefs_tests {
 
     #[test]
     fn ui_prefs_save_and_load_isolated_in_test() {
-        let path = UiPrefs::config_path().unwrap();
+        let cfg_path = UiPrefs::config_path().unwrap();
         assert_eq!(
-            path.file_name().and_then(|n| n.to_str()),
+            cfg_path.file_name().and_then(|n| n.to_str()),
             Some("test-ui.toml")
         );
 
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.toml");
         let prefs = UiPrefs {
             window_w: Some(1280.0),
             sidebar_mode: "dirs".to_string(),
@@ -249,9 +266,8 @@ mod ui_prefs_tests {
             auto_audition: true,
             ..UiPrefs::default()
         };
-        prefs.save();
-        let loaded = UiPrefs::load();
-        let _ = std::fs::remove_file(&path);
+        prefs.save_to(&path);
+        let loaded = UiPrefs::load_from(&path);
         assert_eq!(loaded, prefs);
     }
 }

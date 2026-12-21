@@ -23,7 +23,7 @@ use crate::app_config::{RecentWorkspaces, UiPrefs};
 use crate::model::{
     ContextMenuState, ContextMenuTarget, DirTreeRow, FlashSeverity, ItemKey, ModalKind,
     SidebarMode, SidebarTagRow, StatusFlash, TagFilterChip, ViewMode, build_dir_tree_rows,
-    build_sidebar_tag_rows, build_tag_library_order, build_tag_paths, shortest_display_tag_path,
+    build_sidebar_tag_rows, build_tag_library_order, shortest_display_tag_path,
 };
 use crate::preview::{
     AudioPlayer, DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, PreviewData, PreviewKind,
@@ -285,9 +285,11 @@ impl TaggyApp {
             "date" => SortOrder::ModifiedDesc,
             _ => SortOrder::NameAsc,
         };
-        let mut preview = PreviewState::default();
-        preview.open = ui_prefs.preview_open;
-        preview.auto_audition = ui_prefs.auto_audition;
+        let preview = PreviewState {
+            open: ui_prefs.preview_open,
+            auto_audition: ui_prefs.auto_audition,
+            ..Default::default()
+        };
 
         let mut app = Self {
             workspace: None,
@@ -595,12 +597,12 @@ impl TaggyApp {
         &mut self,
         ws: Workspace,
         verify: VerifyReport,
-        media_dims_cache: taggy_core::MediaDimsCache,
+        media_meta_cache: taggy_core::MediaMetaCache,
         cx: &mut Context<Self>,
     ) {
         let root = ws.root().to_path_buf();
         self.opening_workspace = false;
-        self.index.media_dims_cache = media_dims_cache;
+        self.index.set_media_meta_cache(media_meta_cache);
         self.recent.push(&root);
         self.uninitialized_dir = None;
         self.pending_reconcile_missing = !verify.newly_missing_ids.is_empty();
@@ -655,8 +657,8 @@ impl TaggyApp {
             match Workspace::open(path) {
                 Ok(mut ws) => {
                     let verify = ws.verify_managed().unwrap_or_default();
-                    let dims = ws.load_media_dims_cache().unwrap_or_default();
-                    self.finish_open_workspace(ws, verify, dims, cx);
+                    let meta = ws.load_media_meta_cache().unwrap_or_default();
+                    self.finish_open_workspace(ws, verify, meta, cx);
                 }
                 Err(err) => {
                     self.set_flash(FlashSeverity::Error, err.to_string(), cx);
@@ -678,8 +680,8 @@ impl TaggyApp {
                     .spawn(async move {
                         let mut ws = Workspace::open(&target)?;
                         let verify = ws.verify_managed().unwrap_or_default();
-                        let dims = ws.load_media_dims_cache().unwrap_or_default();
-                        Ok::<_, TaggyError>((ws, verify, dims))
+                        let meta = ws.load_media_meta_cache().unwrap_or_default();
+                        Ok::<_, TaggyError>((ws, verify, meta))
                     })
                     .await;
                 let _ = this.update(cx, |app, cx| {
@@ -687,8 +689,8 @@ impl TaggyApp {
                         return;
                     }
                     match res {
-                        Ok((ws, verify, dims)) => {
-                            app.finish_open_workspace(ws, verify, dims, cx);
+                        Ok((ws, verify, meta)) => {
+                            app.finish_open_workspace(ws, verify, meta, cx);
                         }
                         Err(err) => {
                             app.opening_workspace = false;
@@ -786,11 +788,10 @@ impl TaggyApp {
             return;
         };
         let root = ws.root().to_path_buf();
-        let dev = ws.device_id();
         let ignores = ws.config().ignore_patterns.clone();
         let initial_dirs = self.desired_watch_dirs();
         let Ok((watcher, rx)) =
-            WorkspaceWatcher::start(root, dev, ignores, initial_dirs, Duration::from_millis(320))
+            WorkspaceWatcher::start(root, ignores, initial_dirs, Duration::from_millis(320))
         else {
             return;
         };
@@ -809,37 +810,21 @@ impl TaggyApp {
         cx.spawn(async move |this, cx| {
             while let Ok(first) = arx.recv().await {
                 let mut fs_paths = Vec::new();
-                let mut saw_fs = false;
-                let mut saw_oplog = false;
                 for ev in std::iter::once(first).chain(std::iter::from_fn(|| arx.try_recv().ok())) {
                     match ev {
                         WatchEvent::FsChanged(paths) => {
-                            saw_fs = true;
                             fs_paths.extend(paths);
                         }
-                        WatchEvent::OplogChanged => saw_oplog = true,
                     }
                 }
 
                 // Extract root/config snapshot to stat changed paths off the UI thread.
                 let snapshot = this
-                    .update(cx, |app, cx| {
+                    .update(cx, |app, _| {
                         if app.watcher_epoch != epoch {
                             return None;
                         }
-                        if saw_oplog {
-                            if let Some(ws) = &mut app.workspace {
-                                if let Err(err) = ws.sync_oplogs_if_needed() {
-                                    app.set_flash(FlashSeverity::Error, err.to_string(), cx);
-                                } else {
-                                    app.set_flash(FlashSeverity::Info, "synced", cx);
-                                }
-                            }
-                            app.refresh_all(cx);
-                            app.sync_watcher_dirs();
-                            cx.notify();
-                        }
-                        if !saw_fs {
+                        if fs_paths.is_empty() {
                             return Some(None);
                         }
                         let ws = app.workspace.as_ref()?;
@@ -1069,9 +1054,6 @@ impl TaggyApp {
         self.pending_reconcile_missing =
             !verify.newly_missing_ids.is_empty() || !verify.known_missing_ids.is_empty();
         self.reconcile_include_known = true;
-        if verify.synced_oplogs {
-            self.set_flash(FlashSeverity::Info, "synced", cx);
-        }
         let stale_hashes = verify.stale_hashes.clone();
         self.last_verify = if self.pending_reconcile_missing {
             Some(verify)
@@ -1116,7 +1098,7 @@ impl TaggyApp {
             return;
         };
         self.tags = ws.list_tags();
-        self.tag_paths = build_tag_paths(&self.tags);
+        self.tag_paths = ws.state().tag_paths.clone();
         self.tag_library_order = build_tag_library_order(&self.tags);
         self.display_tag_names = self
             .tags
@@ -1906,16 +1888,33 @@ impl TaggyApp {
         }
         let rel = item.rel_path.clone();
         let rel_check = rel.clone();
+        let cached_meta = if kind == PreviewKind::Video {
+            self.workspace
+                .as_ref()
+                .and_then(|ws| ws.get_media_meta(&rel).ok().flatten())
+                .or_else(|| self.index.media_meta_cache.get(&rel).copied())
+        } else {
+            None
+        };
         let auto_audition = self.preview.auto_audition;
         // Clear previous preview so preview_drawer renders its loading state while loading async.
         self.preview.data = None;
         cx.spawn(async move |this, cx| {
-            let data = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { load_preview_in_workspace(Some(&root), &abs, &rel, is_dir) })
+                .spawn(async move {
+                    load_preview_in_workspace(Some(&root), &abs, &rel, is_dir, cached_meta)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if let Some(meta) = result.probed_meta {
+                    app.index.upsert_media_meta_entry(rel_check.clone(), meta);
+                    if let Some(ws) = &mut app.workspace {
+                        let _ = ws.upsert_media_meta(&[(rel_check.clone(), meta)]);
+                    }
+                }
                 if app.preview.rel_path.as_deref() == Some(rel_check.as_str()) {
+                    let data = result.data;
                     if let PreviewData::Audio {
                         ref path,
                         duration_secs,
@@ -2273,6 +2272,69 @@ impl TaggyApp {
     }
 
     // -------------------------------------------------------------------------
+    // Undo / Redo
+    // -------------------------------------------------------------------------
+
+    fn prune_stale_tag_ui_state(&mut self) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let state = ws.state();
+        self.filter_chips
+            .retain(|c| state.tags.get(&c.tag_id).is_some_and(|t| !t.is_divider));
+        self.collapsed_dividers
+            .retain(|id| state.tags.get(id).is_some_and(|t| t.is_divider));
+        self.expanded_tags
+            .retain(|id| state.tags.get(id).is_some_and(|t| !t.is_divider));
+    }
+
+    pub fn undo_action(&mut self, cx: &mut Context<Self>) {
+        let res = match &mut self.workspace {
+            Some(ws) => ws.undo(),
+            None => return,
+        };
+        match res {
+            Ok(Some(label)) => {
+                self.prune_stale_tag_ui_state();
+                self.refresh_all(cx);
+                self.refresh_preview(cx);
+                self.sync_watcher_dirs();
+                self.set_flash(FlashSeverity::Info, format!("Undid: {label}"), cx);
+            }
+            Ok(None) => {
+                self.set_flash(FlashSeverity::Info, "Nothing to undo", cx);
+            }
+            Err(err) => {
+                self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn redo_action(&mut self, cx: &mut Context<Self>) {
+        let res = match &mut self.workspace {
+            Some(ws) => ws.redo(),
+            None => return,
+        };
+        match res {
+            Ok(Some(label)) => {
+                self.prune_stale_tag_ui_state();
+                self.refresh_all(cx);
+                self.refresh_preview(cx);
+                self.sync_watcher_dirs();
+                self.set_flash(FlashSeverity::Info, format!("Redid: {label}"), cx);
+            }
+            Ok(None) => {
+                self.set_flash(FlashSeverity::Info, "Nothing to redo", cx);
+            }
+            Err(err) => {
+                self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
     // Tagging & Drag Operations (Unified Tags + Groups)
     // -------------------------------------------------------------------------
 
@@ -2305,30 +2367,47 @@ impl TaggyApp {
             match ws.ensure_tag_path(path) {
                 Ok(tid) => {
                     applied_tags.push(path.as_str());
+                    let mut present_batch: Vec<(&str, EntryKind)> = Vec::new();
+                    let mut present_meta: Vec<(EntryKind, &str)> = Vec::new();
+                    let mut missing_targets: Vec<(EntryId, EntryKind, &str)> = Vec::new();
                     for (eid, rel, kind) in &targets {
-                        let entry_id = match eid {
-                            Some(id) => match ws.tag_entry(*id, tid) {
-                                Ok(()) => Some(*id),
-                                Err(err) => {
-                                    err_count += 1;
-                                    last_err = Some(err.to_string());
-                                    None
+                        let is_missing = eid.is_some_and(|id| {
+                            ws.state().entry_status(id) == Some(EntryStatus::Missing)
+                        });
+                        if is_missing && let Some(id) = *eid {
+                            missing_targets.push((id, *kind, rel.as_str()));
+                        } else {
+                            present_batch.push((rel.as_str(), *kind));
+                            present_meta.push((*kind, rel.as_str()));
+                        }
+                    }
+
+                    if !present_batch.is_empty() {
+                        match ws.tag_paths(&present_batch, tid) {
+                            Ok(ids) => {
+                                for (id, (kind, rel)) in ids.into_iter().zip(present_meta) {
+                                    if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                                        fp_jobs.push((id, kind, rel.to_string()));
+                                    }
                                 }
-                            },
-                            None => match ws.tag_path(rel, *kind, tid) {
-                                Ok(id) => Some(id),
-                                Err(err) => {
-                                    err_count += 1;
-                                    last_err = Some(err.to_string());
-                                    None
+                            }
+                            Err(err) => {
+                                err_count += 1;
+                                last_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                    for (id, kind, rel) in missing_targets {
+                        match ws.tag_entry(id, tid) {
+                            Ok(()) => {
+                                if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                                    fp_jobs.push((id, kind, rel.to_string()));
                                 }
-                            },
-                        };
-                        if let Some(id) = entry_id
-                            && ws.entry_needs_fingerprint(id)
-                            && fp_seen.insert(id)
-                        {
-                            fp_jobs.push((id, *kind, rel.clone()));
+                            }
+                            Err(err) => {
+                                err_count += 1;
+                                last_err = Some(err.to_string());
+                            }
                         }
                     }
                 }
@@ -2377,31 +2456,50 @@ impl TaggyApp {
             return;
         };
         let mut fp_jobs = Vec::new();
+        let mut fp_seen = HashSet::new();
         let mut err_count = 0usize;
         let mut last_err: Option<String> = None;
+
+        let mut present_batch: Vec<(&str, EntryKind)> = Vec::new();
+        let mut present_meta: Vec<(EntryKind, &str)> = Vec::new();
+        let mut missing_targets: Vec<(EntryId, EntryKind, &str)> = Vec::new();
         for (eid, rel, kind) in targets {
-            let entry_id = match eid {
-                Some(id) => match ws.tag_entry(*id, tag_id) {
-                    Ok(()) => Some(*id),
-                    Err(err) => {
-                        err_count += 1;
-                        last_err = Some(err.to_string());
-                        None
+            let is_missing =
+                eid.is_some_and(|id| ws.state().entry_status(id) == Some(EntryStatus::Missing));
+            if is_missing && let Some(id) = *eid {
+                missing_targets.push((id, *kind, rel.as_str()));
+            } else {
+                present_batch.push((rel.as_str(), *kind));
+                present_meta.push((*kind, rel.as_str()));
+            }
+        }
+
+        if !present_batch.is_empty() {
+            match ws.tag_paths(&present_batch, tag_id) {
+                Ok(ids) => {
+                    for (id, (kind, rel)) in ids.into_iter().zip(present_meta) {
+                        if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                            fp_jobs.push((id, kind, rel.to_string()));
+                        }
                     }
-                },
-                None => match ws.tag_path(rel, *kind, tag_id) {
-                    Ok(id) => Some(id),
-                    Err(err) => {
-                        err_count += 1;
-                        last_err = Some(err.to_string());
-                        None
+                }
+                Err(err) => {
+                    err_count += 1;
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+        for (id, kind, rel) in missing_targets {
+            match ws.tag_entry(id, tag_id) {
+                Ok(()) => {
+                    if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                        fp_jobs.push((id, kind, rel.to_string()));
                     }
-                },
-            };
-            if let Some(id) = entry_id
-                && ws.entry_needs_fingerprint(id)
-            {
-                fp_jobs.push((id, *kind, rel.clone()));
+                }
+                Err(err) => {
+                    err_count += 1;
+                    last_err = Some(err.to_string());
+                }
             }
         }
         self.refresh_all(cx);

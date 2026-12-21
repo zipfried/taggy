@@ -35,6 +35,8 @@ actions!(
         NewFolder,
         NewTag,
         RefreshReconcile,
+        Undo,
+        Redo,
         CloseModal,
     ]
 );
@@ -122,5 +124,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-r", RevealInFileManager, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-alt-r", RevealInFileManager, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-z", Undo, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-z", Redo, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", Redo, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-y", Redo, Some(CONTEXT)),
     ]);
 }

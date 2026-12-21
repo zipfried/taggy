@@ -5,26 +5,25 @@ use rusqlite::Connection;
 
 use crate::config::WorkspaceConfig;
 use crate::db::{
-    delete_local_file_id, delete_media_meta, load_media_dims_cache, max_sync_hlc, open_db,
-    rename_media_meta, set_local_file_id, upsert_media_dims, upsert_sync_cursor,
+    MediaMeta, MediaMetaCache, apply_domain_patch, current_wall_ms, delete_media_meta,
+    get_local_file_id_row, get_media_meta, is_domain_empty, load_domain_state,
+    load_media_dims_cache, load_media_meta_cache, open_db, rename_media_meta, upsert_media_dims,
+    upsert_media_meta,
 };
+use crate::domain::{DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState};
 use crate::error::{Result, TaggyError};
 use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
-use crate::hlc::{HlcClock, current_wall_ms};
-use crate::id::{DeviceId, EntryId, OpId, TagId};
-use crate::oplog::{
-    DeleteTagMode, DomainState, EntryKind, EntryStatus, Op, OpKind, append_ops,
-    has_pending_oplog_changes, read_all_ops,
-};
+use crate::id::{EntryId, TagId};
+use crate::migrate::{has_legacy_local_db, has_legacy_oplogs, migrate_legacy_workspace};
 use crate::os_id::OsFileId;
 use crate::path::{
     TAGGY_DIR, join_rel_path, normalize_rel_path, normalize_rel_str, rel_name, rel_parent,
     split_tag_path, validate_divider_name, validate_tag_name,
 };
 use crate::query::SortOrder;
+use crate::undo::{MAX_UNDO_STEPS, UndoStack};
 use crate::workspace_fs::{
-    index_db_path, init_workspace, is_nested_workspace_dir, load_or_init_device_id,
-    load_workspace_config, oplog_file_path,
+    db_path, init_workspace, is_nested_workspace_dir, load_workspace_config,
 };
 
 pub type MediaDimsCache = HashMap<String, (u64, i64, Option<(u32, u32)>)>;
@@ -60,7 +59,7 @@ pub struct EntryRecord {
 }
 
 /// Unified item for lazy directory browsing, tag filtering, and search results.
-/// Plain disk files have `entry_id: None` and are never written to oplog until tagged.
+/// Plain disk files have `entry_id: None` and are never written to SQLite until tagged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowseItem {
     pub entry_id: Option<EntryId>,
@@ -89,10 +88,9 @@ impl From<EntryRecord> for BrowseItem {
 pub struct Workspace {
     pub(crate) root: PathBuf,
     pub(crate) config: WorkspaceConfig,
-    pub(crate) device_id: DeviceId,
-    pub(crate) clock: HlcClock,
     pub(crate) conn: Connection,
     pub(crate) state: DomainState,
+    pub(crate) undo: UndoStack,
 }
 
 impl Workspace {
@@ -102,22 +100,25 @@ impl Workspace {
             .canonicalize()
             .map_err(|_| TaggyError::NotAWorkspace(root.as_ref().to_path_buf()))?;
         let config = load_workspace_config(&root)?;
-        let device_id = load_or_init_device_id(&root)?;
-        let conn = open_db(&index_db_path(&root))?;
-        let clock = HlcClock::new(device_id);
-        let mut ws = Self {
+        let sqlite_path = db_path(&root);
+        let db_missing = !sqlite_path.exists();
+        let mut conn = open_db(&sqlite_path)?;
+
+        let legacy_oplogs = has_legacy_oplogs(&root);
+        let import_oplogs = (db_missing || is_domain_empty(&conn)?) && legacy_oplogs;
+        let import_local_db = (db_missing || import_oplogs) && has_legacy_local_db(&root);
+        if import_oplogs || import_local_db {
+            migrate_legacy_workspace(&root, &mut conn, import_oplogs, import_local_db)?;
+        }
+
+        let state = load_domain_state(&conn)?;
+        Ok(Self {
             root,
             config,
-            device_id,
-            clock,
             conn,
-            state: DomainState::default(),
-        };
-        if let Some(h) = max_sync_hlc(&ws.conn)? {
-            ws.clock.observe(&h);
-        }
-        ws.replay_oplogs()?;
-        Ok(ws)
+            state,
+            undo: UndoStack::new(MAX_UNDO_STEPS),
+        })
     }
 
     pub fn init_and_open(root: impl AsRef<Path>) -> Result<Self> {
@@ -133,10 +134,6 @@ impl Workspace {
         &self.config
     }
 
-    pub fn device_id(&self) -> DeviceId {
-        self.device_id
-    }
-
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
@@ -145,52 +142,129 @@ impl Workspace {
         &self.state
     }
 
-    pub fn sync_oplogs_if_needed(&mut self) -> Result<bool> {
-        if !has_pending_oplog_changes(&self.root, &self.conn)? {
-            return Ok(false);
-        }
-        self.replay_oplogs()?;
-        Ok(true)
-    }
-
-    pub fn replay_oplogs(&mut self) -> Result<()> {
-        let (ops, file_sizes) = read_all_ops(&self.root)?;
-        let (state, last_hlc_per_device) = DomainState::from_ops(&ops, &mut self.clock);
-        self.state = state;
-        for (dev, size) in file_sizes {
-            let last_hlc = last_hlc_per_device
-                .get(&dev)
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            upsert_sync_cursor(&self.conn, &dev, size, &last_hlc)?;
-        }
+    /// Reload authoritative state from `.taggy/taggy.sqlite`.
+    pub fn reload_state(&mut self) -> Result<()> {
+        self.state = load_domain_state(&self.conn)?;
         Ok(())
     }
 
-    pub(crate) fn make_op(&mut self, kind: OpKind) -> Op {
-        Op {
-            hlc: self.clock.now(),
-            op_id: OpId::new_v7(),
-            kind,
-        }
-    }
-
-    pub(crate) fn commit_ops(&mut self, ops: &[Op]) -> Result<()> {
-        if ops.is_empty() {
+    /// Atomically commit a user-initiated mutation to SQLite, update in-memory state,
+    /// and push an entry onto the bounded Undo stack.
+    pub(crate) fn commit_patch(&mut self, patch: DomainPatch, label: impl Into<String>) -> Result<()> {
+        if patch.is_empty() {
             return Ok(());
         }
-        append_ops(&self.root, self.device_id, ops)?;
-        let path = oplog_file_path(&self.root, self.device_id);
-        let size = std::fs::metadata(&path)?.len();
-        let last_hlc = ops.last().map(|o| o.hlc.to_string()).unwrap_or_default();
-        upsert_sync_cursor(&self.conn, &self.device_id.to_string(), size, &last_hlc)?;
-        self.state.apply_ops(ops);
+        apply_domain_patch(&mut self.conn, &patch, true)?;
+        self.state.apply_patch(&patch, true);
+        self.undo.push(label, patch);
+        Ok(())
+    }
+
+    /// Atomically commit a maintenance/system mutation (reconciler, fingerprint backfill,
+    /// filesystem move/relink) without pushing to or clearing the Undo/Redo stack.
+    pub(crate) fn commit_system_patch(&mut self, patch: DomainPatch) -> Result<()> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        apply_domain_patch(&mut self.conn, &patch, true)?;
+        self.state.apply_patch(&patch, true);
         Ok(())
     }
 
     // -------------------------------------------------------------------------
-    // Local Media Metadata Cache
+    // Atomic Undo / Redo (bounded to MAX_UNDO_STEPS)
     // -------------------------------------------------------------------------
+
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo.undo_label()
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.undo.redo_label()
+    }
+
+    pub fn undo(&mut self) -> Result<Option<String>> {
+        let Some(entry) = self.undo.pop_undo() else {
+            return Ok(None);
+        };
+        if let Err(err) = self.check_patch_entry_path_conflicts(&entry.patch, false) {
+            self.undo.push_undo_without_clearing_redo(entry);
+            return Err(err);
+        }
+        if let Err(err) = apply_domain_patch(&mut self.conn, &entry.patch, false) {
+            self.undo.push_undo_without_clearing_redo(entry);
+            return Err(err);
+        }
+        self.state.apply_patch(&entry.patch, false);
+        let label = entry.label.clone();
+        self.undo.push_redo(entry);
+        Ok(Some(label))
+    }
+
+    pub fn redo(&mut self) -> Result<Option<String>> {
+        let Some(entry) = self.undo.pop_redo() else {
+            return Ok(None);
+        };
+        if let Err(err) = self.check_patch_entry_path_conflicts(&entry.patch, true) {
+            self.undo.push_redo(entry);
+            return Err(err);
+        }
+        if let Err(err) = apply_domain_patch(&mut self.conn, &entry.patch, true) {
+            self.undo.push_redo(entry);
+            return Err(err);
+        }
+        self.state.apply_patch(&entry.patch, true);
+        let label = entry.label.clone();
+        self.undo.push_undo_without_clearing_redo(entry);
+        Ok(Some(label))
+    }
+
+    fn check_patch_entry_path_conflicts(&self, patch: &DomainPatch, forward: bool) -> Result<()> {
+        for (&eid, (before, after)) in &patch.entries {
+            let (from, to) = if forward {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            if let (None, Some(target_e)) = (from, to)
+                && let Some(conflict) = self
+                    .state
+                    .entries
+                    .values()
+                    .find(|e| e.id != eid && e.rel_path == target_e.rel_path)
+            {
+                return Err(TaggyError::InvalidPath(format!(
+                    "path already managed by another entry: {}",
+                    conflict.rel_path
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified Local Media Metadata Cache (images + videos)
+    // -------------------------------------------------------------------------
+
+    pub fn load_media_meta_cache(&self) -> Result<MediaMetaCache> {
+        load_media_meta_cache(&self.conn)
+    }
+
+    pub fn get_media_meta(&self, rel_path: &str) -> Result<Option<MediaMeta>> {
+        get_media_meta(&self.conn, rel_path)
+    }
+
+    pub fn upsert_media_meta(&mut self, rows: &[(String, MediaMeta)]) -> Result<()> {
+        upsert_media_meta(&mut self.conn, rows)
+    }
 
     pub fn load_media_dims_cache(&self) -> Result<MediaDimsCache> {
         load_media_dims_cache(&self.conn)
@@ -213,7 +287,6 @@ impl Workspace {
             .state
             .tags
             .values()
-            .filter(|t| !t.deleted)
             .map(|t| TagRecord {
                 id: t.id,
                 parent_id: self.state.effective_parent.get(&t.id).copied().flatten(),
@@ -242,7 +315,6 @@ impl Workspace {
             .state
             .tags
             .get(&tag_id)
-            .filter(|t| !t.deleted)
             .ok_or(TaggyError::TagNotFound(tag_id))?;
         Ok(TagRecord {
             id: t.id,
@@ -267,8 +339,7 @@ impl Workspace {
     ) -> Result<()> {
         let lower = name.to_lowercase();
         let conflict = self.state.tags.values().any(|t| {
-            !t.deleted
-                && !t.is_divider
+            !t.is_divider
                 && !exclude.contains(&t.id)
                 && self.state.effective_parent.get(&t.id).copied().flatten() == parent_id
                 && self
@@ -292,8 +363,7 @@ impl Workspace {
             .tags
             .values()
             .filter(|t| {
-                !t.deleted
-                    && exclude != Some(t.id)
+                exclude != Some(t.id)
                     && self.state.effective_parent.get(&t.id).copied().flatten() == parent_id
             })
             .map(|t| {
@@ -394,15 +464,21 @@ impl Workspace {
 
         let sort_order = self.next_sort_order(parent_id);
         let tag_id = TagId::new_v7();
-        let op = self.make_op(OpKind::CreateTag {
+        let label = format!("Create tag '{name}'");
+        let mut patch = DomainPatch::default();
+        patch.record_tag(
+            &self.state,
             tag_id,
-            parent_id,
-            is_divider: false,
-            name,
-            color,
-            sort_order,
-        });
-        self.commit_ops(&[op])?;
+            Some(TagState {
+                id: tag_id,
+                parent_id,
+                is_divider: false,
+                name,
+                color,
+                sort_order,
+            }),
+        );
+        self.commit_patch(patch, label)?;
         Ok(tag_id)
     }
 
@@ -418,15 +494,25 @@ impl Workspace {
 
         let sort_order = self.next_sort_order(parent_id);
         let tag_id = TagId::new_v7();
-        let op = self.make_op(OpKind::CreateTag {
+        let label = if name.is_empty() {
+            "Create divider".to_string()
+        } else {
+            format!("Create divider '{name}'")
+        };
+        let mut patch = DomainPatch::default();
+        patch.record_tag(
+            &self.state,
             tag_id,
-            parent_id,
-            is_divider: true,
-            name,
-            color: None,
-            sort_order,
-        });
-        self.commit_ops(&[op])?;
+            Some(TagState {
+                id: tag_id,
+                parent_id,
+                is_divider: true,
+                name,
+                color: None,
+                sort_order,
+            }),
+        );
+        self.commit_patch(patch, label)?;
         Ok(tag_id)
     }
 
@@ -436,8 +522,7 @@ impl Workspace {
         for seg in segments {
             let lower = seg.to_lowercase();
             let found = self.state.tags.values().find(|t| {
-                !t.deleted
-                    && !t.is_divider
+                !t.is_divider
                     && self.state.effective_parent.get(&t.id).copied().flatten() == parent
                     && self
                         .state
@@ -462,8 +547,7 @@ impl Workspace {
             .tags
             .values()
             .filter(|t| {
-                !t.deleted
-                    && !t.is_divider
+                !t.is_divider
                     && self
                         .state
                         .resolved_names
@@ -482,7 +566,7 @@ impl Workspace {
         self.ensure_tag_path_under(None, path)
     }
 
-    /// Ensure a tag path relative to `parent_id`, creating any missing segments.
+    /// Ensure a tag path relative to `parent_id`, creating any missing segments atomically.
     pub fn ensure_tag_path_under(&mut self, parent_id: Option<TagId>, path: &str) -> Result<TagId> {
         if let Some(pid) = parent_id
             && self.get_tag(pid)?.is_divider
@@ -491,12 +575,14 @@ impl Workspace {
         }
         let segments = split_tag_path(path)?;
         let mut cur_parent = parent_id;
+        let mut patch = DomainPatch::default();
+        let mut created_names = Vec::new();
+        let mut next_orders: HashMap<Option<TagId>, i64> = HashMap::new();
 
         for seg in segments {
             let lower = seg.to_lowercase();
             let existing = self.state.tags.values().find(|t| {
-                !t.deleted
-                    && !t.is_divider
+                !t.is_divider
                     && self.state.effective_parent.get(&t.id).copied().flatten() == cur_parent
                     && self
                         .state
@@ -508,9 +594,38 @@ impl Workspace {
             });
             let id = match existing {
                 Some(t) => t.id,
-                None => self.create_tag(cur_parent, &seg, None)?,
+                None => {
+                    let order = *next_orders
+                        .entry(cur_parent)
+                        .and_modify(|o| *o = o.saturating_add(1000))
+                        .or_insert_with(|| self.next_sort_order(cur_parent));
+                    let new_id = TagId::new_v7();
+                    created_names.push(seg.clone());
+                    patch.record_tag(
+                        &self.state,
+                        new_id,
+                        Some(TagState {
+                            id: new_id,
+                            parent_id: cur_parent,
+                            is_divider: false,
+                            name: seg,
+                            color: None,
+                            sort_order: order,
+                        }),
+                    );
+                    new_id
+                }
             };
             cur_parent = Some(id);
+        }
+
+        if !patch.is_empty() {
+            let label = if created_names.len() == 1 {
+                format!("Create tag '{}'", created_names[0])
+            } else {
+                format!("Create tag '{}'", created_names.join("/"))
+            };
+            self.commit_patch(patch, label)?;
         }
         Ok(cur_parent.unwrap())
     }
@@ -534,14 +649,31 @@ impl Workspace {
             self.ensure_no_tag_collision(current.parent_id, &validated, &excl)?;
             validated
         };
-        let op = self.make_op(OpKind::RenameTag { tag_id, name });
-        self.commit_ops(&[op])
+        let mut updated = self.state.tags[&tag_id].clone();
+        if updated.name == name {
+            return Ok(());
+        }
+        let label = if current.is_divider {
+            format!("Rename divider to '{name}'")
+        } else {
+            format!("Rename tag '{}' to '{name}'", current.name)
+        };
+        updated.name = name;
+        let mut patch = DomainPatch::default();
+        patch.record_tag(&self.state, tag_id, Some(updated));
+        self.commit_patch(patch, label)
     }
 
     pub fn recolor_tag(&mut self, tag_id: TagId, color: Option<String>) -> Result<()> {
-        self.get_tag(tag_id)?;
-        let op = self.make_op(OpKind::RecolorTag { tag_id, color });
-        self.commit_ops(&[op])
+        let current = self.get_tag(tag_id)?;
+        let mut updated = self.state.tags[&tag_id].clone();
+        if updated.color == color {
+            return Ok(());
+        }
+        updated.color = color;
+        let mut patch = DomainPatch::default();
+        patch.record_tag(&self.state, tag_id, Some(updated));
+        self.commit_patch(patch, format!("Recolor tag '{}'", current.name))
     }
 
     pub fn move_tag(&mut self, tag_id: TagId, new_parent_id: Option<TagId>) -> Result<()> {
@@ -591,20 +723,56 @@ impl Workspace {
             return Ok(());
         }
 
-        let mut ops = Vec::new();
+        let mut patch = DomainPatch::default();
+        let mut updated_map: HashMap<TagId, TagState> = HashMap::new();
         if reparenting {
-            ops.push(self.make_op(OpKind::MoveTag {
-                tag_id,
-                new_parent_id,
-            }));
+            let mut t = self.state.tags[&tag_id].clone();
+            t.parent_id = new_parent_id;
+            updated_map.insert(tag_id, t);
         }
         for (id, sort_order) in reorders {
-            ops.push(self.make_op(OpKind::ReorderTag {
-                tag_id: id,
-                sort_order,
-            }));
+            let entry = updated_map
+                .entry(id)
+                .or_insert_with(|| self.state.tags[&id].clone());
+            entry.sort_order = sort_order;
         }
-        self.commit_ops(&ops)
+        for (id, t) in updated_map {
+            patch.record_tag(&self.state, id, Some(t));
+        }
+        // Keep raw entry_tags strictly equal to the canonical antichain:
+        // drop any raw ancestor tags newly shadowed by moving `tag_id` (or its subtree).
+        if reparenting && !current.is_divider {
+            let mut new_strict_ancs = HashSet::new();
+            let mut cur = new_parent_id;
+            while let Some(pid) = cur {
+                if !new_strict_ancs.insert(pid) {
+                    break;
+                }
+                cur = self.state.effective_parent.get(&pid).copied().flatten();
+            }
+            if !new_strict_ancs.is_empty()
+                && let Some(subtree) = self.state.descendants.get(&tag_id)
+            {
+                let affected_entries: HashSet<EntryId> = self
+                    .state
+                    .entry_tags
+                    .iter()
+                    .filter_map(|&(eid, tid)| subtree.contains(&tid).then_some(eid))
+                    .collect();
+                for &(eid, tid) in &self.state.entry_tags {
+                    if affected_entries.contains(&eid) && new_strict_ancs.contains(&tid) {
+                        patch.record_entry_tag(&self.state, eid, tid, false);
+                    }
+                }
+            }
+        }
+
+        let label = if reparenting {
+            format!("Move tag '{}'", current.name)
+        } else {
+            format!("Reorder tag '{}'", current.name)
+        };
+        self.commit_patch(patch, label)
     }
 
     /// Move a tag or group up (`delta < 0`) or down (`delta > 0`) among its direct siblings.
@@ -630,8 +798,9 @@ impl Workspace {
 
     pub fn delete_tag(&mut self, tag_id: TagId, mode: DeleteTagMode) -> Result<()> {
         let current = self.get_tag(tag_id)?;
-        let mut ops = Vec::new();
-        let mut deleted_entries = Vec::new();
+        let mut patch = DomainPatch::default();
+        let mut removed_tag_ids: HashSet<TagId> = HashSet::new();
+        let mut deleted_entries: Vec<EntryId> = Vec::new();
 
         match mode {
             DeleteTagMode::PromoteChildren => {
@@ -640,9 +809,7 @@ impl Workspace {
                     .tags
                     .values()
                     .filter(|t| {
-                        !t.deleted
-                            && self.state.effective_parent.get(&t.id).copied().flatten()
-                                == Some(tag_id)
+                        self.state.effective_parent.get(&t.id).copied().flatten() == Some(tag_id)
                     })
                     .map(|t| t.id)
                     .collect();
@@ -656,7 +823,12 @@ impl Workspace {
                     }
                 }
 
-                ops.push(self.make_op(OpKind::DeleteTag { tag_id, mode }));
+                for &cid in &children {
+                    let mut child = self.state.tags[&cid].clone();
+                    child.parent_id = current.parent_id;
+                    patch.record_tag(&self.state, cid, Some(child));
+                }
+                removed_tag_ids.insert(tag_id);
 
                 if !current.is_divider {
                     deleted_entries.extend(
@@ -670,50 +842,73 @@ impl Workspace {
                 }
             }
             DeleteTagMode::Cascade => {
-                let mut desc_tags: HashSet<TagId> = HashSet::new();
+                let mut desc_non_dividers: HashSet<TagId> = HashSet::new();
                 let mut stack = vec![tag_id];
                 let mut seen = HashSet::new();
                 while let Some(cur) = stack.pop() {
                     if !seen.insert(cur) {
                         continue;
                     }
+                    removed_tag_ids.insert(cur);
                     if let Some(t) = self.state.tags.get(&cur)
-                        && !t.deleted
                         && !t.is_divider
                     {
-                        desc_tags.insert(cur);
+                        desc_non_dividers.insert(cur);
                     }
                     for t in self.state.tags.values() {
-                        if !t.deleted
-                            && self.state.effective_parent.get(&t.id).copied().flatten()
-                                == Some(cur)
-                        {
+                        if self.state.effective_parent.get(&t.id).copied().flatten() == Some(cur) {
                             stack.push(t.id);
                         }
                     }
                 }
 
-                ops.push(self.make_op(OpKind::DeleteTag { tag_id, mode }));
-
-                if !desc_tags.is_empty() {
+                if !desc_non_dividers.is_empty() {
                     deleted_entries.extend(
                         self.state
                             .explicit_tags
                             .iter()
                             .filter_map(|(&eid, tags)| {
-                                (!tags.is_empty() && tags.iter().all(|t| desc_tags.contains(t)))
-                                    .then_some(eid)
+                                (!tags.is_empty()
+                                    && tags.iter().all(|t| desc_non_dividers.contains(t)))
+                                .then_some(eid)
                             }),
                     );
                 }
             }
         }
 
-        for &eid in &deleted_entries {
-            ops.push(self.make_op(OpKind::DeleteEntry { entry_id: eid }));
-            let _ = delete_local_file_id(&self.conn, eid);
+        // Record all entry_tags involving deleted tags so Undo restores them accurately.
+        for &(eid, tid) in &self.state.entry_tags {
+            if removed_tag_ids.contains(&tid) {
+                patch.record_entry_tag(&self.state, eid, tid, false);
+            }
         }
-        self.commit_ops(&ops)
+        for tid in removed_tag_ids {
+            patch.record_tag(&self.state, tid, None);
+        }
+        for eid in deleted_entries {
+            patch.record_entry(&self.state, eid, None);
+            for &(e, t) in &self.state.entry_tags {
+                if e == eid {
+                    patch.record_entry_tag(&self.state, e, t, false);
+                }
+            }
+            let old_fid = get_local_file_id_row(&self.conn, eid).ok().flatten();
+            if old_fid.is_some() {
+                patch.record_file_id(eid, old_fid, None);
+            }
+        }
+
+        let label = if current.is_divider {
+            if current.name.is_empty() {
+                "Delete divider".to_string()
+            } else {
+                format!("Delete divider '{}'", current.name)
+            }
+        } else {
+            format!("Delete tag '{}'", current.name)
+        };
+        self.commit_patch(patch, label)
     }
 
     pub fn merge_tags(&mut self, source: TagId, target: TagId) -> Result<()> {
@@ -736,10 +931,7 @@ impl Workspace {
             .state
             .tags
             .values()
-            .filter(|t| {
-                !t.deleted
-                    && self.state.effective_parent.get(&t.id).copied().flatten() == Some(source)
-            })
+            .filter(|t| self.state.effective_parent.get(&t.id).copied().flatten() == Some(source))
             .map(|t| t.id)
             .collect();
         let child_set: HashSet<TagId> = children.iter().copied().collect();
@@ -758,28 +950,51 @@ impl Workspace {
             .filter_map(|(&eid, tags)| tags.contains(&source).then_some(eid))
             .collect();
 
-        let mut ops = Vec::new();
+        let mut patch = DomainPatch::default();
         for cid in children {
-            ops.push(self.make_op(OpKind::MoveTag {
-                tag_id: cid,
-                new_parent_id: Some(target),
-            }));
+            let mut child = self.state.tags[&cid].clone();
+            child.parent_id = Some(target);
+            patch.record_tag(&self.state, cid, Some(child));
         }
         for eid in entries {
-            ops.push(self.make_op(OpKind::TagEntry {
-                entry_id: eid,
-                tag_id: target,
-            }));
-            ops.push(self.make_op(OpKind::UntagEntry {
-                entry_id: eid,
-                tag_id: source,
-            }));
+            // Canonical antichain: only add target if no descendant of target is already on eid
+            // (other than source itself, which is being removed).
+            let already_covered = self
+                .state
+                .active_entry_tags(eid)
+                .iter()
+                .any(|&et| {
+                    et != source
+                        && self
+                            .state
+                            .ancestors
+                            .get(&et)
+                            .is_some_and(|ancs| ancs.contains(&target))
+                });
+            if !already_covered {
+                if let Some(target_ancs) = self.state.ancestors.get(&target) {
+                    for &et in self.state.active_entry_tags(eid) {
+                        if et != target && et != source && target_ancs.contains(&et) {
+                            patch.record_entry_tag(&self.state, eid, et, false);
+                        }
+                    }
+                }
+                patch.record_entry_tag(&self.state, eid, target, true);
+            }
+            patch.record_entry_tag(&self.state, eid, source, false);
         }
-        ops.push(self.make_op(OpKind::DeleteTag {
-            tag_id: source,
-            mode: DeleteTagMode::PromoteChildren,
-        }));
-        self.commit_ops(&ops)
+        // Also clear any raw (non-explicit) entry_tags referencing source.
+        for &(eid, tid) in &self.state.entry_tags {
+            if tid == source {
+                patch.record_entry_tag(&self.state, eid, tid, false);
+            }
+        }
+        patch.record_tag(&self.state, source, None);
+
+        self.commit_patch(
+            patch,
+            format!("Merge tag '{}' into '{}'", src.name, tgt.name),
+        )
     }
 
     pub fn tag_counts(&self) -> &HashMap<TagId, TagCounts> {
@@ -795,7 +1010,7 @@ impl Workspace {
     // -------------------------------------------------------------------------
 
     pub fn entry_needs_fingerprint(&self, entry_id: EntryId) -> bool {
-        let Some(e) = self.state.entries.get(&entry_id).filter(|e| !e.deleted) else {
+        let Some(e) = self.state.entries.get(&entry_id) else {
             return false;
         };
         match e.kind {
@@ -810,33 +1025,7 @@ impl Workspace {
         }
     }
 
-    /// Tag an entry using Canonical Antichain semantics.
-    pub fn tag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
-        let tag = self.get_tag(tag_id)?;
-        if tag.is_divider {
-            return Err(TaggyError::CannotTagDivider(tag_id));
-        }
-        if !self
-            .state
-            .entries
-            .get(&entry_id)
-            .is_some_and(|e| !e.deleted)
-        {
-            return Err(TaggyError::EntryNotFound(entry_id));
-        }
-
-        // Check if entry already holds tag_id or any descendant (no-op to avoid downgrading).
-        let covered = self.state.active_entry_tags(entry_id).iter().any(|et| {
-            self.state
-                .ancestors
-                .get(et)
-                .is_some_and(|ancs| ancs.contains(&tag_id))
-        });
-        if covered {
-            return Ok(());
-        }
-
-        let mut ops = Vec::new();
+    fn record_antichain_tag_add(&self, patch: &mut DomainPatch, entry_id: EntryId, tag_id: TagId) {
         if let Some(ancs) = self.state.ancestors.get(&tag_id) {
             let to_remove: Vec<TagId> = self
                 .state
@@ -846,35 +1035,51 @@ impl Workspace {
                 .filter(|et| *et != tag_id && ancs.contains(et))
                 .collect();
             for anc in to_remove {
-                ops.push(self.make_op(OpKind::UntagEntry {
-                    entry_id,
-                    tag_id: anc,
-                }));
+                patch.record_entry_tag(&self.state, entry_id, anc, false);
             }
         }
-        ops.push(self.make_op(OpKind::TagEntry { entry_id, tag_id }));
-        self.commit_ops(&ops)
+        patch.record_entry_tag(&self.state, entry_id, tag_id, true);
     }
 
-    /// Tag a path on disk directly, creating an entry in oplog only when tagged.
-    pub fn tag_path(&mut self, rel_path: &str, kind: EntryKind, tag_id: TagId) -> Result<EntryId> {
+    fn is_covered_by_tag(&self, entry_id: EntryId, tag_id: TagId) -> bool {
+        self.state.active_entry_tags(entry_id).iter().any(|et| {
+            self.state
+                .ancestors
+                .get(et)
+                .is_some_and(|ancs| ancs.contains(&tag_id))
+        })
+    }
+
+    /// Tag an entry using Canonical Antichain semantics.
+    pub fn tag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
         let tag = self.get_tag(tag_id)?;
         if tag.is_divider {
             return Err(TaggyError::CannotTagDivider(tag_id));
         }
-        let norm = normalize_rel_str(rel_path)?;
-        let abs = join_rel_path(&self.root, &norm);
+        let Some(entry) = self.state.entries.get(&entry_id) else {
+            return Err(TaggyError::EntryNotFound(entry_id));
+        };
+        if self.is_covered_by_tag(entry_id, tag_id) {
+            return Ok(());
+        }
+        let label = format!("Tag '{}' with '{}'", rel_name(&entry.rel_path), tag.name);
+        let mut patch = DomainPatch::default();
+        self.record_antichain_tag_add(&mut patch, entry_id, tag_id);
+        self.commit_patch(patch, label)
+    }
+
+    fn probe_new_entry(
+        &self,
+        norm: &str,
+        kind: EntryKind,
+    ) -> Result<(EntryState, Option<OsFileId>)> {
+        let abs = join_rel_path(&self.root, norm);
         if let Ok(meta) = std::fs::symlink_metadata(&abs)
             && meta.file_type().is_symlink()
         {
             return Err(TaggyError::InvalidPath(format!(
                 "symlinks are not supported: {norm}"
             )));
-        }
-
-        if let Some(&existing_id) = self.state.present_path_to_entry.get(&norm) {
-            self.tag_entry(existing_id, tag_id)?;
-            return Ok(existing_id);
         }
 
         const SYNC_FULL_HASH_MAX_BYTES: u64 = 1024 * 1024;
@@ -916,28 +1121,131 @@ impl Workspace {
         }
 
         let entry_id = EntryId::new_v7();
-        let ops = vec![
-            self.make_op(OpKind::UpsertEntry {
-                entry_id,
-                entry_kind: kind,
-                rel_path: norm,
+        Ok((
+            EntryState {
+                id: entry_id,
+                kind,
+                rel_path: norm.to_string(),
                 size,
                 mtime_ms,
                 quick_hash,
                 content_hash,
                 dir_sig,
-            }),
-            self.make_op(OpKind::TagEntry { entry_id, tag_id }),
-        ];
-        self.commit_ops(&ops)?;
-        if let Some(fid) = os_file_id {
-            let _ = set_local_file_id(&self.conn, entry_id, &fid, current_wall_ms() as i64);
+                status: EntryStatus::Present,
+            },
+            os_file_id,
+        ))
+    }
+
+    /// Tag a path on disk directly, creating an entry in SQLite only when tagged.
+    pub fn tag_path(&mut self, rel_path: &str, kind: EntryKind, tag_id: TagId) -> Result<EntryId> {
+        let tag = self.get_tag(tag_id)?;
+        if tag.is_divider {
+            return Err(TaggyError::CannotTagDivider(tag_id));
         }
+        let norm = normalize_rel_str(rel_path)?;
+        let abs = join_rel_path(&self.root, &norm);
+        if let Ok(meta) = std::fs::symlink_metadata(&abs)
+            && meta.file_type().is_symlink()
+        {
+            return Err(TaggyError::InvalidPath(format!(
+                "symlinks are not supported: {norm}"
+            )));
+        }
+
+        if let Some(&existing_id) = self.state.present_path_to_entry.get(&norm) {
+            self.tag_entry(existing_id, tag_id)?;
+            return Ok(existing_id);
+        }
+
+        let (entry, os_file_id) = self.probe_new_entry(&norm, kind)?;
+        let entry_id = entry.id;
+        let label = format!("Tag '{}' with '{}'", rel_name(&norm), tag.name);
+
+        let mut patch = DomainPatch::default();
+        patch.record_entry(&self.state, entry_id, Some(entry));
+        patch.record_entry_tag(&self.state, entry_id, tag_id, true);
+        if let Some(fid) = os_file_id {
+            patch.record_file_id(entry_id, None, Some((fid, current_wall_ms())));
+        }
+        self.commit_patch(patch, label)?;
         Ok(entry_id)
     }
 
+    /// Atomically tag multiple paths with `tag_id` in a single SQLite transaction
+    /// and a single Undo step.
+    pub fn tag_paths(
+        &mut self,
+        items: &[(&str, EntryKind)],
+        tag_id: TagId,
+    ) -> Result<Vec<EntryId>> {
+        let tag = self.get_tag(tag_id)?;
+        if tag.is_divider {
+            return Err(TaggyError::CannotTagDivider(tag_id));
+        }
+        let now_ms = current_wall_ms();
+        let mut patch = DomainPatch::default();
+        let mut result_ids = Vec::with_capacity(items.len());
+        let mut seen_new: HashMap<String, EntryId> = HashMap::new();
+        let mut last_name = String::new();
+
+        for &(rel_path, kind) in items {
+            let norm = normalize_rel_str(rel_path)?;
+            last_name = rel_name(&norm).to_string();
+
+            if let Some(&existing_id) = self.state.present_path_to_entry.get(&norm) {
+                if !self.is_covered_by_tag(existing_id, tag_id) {
+                    self.record_antichain_tag_add(&mut patch, existing_id, tag_id);
+                }
+                result_ids.push(existing_id);
+                continue;
+            }
+            if let Some(&new_id) = seen_new.get(&norm) {
+                result_ids.push(new_id);
+                continue;
+            }
+
+            let (entry, os_file_id) = self.probe_new_entry(&norm, kind)?;
+            let entry_id = entry.id;
+            seen_new.insert(norm, entry_id);
+            patch.record_entry(&self.state, entry_id, Some(entry));
+            patch.record_entry_tag(&self.state, entry_id, tag_id, true);
+            if let Some(fid) = os_file_id {
+                patch.record_file_id(entry_id, None, Some((fid, now_ms)));
+            }
+            result_ids.push(entry_id);
+        }
+
+        if !patch.is_empty() {
+            let count = patch
+                .entry_tags
+                .values()
+                .filter(|&(_, after)| *after)
+                .count();
+            let label = if count == 1 {
+                format!("Tag '{last_name}' with '{}'", tag.name)
+            } else {
+                format!("Tag {count} items with '{}'", tag.name)
+            };
+            self.commit_patch(patch, label)?;
+        }
+        Ok(result_ids)
+    }
+
     pub fn untag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
-        let mut ops = vec![self.make_op(OpKind::UntagEntry { entry_id, tag_id })];
+        let tag_name = self
+            .state
+            .resolved_names
+            .get(&tag_id)
+            .cloned()
+            .or_else(|| self.state.tags.get(&tag_id).map(|t| t.name.clone()))
+            .unwrap_or_else(|| "tag".to_string());
+        if !self.state.entry_tags.contains(&(entry_id, tag_id)) {
+            return Ok(());
+        }
+
+        let mut patch = DomainPatch::default();
+        patch.record_entry_tag(&self.state, entry_id, tag_id, false);
         let remaining = self
             .state
             .active_entry_tags(entry_id)
@@ -945,37 +1253,39 @@ impl Workspace {
             .filter(|&&t| t != tag_id)
             .count();
         if remaining == 0 {
-            ops.push(self.make_op(OpKind::DeleteEntry { entry_id }));
-            let _ = delete_local_file_id(&self.conn, entry_id);
+            patch.record_entry(&self.state, entry_id, None);
+            for &(e, t) in &self.state.entry_tags {
+                if e == entry_id {
+                    patch.record_entry_tag(&self.state, e, t, false);
+                }
+            }
+            let old_fid = get_local_file_id_row(&self.conn, entry_id).ok().flatten();
+            if old_fid.is_some() {
+                patch.record_file_id(entry_id, old_fid, None);
+            }
         }
-        self.commit_ops(&ops)
+        self.commit_patch(patch, format!("Untag '{tag_name}'"))
     }
 
     /// Replace an explicit child tag on an entry with its parent tag.
     /// If there is no parent tag and no other tags remain, deletes the entry.
     pub fn promote_entry_tag_to_parent(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
-        self.get_tag(tag_id)?;
+        let tag = self.get_tag(tag_id)?;
         let parent_id = self.state.effective_parent.get(&tag_id).copied().flatten();
-        let mut ops = vec![self.make_op(OpKind::UntagEntry { entry_id, tag_id })];
+        let mut patch = DomainPatch::default();
+        patch.record_entry_tag(&self.state, entry_id, tag_id, false);
 
         if let Some(pid) = parent_id {
-            let covered = self
-                .state
-                .active_entry_tags(entry_id)
-                .iter()
-                .any(|et| {
-                    *et != tag_id
-                        && self
-                            .state
-                            .ancestors
-                            .get(et)
-                            .is_some_and(|ancs| ancs.contains(&pid))
-                });
+            let covered = self.state.active_entry_tags(entry_id).iter().any(|et| {
+                *et != tag_id
+                    && self
+                        .state
+                        .ancestors
+                        .get(et)
+                        .is_some_and(|ancs| ancs.contains(&pid))
+            });
             if !covered {
-                ops.push(self.make_op(OpKind::TagEntry {
-                    entry_id,
-                    tag_id: pid,
-                }));
+                patch.record_entry_tag(&self.state, entry_id, pid, true);
             }
         } else {
             let remaining = self
@@ -985,11 +1295,23 @@ impl Workspace {
                 .filter(|&&t| t != tag_id)
                 .count();
             if remaining == 0 {
-                ops.push(self.make_op(OpKind::DeleteEntry { entry_id }));
-                let _ = delete_local_file_id(&self.conn, entry_id);
+                patch.record_entry(&self.state, entry_id, None);
+                for &(e, t) in &self.state.entry_tags {
+                    if e == entry_id {
+                        patch.record_entry_tag(&self.state, e, t, false);
+                    }
+                }
+                let old_fid = get_local_file_id_row(&self.conn, entry_id).ok().flatten();
+                if old_fid.is_some() {
+                    patch.record_file_id(entry_id, old_fid, None);
+                }
             }
         }
-        self.commit_ops(&ops)
+        let label = match parent_id.and_then(|pid| self.state.resolved_names.get(&pid)) {
+            Some(pname) => format!("Promote '{}' to '{pname}'", tag.name),
+            None => format!("Remove tag '{}'", tag.name),
+        };
+        self.commit_patch(patch, label)
     }
 
     pub fn entry_explicit_tags(&self, entry_id: EntryId) -> Vec<TagId> {
@@ -1028,9 +1350,6 @@ impl Workspace {
 
         let mut managed_here: HashMap<String, BrowseItem> = HashMap::new();
         for e in self.state.entries.values() {
-            if e.deleted {
-                continue;
-            }
             if rel_parent(&e.rel_path) == norm_dir.as_deref() {
                 let status = self
                     .state
@@ -1213,11 +1532,14 @@ impl Workspace {
         if to_update.is_empty() {
             return Ok(());
         }
-        let ops: Vec<Op> = to_update
-            .into_iter()
-            .map(|(entry_id, rel_path)| self.make_op(OpKind::MoveEntry { entry_id, rel_path }))
-            .collect();
-        self.commit_ops(&ops)
+        let mut patch = DomainPatch::default();
+        for (eid, rel_path) in to_update {
+            let mut updated = self.state.entries[&eid].clone();
+            updated.rel_path = rel_path;
+            updated.status = EntryStatus::Present;
+            patch.record_entry(&self.state, eid, Some(updated));
+        }
+        self.commit_system_patch(patch)
     }
 
     /// Return deduplicated parent AND ancestor directories (up to workspace root) for all
@@ -1291,6 +1613,7 @@ pub fn sort_browse_items(items: &mut [BrowseItem], sort: SortOrder) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_fs::{legacy_index_db_path, legacy_oplog_dir, local_dir};
     use tempfile::tempdir;
 
     #[test]
@@ -1323,7 +1646,6 @@ mod tests {
         let e = ws.tag_path("a.wav", EntryKind::File, foo).unwrap();
         assert_eq!(ws.entry_explicit_tags(e), vec![foo]);
 
-        // Tag foo/bar -> replaces foo with foo/bar
         ws.tag_entry(e, bar).unwrap();
         assert_eq!(ws.entry_explicit_tags(e), vec![bar]);
         assert!(ws.entry_effective_tags(e).contains(&foo));
@@ -1333,20 +1655,17 @@ mod tests {
         ws.tag_entry(e, foo).unwrap();
         assert_eq!(ws.entry_explicit_tags(e), vec![bar]);
 
-        // Counts: foo has subtree=1, direct=0; bar has subtree=1, direct=1
         assert_eq!(ws.tag_counts()[&foo], TagCounts { subtree: 1, direct: 0 });
         assert_eq!(ws.tag_counts()[&bar], TagCounts { subtree: 1, direct: 1 });
 
-        // Promote back to parent -> [foo]
         ws.promote_entry_tag_to_parent(e, bar).unwrap();
         assert_eq!(ws.entry_explicit_tags(e), vec![foo]);
         assert_eq!(ws.tag_counts()[&foo], TagCounts { subtree: 1, direct: 1 });
         assert_eq!(ws.tag_counts()[&bar], TagCounts { subtree: 0, direct: 0 });
 
-        // Promoting root tag when it's the last tag removes entry (no zombie!)
         ws.promote_entry_tag_to_parent(e, foo).unwrap();
         assert!(ws.state().present_path_to_entry.is_empty());
-        assert!(ws.state().entries.values().all(|en| en.deleted));
+        assert!(ws.state().entries.is_empty());
     }
 
     #[test]
@@ -1364,7 +1683,6 @@ mod tests {
         ws.tag_entry(e, b).unwrap();
         assert_eq!(ws.entry_explicit_tags(e).len(), 2);
 
-        // Moving b under a must drop explicit a from e
         ws.move_tag(b, Some(a)).unwrap();
         assert_eq!(ws.entry_explicit_tags(e), vec![b]);
         assert_eq!(ws.tag_full_path(b).unwrap(), "a/b");
@@ -1376,7 +1694,6 @@ mod tests {
         std::fs::write(dir.path().join("track.wav"), b"audio").unwrap();
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
 
-        // Unnamed and duplicate-named dividers are both valid.
         let d1 = ws.create_divider(None, "").unwrap();
         let d2 = ws.create_divider(None, "   ").unwrap();
         let d3 = ws.create_divider(None, "Misc").unwrap();
@@ -1386,13 +1703,11 @@ mod tests {
         assert_eq!(ws.get_tag(d3).unwrap().name, "Misc");
         assert_eq!(ws.get_tag(d4).unwrap().name, "Misc");
 
-        // Divider can be renamed to a label and cleared back to unnamed.
         ws.rename_tag(d1, "Mood").unwrap();
         assert_eq!(ws.get_tag(d1).unwrap().name, "Mood");
         ws.rename_tag(d1, "").unwrap();
         assert_eq!(ws.get_tag(d1).unwrap().name, "");
 
-        // Cannot tag entry with a divider or nest tags/dividers under a divider.
         assert!(matches!(
             ws.tag_path("track.wav", EntryKind::File, d3),
             Err(TaggyError::CannotTagDivider(_))
@@ -1414,7 +1729,6 @@ mod tests {
         ));
         let eid = ws.tag_path("track.wav", EntryKind::File, warm).unwrap();
 
-        // Reorder and nudge dividers among sibling tags.
         let d_child = ws.create_divider(Some(music), "Vibe").unwrap();
         ws.reorder_tag(d_child, Some(music), Some(warm), None)
             .unwrap();
@@ -1435,7 +1749,6 @@ mod tests {
             vec![(false, "warm".into()), (true, "Vibe".into())]
         );
 
-        // Deleting parent tag with PromoteChildren preserves child dividers at root.
         ws.delete_tag(music, DeleteTagMode::PromoteChildren)
             .unwrap();
         assert!(ws.get_tag(d_child).unwrap().is_divider);
@@ -1443,7 +1756,6 @@ mod tests {
         assert_eq!(ws.get_tag(warm).unwrap().parent_id, None);
         assert_eq!(ws.entry_explicit_tags(eid), vec![warm]);
 
-        // Deleting a divider never deletes any tags or entry associations.
         ws.delete_tag(d_child, DeleteTagMode::PromoteChildren)
             .unwrap();
         assert!(ws.get_tag(d_child).is_err());
@@ -1473,19 +1785,315 @@ mod tests {
     }
 
     #[test]
-    fn delete_local_db_rebuilds_fully_from_oplog() {
+    fn sqlite_wal_persists_across_reopen() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("a.wav"), b"audio").unwrap();
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
         let div = ws.create_divider(None, "Mood").unwrap();
-        let warm = ws.create_tag(None, "warm", None).unwrap();
+        let warm = ws.create_tag(None, "warm", Some("#ff8800".into())).unwrap();
         let eid = ws.tag_path("a.wav", EntryKind::File, warm).unwrap();
+        ws.upsert_media_meta(&[(
+            "a.wav".into(),
+            MediaMeta {
+                size: 5,
+                mtime_ms: 123,
+                width: Some(100),
+                height: Some(200),
+                duration_ms: Some(4567),
+            },
+        )])
+        .unwrap();
         drop(ws);
 
-        std::fs::remove_file(index_db_path(dir.path())).unwrap();
         let ws2 = Workspace::open(dir.path()).unwrap();
         assert!(ws2.get_tag(div).unwrap().is_divider);
         assert_eq!(ws2.get_tag(div).unwrap().name, "Mood");
+        assert_eq!(ws2.get_tag(warm).unwrap().color.as_deref(), Some("#ff8800"));
         assert_eq!(ws2.entry_explicit_tags(eid), vec![warm]);
+        assert_eq!(
+            ws2.get_media_meta("a.wav").unwrap(),
+            Some(MediaMeta {
+                size: 5,
+                mtime_ms: 123,
+                width: Some(100),
+                height: Some(200),
+                duration_ms: Some(4567),
+            })
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_oplog_and_local_index_sqlite_once() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("track.wav"), b"legacy-audio").unwrap();
+
+        // Construct a legacy workspace layout without taggy.sqlite.
+        std::fs::create_dir_all(legacy_oplog_dir(root)).unwrap();
+        std::fs::create_dir_all(local_dir(root)).unwrap();
+        WorkspaceConfig::default()
+            .save(&crate::workspace_fs::config_path(root))
+            .unwrap();
+
+        let t_music = TagId::new_v7();
+        let t_div = TagId::new_v7();
+        let t_old = TagId::new_v7();
+        let e_id = EntryId::new_v7();
+        let oplog_lines = [
+            serde_json::json!({
+                "hlc": "0000000000000100-00000000-dev-a",
+                "op_id": "op-1",
+                "kind": "create_tag",
+                "tag_id": t_music,
+                "parent_id": null,
+                "name": "music",
+                "color": "#336699",
+                "sort_order": 1000
+            }),
+            serde_json::json!({
+                "hlc": "0000000000000101-00000000-dev-a",
+                "op_id": "op-2",
+                "kind": "create_tag",
+                "tag_id": t_div,
+                "parent_id": null,
+                "is_divider": true,
+                "name": "Group",
+                "sort_order": 2000
+            }),
+            serde_json::json!({
+                "hlc": "0000000000000102-00000000-dev-a",
+                "op_id": "op-3",
+                "kind": "create_tag",
+                "tag_id": t_old,
+                "parent_id": null,
+                "name": "deleted_tag",
+                "sort_order": 3000
+            }),
+            serde_json::json!({
+                "hlc": "0000000000000103-00000000-dev-a",
+                "op_id": "op-4",
+                "kind": "delete_tag",
+                "tag_id": t_old,
+                "mode": "promote_children"
+            }),
+            serde_json::json!({
+                "hlc": "0000000000000104-00000000-dev-a",
+                "op_id": "op-5",
+                "kind": "upsert_entry",
+                "entry_id": e_id,
+                "entry_kind": "file",
+                "rel_path": "track.wav",
+                "size": 12,
+                "mtime_ms": 999,
+                "quick_hash": "legacy-qh",
+                "content_hash": "legacy-ch"
+            }),
+            serde_json::json!({
+                "hlc": "0000000000000105-00000000-dev-a",
+                "op_id": "op-6",
+                "kind": "tag_entry",
+                "entry_id": e_id,
+                "tag_id": t_music
+            }),
+        ];
+        let mut content = oplog_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        content.push_str("\n{truncated garbage line");
+        std::fs::write(legacy_oplog_dir(root).join("dev-a.jsonl"), content).unwrap();
+
+        // Create legacy .taggy/local/index.sqlite with local_file_ids + local_media_meta.
+        let legacy_conn = Connection::open(legacy_index_db_path(root)).unwrap();
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE local_file_ids (entry_id TEXT PRIMARY KEY, volume_id TEXT NOT NULL, file_id TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE local_media_meta (rel_path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL, width INTEGER, height INTEGER);",
+            )
+            .unwrap();
+        legacy_conn
+            .execute(
+                "INSERT INTO local_file_ids VALUES (?1, 'vol:1', 'hr:42', 777)",
+                rusqlite::params![e_id.to_string()],
+            )
+            .unwrap();
+        legacy_conn
+            .execute(
+                "INSERT INTO local_media_meta VALUES ('photo.png', 2048, 555, 800, 600)",
+                [],
+            )
+            .unwrap();
+        drop(legacy_conn);
+
+        assert!(!db_path(root).exists());
+        let mut ws = Workspace::open(root).unwrap();
+        assert!(db_path(root).is_file());
+        assert_eq!(ws.resolve_tag_path("music").unwrap(), Some(t_music));
+        assert!(ws.get_tag(t_div).unwrap().is_divider);
+        assert!(ws.get_tag(t_old).is_err());
+        assert_eq!(ws.entry_explicit_tags(e_id), vec![t_music]);
+        assert_eq!(
+            ws.state().entries[&e_id].quick_hash.as_deref(),
+            Some("legacy-qh")
+        );
+        assert_eq!(
+            ws.get_media_meta("photo.png").unwrap(),
+            Some(MediaMeta {
+                size: 2048,
+                mtime_ms: 555,
+                width: Some(800),
+                height: Some(600),
+                duration_ms: None,
+            })
+        );
+        assert_eq!(
+            crate::db::load_local_file_ids(ws.conn())
+                .unwrap()
+                .get(&e_id),
+            Some(&OsFileId {
+                volume_id: "vol:1".into(),
+                file_id: "hr:42".into(),
+            })
+        );
+
+        // Mutations after migration persist in taggy.sqlite and are NOT overwritten by old oplog.
+        ws.rename_tag(t_music, "audio").unwrap();
+        drop(ws);
+
+        let ws2 = Workspace::open(root).unwrap();
+        assert_eq!(ws2.resolve_tag_path("audio").unwrap(), Some(t_music));
+        assert_eq!(ws2.resolve_tag_path("music").unwrap(), None);
+    }
+
+    #[test]
+    fn undo_redo_covers_all_tag_and_tagging_mutations() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.wav"), b"aaa").unwrap();
+        std::fs::write(root.join("b.wav"), b"bbb").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        assert!(!ws.can_undo());
+        assert!(!ws.can_redo());
+
+        // create_tag & create_divider
+        let root_tag = ws.create_tag(None, "drums", None).unwrap();
+        let child_tag = ws.create_tag(Some(root_tag), "kick", None).unwrap();
+        let div = ws.create_divider(None, "Section").unwrap();
+        assert!(ws.can_undo());
+
+        // rename, recolor, reorder, move
+        ws.rename_tag(child_tag, "bd").unwrap();
+        ws.recolor_tag(child_tag, Some("#ff0000".into())).unwrap();
+        ws.reorder_tag(div, None, Some(root_tag), None).unwrap();
+        ws.move_tag(child_tag, None).unwrap();
+
+        // tag_path & tag_paths (batch = single undo step)
+        let e1 = ws.tag_path("a.wav", EntryKind::File, root_tag).unwrap();
+        let ids = ws
+            .tag_paths(&[("a.wav", EntryKind::File), ("b.wav", EntryKind::File)], child_tag)
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        let e2 = ids[1];
+
+        // undo batch tag_paths restores both entries atomically
+        assert!(ws.undo().unwrap().unwrap().contains("Tag 2 items"));
+        assert_eq!(ws.entry_explicit_tags(e1), vec![root_tag]);
+        assert!(!ws.state().entries.contains_key(&e2));
+
+        // redo batch tag_paths restores both
+        assert!(ws.redo().unwrap().unwrap().contains("Tag 2 items"));
+        assert_eq!(ws.entry_explicit_tags(e1), vec![child_tag, root_tag]);
+        assert_eq!(ws.entry_explicit_tags(e2), vec![child_tag]);
+
+        // untag_entry (removes last tag -> deletes entry; undo restores entry + tag)
+        ws.untag_entry(e2, child_tag).unwrap();
+        assert!(!ws.state().entries.contains_key(&e2));
+        ws.undo().unwrap();
+        assert_eq!(ws.entry_explicit_tags(e2), vec![child_tag]);
+
+        // move child back under root_tag to test promote_entry_tag_to_parent
+        ws.move_tag(child_tag, Some(root_tag)).unwrap();
+        assert_eq!(ws.entry_explicit_tags(e1), vec![child_tag]);
+        ws.promote_entry_tag_to_parent(e1, child_tag).unwrap();
+        assert_eq!(ws.entry_explicit_tags(e1), vec![root_tag]);
+        ws.undo().unwrap();
+        assert_eq!(ws.entry_explicit_tags(e1), vec![child_tag]);
+
+        // merge_tags & undo/redo
+        let other = ws.create_tag(None, "perc", None).unwrap();
+        ws.merge_tags(child_tag, other).unwrap();
+        assert!(ws.get_tag(child_tag).is_err());
+        assert_eq!(ws.entry_explicit_tags(e1), vec![other]);
+        ws.undo().unwrap();
+        assert!(ws.get_tag(child_tag).is_ok());
+        assert_eq!(ws.entry_explicit_tags(e1), vec![child_tag]);
+        ws.redo().unwrap();
+        assert!(ws.get_tag(child_tag).is_err());
+
+        // delete_tag (Cascade) & undo
+        ws.delete_tag(other, DeleteTagMode::Cascade).unwrap();
+        assert!(ws.get_tag(other).is_err());
+        assert!(!ws.state().entries.contains_key(&e1));
+        ws.undo().unwrap();
+        assert!(ws.get_tag(other).is_ok());
+        assert_eq!(ws.entry_explicit_tags(e1), vec![other]);
+
+        // purge_missing & undo
+        std::fs::remove_file(root.join("a.wav")).unwrap();
+        let vr = ws.reconcile().unwrap();
+        assert_eq!(vr.marked_missing, 1);
+        // reconcile MUST NOT clear redo or push onto undo stack
+        assert!(ws.undo_label().unwrap().contains("Merge tag"));
+        assert!(ws.redo_label().unwrap().contains("Delete tag"));
+        ws.purge_missing(e1).unwrap();
+        assert_eq!(ws.missing_count(), 0);
+        ws.undo().unwrap();
+        assert_eq!(ws.missing_count(), 1);
+        assert_eq!(ws.entry_explicit_tags(e1), vec![other]);
+
+        // Verify SQLite matches in-memory state after reopening.
+        drop(ws);
+        let ws2 = Workspace::open(root).unwrap();
+        assert_eq!(ws2.missing_count(), 1);
+        assert_eq!(ws2.entry_explicit_tags(e1), vec![other]);
+    }
+
+    #[test]
+    fn undo_after_external_rename_preserves_reconciled_path() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("orig.wav"), b"hello").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let t1 = ws.create_tag(None, "alpha", None).unwrap();
+        let t2 = ws.create_tag(None, "beta", None).unwrap();
+        let eid = ws.tag_path("orig.wav", EntryKind::File, t1).unwrap();
+        ws.tag_entry(eid, t2).unwrap();
+
+        std::fs::rename(root.join("orig.wav"), root.join("moved.wav")).unwrap();
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 1);
+        assert_eq!(ws.state().entries[&eid].rel_path, "moved.wav");
+
+        // Undoing tag_entry for t2 must remove t2 WITHOUT reverting rel_path back to orig.wav.
+        ws.undo().unwrap();
+        assert_eq!(ws.entry_explicit_tags(eid), vec![t1]);
+        assert_eq!(ws.state().entries[&eid].rel_path, "moved.wav");
+    }
+
+    #[test]
+    fn undo_stack_is_bounded_to_max_steps() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        for i in 0..(MAX_UNDO_STEPS + 15) {
+            ws.create_tag(None, &format!("t{i}"), None).unwrap();
+        }
+        let mut count = 0;
+        while ws.undo().unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, MAX_UNDO_STEPS);
     }
 }

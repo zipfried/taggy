@@ -1,18 +1,53 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::domain::{DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState};
 use crate::error::Result;
-use crate::hlc::Hlc;
-use crate::id::EntryId;
+use crate::id::{EntryId, TagId};
 use crate::os_id::OsFileId;
 use crate::workspace::{MediaDimsCache, MediaDimsRow};
 
-const LOCAL_DB_VERSION: i32 = 2;
+pub const DB_VERSION: i32 = 3;
 
-const LOCAL_SCHEMA_SQL: &str = r#"
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS tags (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    parent_id  TEXT,
+    color      TEXT,
+    is_divider INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tags_parent ON tags(parent_id);
+
+CREATE TABLE IF NOT EXISTS entries (
+    id           TEXT PRIMARY KEY,
+    rel_path     TEXT NOT NULL UNIQUE,
+    kind         TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    size         INTEGER,
+    mtime_ms     INTEGER,
+    quick_hash   TEXT,
+    content_hash TEXT,
+    dir_sig_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_entries_status ON entries(status);
+CREATE INDEX IF NOT EXISTS idx_entries_quick_hash ON entries(quick_hash);
+CREATE INDEX IF NOT EXISTS idx_entries_content_hash ON entries(content_hash);
+
+CREATE TABLE IF NOT EXISTS entry_tags (
+    entry_id TEXT NOT NULL,
+    tag_id   TEXT NOT NULL,
+    PRIMARY KEY (entry_id, tag_id),
+    FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE,
+    FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag_id);
+
 CREATE TABLE IF NOT EXISTS local_file_ids (
     entry_id   TEXT PRIMARY KEY,
     volume_id  TEXT NOT NULL,
@@ -22,17 +57,12 @@ CREATE TABLE IF NOT EXISTS local_file_ids (
 );
 
 CREATE TABLE IF NOT EXISTS local_media_meta (
-    rel_path TEXT PRIMARY KEY,
-    size     INTEGER NOT NULL,
-    mtime_ms INTEGER NOT NULL,
-    width    INTEGER,
-    height   INTEGER
-);
-
-CREATE TABLE IF NOT EXISTS sync_cursors (
-    device_id   TEXT PRIMARY KEY,
-    byte_offset INTEGER NOT NULL DEFAULT 0,
-    last_hlc    TEXT NOT NULL DEFAULT ''
+    rel_path    TEXT PRIMARY KEY,
+    size        INTEGER NOT NULL,
+    mtime_ms    INTEGER NOT NULL,
+    width       INTEGER,
+    height      INTEGER,
+    duration_ms INTEGER
 );
 "#;
 
@@ -50,6 +80,25 @@ DROP TABLE IF EXISTS sync_cursors;
 PRAGMA foreign_keys = ON;
 "#;
 
+/// Unified local media metadata cache row for both images (dimensions) and videos (dimensions + duration).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaMeta {
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+}
+
+pub type MediaMetaCache = HashMap<String, MediaMeta>;
+
+pub(crate) fn current_wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
 pub fn open_db(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     init_connection(&conn)?;
@@ -66,18 +115,362 @@ pub fn open_in_memory() -> Result<Connection> {
 fn init_connection(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;",
     )?;
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != LOCAL_DB_VERSION {
+    if version != DB_VERSION {
         conn.execute_batch(DROP_ALL_TABLES_SQL)?;
-        conn.execute_batch(LOCAL_SCHEMA_SQL)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {LOCAL_DB_VERSION};"))?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {DB_VERSION};"))?;
     } else {
-        conn.execute_batch(LOCAL_SCHEMA_SQL)?;
+        conn.execute_batch(SCHEMA_SQL)?;
     }
     Ok(())
 }
+
+// -------------------------------------------------------------------------
+// Domain State Persistence (tags, entries, entry_tags)
+// -------------------------------------------------------------------------
+
+pub fn is_domain_empty(conn: &Connection) -> Result<bool> {
+    let tag_count: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))?;
+    if tag_count > 0 {
+        return Ok(false);
+    }
+    let entry_count: i64 = conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?;
+    if entry_count > 0 {
+        return Ok(false);
+    }
+    let link_count: i64 = conn.query_row("SELECT COUNT(*) FROM entry_tags", [], |r| r.get(0))?;
+    Ok(link_count == 0)
+}
+
+pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
+    let mut tags: HashMap<TagId, TagState> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, parent_id, color, is_divider, sort_order FROM tags",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (id_s, name, parent_s, color, is_divider, sort_order) = row?;
+            let Ok(id) = TagId::from_str(&id_s) else {
+                continue;
+            };
+            let parent_id = parent_s.and_then(|s| TagId::from_str(&s).ok());
+            tags.insert(
+                id,
+                TagState {
+                    id,
+                    parent_id,
+                    is_divider: is_divider != 0,
+                    name,
+                    color,
+                    sort_order,
+                },
+            );
+        }
+    }
+
+    let mut entries: HashMap<EntryId, EntryState> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, rel_path, kind, status, size, mtime_ms, quick_hash, content_hash, dir_sig_json
+             FROM entries",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (id_s, rel_path, kind_s, status_s, size, mtime_ms, quick_hash, content_hash, dir_sig) =
+                row?;
+            let Ok(id) = EntryId::from_str(&id_s) else {
+                continue;
+            };
+            entries.insert(
+                id,
+                EntryState {
+                    id,
+                    kind: EntryKind::parse(&kind_s),
+                    rel_path,
+                    size: size.map(|v| v.max(0) as u64),
+                    mtime_ms,
+                    quick_hash,
+                    content_hash,
+                    dir_sig,
+                    status: EntryStatus::parse(&status_s),
+                },
+            );
+        }
+    }
+
+    let mut entry_tags: HashSet<(EntryId, TagId)> = HashSet::new();
+    {
+        let mut stmt = conn.prepare("SELECT entry_id, tag_id FROM entry_tags")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (es, ts) = row?;
+            if let (Ok(eid), Ok(tid)) = (EntryId::from_str(&es), TagId::from_str(&ts))
+                && entries.contains_key(&eid)
+                && tags.contains_key(&tid)
+            {
+                entry_tags.insert((eid, tid));
+            }
+        }
+    }
+
+    let mut state = DomainState {
+        tags,
+        entries,
+        entry_tags,
+        ..Default::default()
+    };
+    state.finalize();
+    Ok(state)
+}
+
+pub fn replace_domain_state(conn: &mut Connection, state: &DomainState) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "DELETE FROM entry_tags;
+         DELETE FROM entries;
+         DELETE FROM tags;",
+    )?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO tags (id, name, parent_id, color, is_divider, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for t in state.tags.values() {
+            stmt.execute(params![
+                t.id.to_string(),
+                t.name,
+                t.parent_id.map(|p| p.to_string()),
+                t.color,
+                i64::from(t.is_divider),
+                t.sort_order,
+            ])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO entries (id, rel_path, kind, status, size, mtime_ms, quick_hash, content_hash, dir_sig_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for e in state.entries.values() {
+            stmt.execute(params![
+                e.id.to_string(),
+                e.rel_path,
+                e.kind.as_str(),
+                e.status.as_str(),
+                e.size.map(|s| s as i64),
+                e.mtime_ms,
+                e.quick_hash,
+                e.content_hash,
+                e.dir_sig,
+            ])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
+        )?;
+        for &(eid, tid) in &state.entry_tags {
+            if state.entries.contains_key(&eid) && state.tags.contains_key(&tid) {
+                stmt.execute(params![eid.to_string(), tid.to_string()])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Atomically persist a `DomainPatch` (`forward = true` applies after-state; `false` restores before-state)
+/// in a single SQLite transaction. Preserves `entry_tags` on entry updates and avoids `UNIQUE(rel_path)`
+/// collisions during swaps/renames.
+pub fn apply_domain_patch(
+    conn: &mut Connection,
+    patch: &DomainPatch,
+    forward: bool,
+) -> Result<()> {
+    if patch.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+
+    // 1. Remove deselected entry_tags first.
+    {
+        let mut stmt =
+            tx.prepare_cached("DELETE FROM entry_tags WHERE entry_id = ?1 AND tag_id = ?2")?;
+        for (&(eid, tid), &(before, after)) in &patch.entry_tags {
+            let target = if forward { after } else { before };
+            if !target {
+                stmt.execute(params![eid.to_string(), tid.to_string()])?;
+            }
+        }
+    }
+
+    // 2. Delete removed tags (ON DELETE CASCADE removes any lingering entry_tags).
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM tags WHERE id = ?1")?;
+        for (&id, (before, after)) in &patch.tags {
+            let target = if forward { after } else { before };
+            if target.is_none() {
+                stmt.execute(params![id.to_string()])?;
+            }
+        }
+    }
+
+    // 3. Delete removed entries (ON DELETE CASCADE removes any lingering entry_tags).
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
+        for (&id, (before, after)) in &patch.entries {
+            let target = if forward { after } else { before };
+            if target.is_none() {
+                stmt.execute(params![id.to_string()])?;
+            }
+        }
+    }
+
+    // 4. Upsert active tags.
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO tags (id, name, parent_id, color, is_divider, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 parent_id = excluded.parent_id,
+                 color = excluded.color,
+                 is_divider = excluded.is_divider,
+                 sort_order = excluded.sort_order",
+        )?;
+        for (before, after) in patch.tags.values() {
+            let target = if forward { after } else { before };
+            if let Some(t) = target {
+                stmt.execute(params![
+                    t.id.to_string(),
+                    t.name,
+                    t.parent_id.map(|p| p.to_string()),
+                    t.color,
+                    i64::from(t.is_divider),
+                    t.sort_order,
+                ])?;
+            }
+        }
+    }
+
+    // 5. Clear rel_path with a unique sentinel on existing entries being updated to prevent
+    //    UNIQUE(rel_path) collisions during swaps or case-only renames without cascading entry_tags.
+    {
+        let mut stmt_tmp = tx.prepare_cached("UPDATE entries SET rel_path = ?1 WHERE id = ?2")?;
+        for (&id, (before, after)) in &patch.entries {
+            let target = if forward { after } else { before };
+            if target.is_some() {
+                let id_s = id.to_string();
+                stmt_tmp.execute(params![format!("__taggy_tmp__:{id_s}"), id_s])?;
+            }
+        }
+    }
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO entries (id, rel_path, kind, status, size, mtime_ms, quick_hash, content_hash, dir_sig_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                 rel_path = excluded.rel_path,
+                 kind = excluded.kind,
+                 status = excluded.status,
+                 size = excluded.size,
+                 mtime_ms = excluded.mtime_ms,
+                 quick_hash = excluded.quick_hash,
+                 content_hash = excluded.content_hash,
+                 dir_sig_json = excluded.dir_sig_json",
+        )?;
+        for (before, after) in patch.entries.values() {
+            let target = if forward { after } else { before };
+            if let Some(e) = target {
+                stmt.execute(params![
+                    e.id.to_string(),
+                    e.rel_path,
+                    e.kind.as_str(),
+                    e.status.as_str(),
+                    e.size.map(|s| s as i64),
+                    e.mtime_ms,
+                    e.quick_hash,
+                    e.content_hash,
+                    e.dir_sig,
+                ])?;
+            }
+        }
+    }
+
+    // 6. Insert newly active entry_tags.
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
+        )?;
+        for (&(eid, tid), &(before, after)) in &patch.entry_tags {
+            let target = if forward { after } else { before };
+            if target {
+                stmt.execute(params![eid.to_string(), tid.to_string()])?;
+            }
+        }
+    }
+
+    // 7. Apply local_file_ids patch atomically.
+    if !patch.file_ids.is_empty() {
+        let mut del_by_entry =
+            tx.prepare_cached("DELETE FROM local_file_ids WHERE entry_id = ?1")?;
+        let mut del_conflict = tx.prepare_cached(
+            "DELETE FROM local_file_ids WHERE (volume_id = ?1 AND file_id = ?2) OR entry_id = ?3",
+        )?;
+        let mut ins = tx.prepare_cached(
+            "INSERT INTO local_file_ids (entry_id, volume_id, file_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (&eid, (before, after)) in &patch.file_ids {
+            let target = if forward { after } else { before };
+            let es = eid.to_string();
+            match target {
+                None => {
+                    del_by_entry.execute(params![es])?;
+                }
+                Some((fid, updated_at)) => {
+                    del_conflict.execute(params![fid.volume_id, fid.file_id, es])?;
+                    ins.execute(params![es, fid.volume_id, fid.file_id, *updated_at])?;
+                }
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+// -------------------------------------------------------------------------
+// Local OS File ID Cache
+// -------------------------------------------------------------------------
 
 pub fn load_local_file_ids(conn: &Connection) -> Result<HashMap<EntryId, OsFileId>> {
     let mut map = HashMap::new();
@@ -96,6 +489,26 @@ pub fn load_local_file_ids(conn: &Connection) -> Result<HashMap<EntryId, OsFileI
         }
     }
     Ok(map)
+}
+
+pub fn get_local_file_id_row(
+    conn: &Connection,
+    entry_id: EntryId,
+) -> Result<Option<(OsFileId, i64)>> {
+    let row = conn
+        .query_row(
+            "SELECT volume_id, file_id, updated_at FROM local_file_ids WHERE entry_id = ?1",
+            params![entry_id.to_string()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(row.map(|(volume_id, file_id, updated_at)| (OsFileId { volume_id, file_id }, updated_at)))
 }
 
 pub fn set_local_file_id(
@@ -122,6 +535,88 @@ pub fn delete_local_file_id(conn: &Connection, entry_id: EntryId) -> Result<()> 
         "DELETE FROM local_file_ids WHERE entry_id = ?1",
         params![entry_id.to_string()],
     )?;
+    Ok(())
+}
+
+// -------------------------------------------------------------------------
+// Unified Local Media Metadata Cache (images + videos)
+// -------------------------------------------------------------------------
+
+fn row_to_media_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, MediaMeta)> {
+    let rel: String = r.get(0)?;
+    let sz: i64 = r.get(1)?;
+    let mt: i64 = r.get(2)?;
+    let w: Option<i64> = r.get(3)?;
+    let h: Option<i64> = r.get(4)?;
+    let dur: Option<i64> = r.get(5)?;
+    let width = w.filter(|&v| v > 0).map(|v| v as u32);
+    let height = h.filter(|&v| v > 0).map(|v| v as u32);
+    let duration_ms = dur.filter(|&v| v >= 0).map(|v| v as u64);
+    Ok((
+        rel,
+        MediaMeta {
+            size: sz.max(0) as u64,
+            mtime_ms: mt,
+            width,
+            height,
+            duration_ms,
+        },
+    ))
+}
+
+pub fn load_media_meta_cache(conn: &Connection) -> Result<MediaMetaCache> {
+    let mut map = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT rel_path, size, mtime_ms, width, height, duration_ms FROM local_media_meta",
+    )?;
+    let rows = stmt.query_map([], row_to_media_meta)?;
+    for row in rows {
+        let (rel, meta) = row?;
+        map.insert(rel, meta);
+    }
+    Ok(map)
+}
+
+pub fn get_media_meta(conn: &Connection, rel_path: &str) -> Result<Option<MediaMeta>> {
+    let row = conn
+        .query_row(
+            "SELECT rel_path, size, mtime_ms, width, height, duration_ms
+             FROM local_media_meta WHERE rel_path = ?1",
+            params![rel_path],
+            row_to_media_meta,
+        )
+        .optional()?;
+    Ok(row.map(|(_, m)| m))
+}
+
+pub fn upsert_media_meta(conn: &mut Connection, rows: &[(String, MediaMeta)]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO local_media_meta (rel_path, size, mtime_ms, width, height, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(rel_path) DO UPDATE SET
+                 size = excluded.size,
+                 mtime_ms = excluded.mtime_ms,
+                 width = excluded.width,
+                 height = excluded.height,
+                 duration_ms = excluded.duration_ms",
+        )?;
+        for (rel, m) in rows {
+            stmt.execute(params![
+                rel,
+                m.size as i64,
+                m.mtime_ms,
+                m.width.map(|v| v as i64),
+                m.height.map(|v| v as i64),
+                m.duration_ms.map(|v| v as i64),
+            ])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -155,13 +650,19 @@ pub fn upsert_media_dims(conn: &mut Connection, rows: &[MediaDimsRow]) -> Result
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO local_media_meta (rel_path, size, mtime_ms, width, height)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO local_media_meta (rel_path, size, mtime_ms, width, height, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)
              ON CONFLICT(rel_path) DO UPDATE SET
                  size = excluded.size,
                  mtime_ms = excluded.mtime_ms,
                  width = excluded.width,
-                 height = excluded.height",
+                 height = excluded.height,
+                 duration_ms = CASE
+                     WHEN local_media_meta.size = excluded.size
+                      AND local_media_meta.mtime_ms = excluded.mtime_ms
+                     THEN local_media_meta.duration_ms
+                     ELSE NULL
+                 END",
         )?;
         for (rel, sz, mt, dims) in rows {
             let (w, h) = match dims {
@@ -222,40 +723,6 @@ pub fn delete_media_meta(conn: &Connection, rel_path: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn load_sync_cursors(conn: &Connection) -> Result<HashMap<String, u64>> {
-    let mut cursors = HashMap::new();
-    let mut stmt = conn.prepare("SELECT device_id, byte_offset FROM sync_cursors")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-    for row in rows {
-        let (dev, off) = row?;
-        cursors.insert(dev, off.max(0) as u64);
-    }
-    Ok(cursors)
-}
-
-pub fn max_sync_hlc(conn: &Connection) -> Result<Option<Hlc>> {
-    let max_hlc: Option<String> = conn
-        .query_row("SELECT MAX(last_hlc) FROM sync_cursors", [], |r| r.get(0))
-        .optional()?
-        .flatten();
-    Ok(max_hlc.and_then(|s| Hlc::from_str(&s).ok()))
-}
-
-pub fn upsert_sync_cursor(
-    conn: &Connection,
-    device_id: &str,
-    byte_offset: u64,
-    last_hlc: &str,
-) -> Result<()> {
-    conn.execute(
-        "INSERT INTO sync_cursors (device_id, byte_offset, last_hlc)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(device_id) DO UPDATE SET byte_offset = excluded.byte_offset, last_hlc = excluded.last_hlc",
-        params![device_id, byte_offset as i64, last_hlc],
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,9 +731,10 @@ mod tests {
     fn user_version_mismatch_wipes_legacy_tables() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT);
+            "CREATE TABLE sync_cursors (device_id TEXT PRIMARY KEY, byte_offset INTEGER);
+             CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT);
              CREATE TABLE entries (id TEXT PRIMARY KEY, rel_path TEXT);
-             PRAGMA user_version = 1;",
+             PRAGMA user_version = 2;",
         )
         .unwrap();
         init_connection(&conn).unwrap();
@@ -274,19 +742,19 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, LOCAL_DB_VERSION);
+        assert_eq!(version, DB_VERSION);
 
-        let legacy_exists: bool = conn
+        let sync_exists: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tags')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_cursors')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(!legacy_exists);
+        assert!(!sync_exists);
+        assert!(is_domain_empty(&conn).unwrap());
         assert!(load_local_file_ids(&conn).unwrap().is_empty());
-        assert!(load_media_dims_cache(&conn).unwrap().is_empty());
-        assert!(load_sync_cursors(&conn).unwrap().is_empty());
+        assert!(load_media_meta_cache(&conn).unwrap().is_empty());
     }
 
     #[test]
@@ -306,13 +774,11 @@ mod tests {
         set_local_file_id(&conn, e1, &fid_a, 100).unwrap();
         assert_eq!(load_local_file_ids(&conn).unwrap().get(&e1), Some(&fid_a));
 
-        // Same inode moves to e2 -> e1 mapping evicted
         set_local_file_id(&conn, e2, &fid_a, 200).unwrap();
         let loaded = load_local_file_ids(&conn).unwrap();
         assert!(!loaded.contains_key(&e1));
         assert_eq!(loaded.get(&e2), Some(&fid_a));
 
-        // e2 gets new inode -> old evicted
         set_local_file_id(&conn, e2, &fid_b, 300).unwrap();
         assert_eq!(load_local_file_ids(&conn).unwrap().get(&e2), Some(&fid_b));
 
@@ -321,29 +787,67 @@ mod tests {
     }
 
     #[test]
-    fn media_meta_upsert_rename_and_delete() {
+    fn unified_media_meta_upsert_rename_delete_and_dims_compat() {
         let mut conn = open_in_memory().unwrap();
-        upsert_media_dims(
+        upsert_media_meta(
             &mut conn,
             &[
-                ("dir/a.png".into(), 100, 10, Some((800, 600))),
-                ("dir_other/b.png".into(), 200, 20, Some((100, 100))),
+                (
+                    "dir/clip.mp4".into(),
+                    MediaMeta {
+                        size: 500,
+                        mtime_ms: 42,
+                        width: Some(1920),
+                        height: Some(1080),
+                        duration_ms: Some(12_345),
+                    },
+                ),
+                (
+                    "dir_other/b.png".into(),
+                    MediaMeta {
+                        size: 200,
+                        mtime_ms: 20,
+                        width: Some(100),
+                        height: Some(100),
+                        duration_ms: None,
+                    },
+                ),
             ],
         )
         .unwrap();
 
-        rename_media_meta(&conn, "dir", "renamed").unwrap();
-        let cache = load_media_dims_cache(&conn).unwrap();
-        assert!(!cache.contains_key("dir/a.png"));
-        assert_eq!(cache.get("renamed/a.png"), Some(&(100, 10, Some((800, 600)))));
+        // upsert_media_dims with same size/mtime preserves duration_ms.
+        upsert_media_dims(&mut conn, &[("dir/clip.mp4".into(), 500, 42, Some((1920, 1080)))])
+            .unwrap();
         assert_eq!(
-            cache.get("dir_other/b.png"),
-            Some(&(200, 20, Some((100, 100))))
+            get_media_meta(&conn, "dir/clip.mp4").unwrap().unwrap().duration_ms,
+            Some(12_345)
+        );
+
+        // Rename migrates both dimensions and duration_ms.
+        rename_media_meta(&conn, "dir", "renamed").unwrap();
+        assert!(get_media_meta(&conn, "dir/clip.mp4").unwrap().is_none());
+        assert_eq!(
+            get_media_meta(&conn, "renamed/clip.mp4").unwrap(),
+            Some(MediaMeta {
+                size: 500,
+                mtime_ms: 42,
+                width: Some(1920),
+                height: Some(1080),
+                duration_ms: Some(12_345),
+            })
+        );
+
+        // upsert_media_dims with changed size clears stale duration_ms.
+        upsert_media_dims(&mut conn, &[("renamed/clip.mp4".into(), 999, 42, Some((1280, 720)))])
+            .unwrap();
+        assert_eq!(
+            get_media_meta(&conn, "renamed/clip.mp4").unwrap().unwrap().duration_ms,
+            None
         );
 
         delete_media_meta(&conn, "renamed").unwrap();
-        let cache = load_media_dims_cache(&conn).unwrap();
-        assert!(!cache.contains_key("renamed/a.png"));
-        assert!(cache.contains_key("dir_other/b.png"));
+        assert!(get_media_meta(&conn, "renamed/clip.mp4").unwrap().is_none());
+        assert!(get_media_meta(&conn, "dir_other/b.png").unwrap().is_some());
     }
 }

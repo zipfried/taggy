@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use taggy_core::{
-    EntryKind, MediaDimsCache, MediaDimsRow, ScannedItem, WorkspaceConfig,
-    path::normalize_rel_path, workspace_fs::is_nested_workspace_dir,
+    EntryKind, MediaDimsCache, MediaDimsRow, MediaMeta, MediaMetaCache, ScannedItem,
+    WorkspaceConfig, path::normalize_rel_path, workspace_fs::is_nested_workspace_dir,
 };
 
 use crate::preview::PreviewKind;
@@ -34,6 +34,7 @@ pub struct IndexStore {
     pos: HashMap<String, usize>,
     pub meta_cache: HashMap<String, (u64, i64)>,
     pub media_dims_cache: MediaDimsCache,
+    pub media_meta_cache: MediaMetaCache,
 }
 
 impl IndexStore {
@@ -42,6 +43,33 @@ impl IndexStore {
         self.pos.clear();
         self.meta_cache.clear();
         self.media_dims_cache.clear();
+        self.media_meta_cache.clear();
+    }
+
+    pub fn set_media_meta_cache(&mut self, cache: MediaMetaCache) {
+        self.media_dims_cache = cache
+            .iter()
+            .map(|(rel, m)| {
+                let dims = match (m.width, m.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+                    _ => None,
+                };
+                (rel.clone(), (m.size, m.mtime_ms, dims))
+            })
+            .collect();
+        self.media_meta_cache = cache;
+    }
+
+    pub fn upsert_media_meta_entry(&mut self, rel: String, meta: MediaMeta) {
+        let dims = match (meta.width, meta.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        };
+        self.meta_cache
+            .insert(rel.clone(), (meta.size, meta.mtime_ms));
+        self.media_dims_cache
+            .insert(rel.clone(), (meta.size, meta.mtime_ms, dims));
+        self.media_meta_cache.insert(rel, meta);
     }
 
     pub fn items(&self) -> &[ScannedItem] {
@@ -143,9 +171,14 @@ impl IndexStore {
                             || self
                                 .media_dims_cache
                                 .get(&rel_path)
-                                .is_some_and(|&(dsz, dmt, _)| (dsz, dmt) != (sz, mt));
+                                .is_some_and(|&(dsz, dmt, _)| (dsz, dmt) != (sz, mt))
+                            || self
+                                .media_meta_cache
+                                .get(&rel_path)
+                                .is_some_and(|m| (m.size, m.mtime_ms) != (sz, mt));
                         if changed {
                             self.media_dims_cache.remove(&rel_path);
+                            self.media_meta_cache.remove(&rel_path);
                             to_invalidate.push(rel_path.clone());
                         }
                     }
@@ -163,7 +196,8 @@ impl IndexStore {
                 FsPatch::Remove { rel_path } => {
                     let removed_meta = self.meta_cache.remove(&rel_path).is_some();
                     let removed_dims = self.media_dims_cache.remove(&rel_path).is_some();
-                    if removed_meta || removed_dims {
+                    let removed_media = self.media_meta_cache.remove(&rel_path).is_some();
+                    if removed_meta || removed_dims || removed_media {
                         to_invalidate.push(rel_path.clone());
                     }
                     if has_index && let Some(&idx) = self.pos.get(&rel_path) {
@@ -195,6 +229,21 @@ impl IndexStore {
             self.meta_cache.insert(rel.clone(), (sz, mt));
             if need_dims && PreviewKind::classify(&rel, false) == PreviewKind::Image {
                 self.media_dims_cache.insert(rel.clone(), (sz, mt, dims));
+                let existing_dur = self
+                    .media_meta_cache
+                    .get(&rel)
+                    .filter(|m| m.size == sz && m.mtime_ms == mt)
+                    .and_then(|m| m.duration_ms);
+                self.media_meta_cache.insert(
+                    rel.clone(),
+                    MediaMeta {
+                        size: sz,
+                        mtime_ms: mt,
+                        width: dims.map(|(w, _)| w),
+                        height: dims.map(|(_, h)| h),
+                        duration_ms: existing_dur,
+                    },
+                );
                 to_persist.push((rel, sz, mt, dims));
             }
         }

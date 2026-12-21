@@ -173,37 +173,6 @@ impl Render for DragTag {
     }
 }
 
-/// Build full canonical paths (`foo/bar/baz`) for every non-divider tag.
-pub fn build_tag_paths(tags: &[TagRecord]) -> HashMap<TagId, String> {
-    let by_id: HashMap<TagId, &TagRecord> = tags.iter().map(|t| (t.id, t)).collect();
-    let mut paths = HashMap::new();
-    for tag in tags {
-        if tag.is_divider {
-            continue;
-        }
-        let mut parts = vec![tag.name.as_str()];
-        let mut cur = tag.parent_id;
-        let mut guard = 0;
-        while let Some(pid) = cur {
-            if guard > 64 {
-                break;
-            }
-            guard += 1;
-            if let Some(p) = by_id.get(&pid) {
-                if !p.is_divider {
-                    parts.push(p.name.as_str());
-                }
-                cur = p.parent_id;
-            } else {
-                break;
-            }
-        }
-        parts.reverse();
-        paths.insert(tag.id, parts.join("/"));
-    }
-    paths
-}
-
 /// Show leaf name if unique across non-divider tags; otherwise return full path for disambiguation.
 pub fn shortest_display_tag_path(
     tag_id: TagId,
