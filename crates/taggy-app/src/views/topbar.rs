@@ -36,7 +36,7 @@ impl RenderOnce for QuerySyntaxHint {
                     .last()
                     .is_some_and(|tok| tok.contains(':') || tok.starts_with('-')));
         if !show {
-            return div().into_any_element();
+            return div().absolute().into_any_element();
         }
         div()
             .id("query-syntax-hint")
