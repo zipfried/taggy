@@ -43,11 +43,14 @@ The compiled binary is output to `target/release/taggy` (`target\release\taggy.e
 
 ### Nix (Linux)
 
-A development shell with required Wayland/X11/Vulkan/font libraries and `ffmpeg` is provided in `flake.nix`:
+Run directly with Nix Flakes, or enter the development shell (with Wayland/X11/Vulkan/font libraries and `ffmpeg`):
 
 ```sh
+nix run github:zipfried/taggy
+# or build locally
+nix build
+# or enter the dev shell
 nix develop
-cargo build --release
 ```
 
 ### Usage

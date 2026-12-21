@@ -43,11 +43,14 @@ cargo build --release
 
 ### Nix (Linux)
 
-仓库根目录的 `flake.nix` 已配置好 Linux 图形/字体开发依赖与 `ffmpeg`：
+支持通过 Nix Flakes 直接运行，或进入已配置好图形/字体开发依赖与 `ffmpeg` 的开发环境：
 
 ```sh
+nix run github:zipfried/taggy
+# 或本地构建
+nix build
+# 或进入开发环境
 nix develop
-cargo build --release
 ```
 
 ### 运行方式
