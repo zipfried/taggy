@@ -31,9 +31,7 @@ use crate::preview::{
     load_preview_in_workspace, probe_image_dimensions,
 };
 use crate::state_index::{IndexStore, compute_fs_patches};
-use crate::theme::{
-    DRAWER_MAX_W, DRAWER_MIN_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, tag_color_for,
-};
+use crate::theme::{DRAWER_MAX_W, DRAWER_MIN_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, tag_color_for};
 
 #[cfg(test)]
 pub use crate::state_modals::CommandId;
@@ -191,58 +189,56 @@ pub struct TaggyApp {
 }
 
 impl TaggyApp {
-    pub fn new(
-        initial_path: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files or syntax…"));
         let modal_input = cx.new(|cx| InputState::new(window, cx));
         let ui_prefs = UiPrefs::load();
 
-        let search_sub =
-            cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| {
-                match event {
-                    InputEvent::Change => {
-                        this.search_epoch += 1;
-                        let epoch = this.search_epoch;
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(80))
-                                .await;
-                            let _ = this.update(cx, |app, cx| {
-                                if app.search_epoch == epoch {
-                                    app.refresh_items(cx);
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                    }
-                    InputEvent::PressEnter { .. } => {
-                        this.search_epoch += 1;
-                        this.refresh_items(cx);
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                    }
-                    _ => {}
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.search_epoch += 1;
+                    let epoch = this.search_epoch;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.search_epoch == epoch {
+                                app.refresh_items(cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
-            });
+                InputEvent::PressEnter { .. } => {
+                    this.search_epoch += 1;
+                    this.refresh_items(cx);
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
 
-        let modal_sub =
-            cx.subscribe_in(&modal_input, window, |this, _, event: &InputEvent, window, cx| {
-                match event {
-                    InputEvent::Change => {
-                        this.modal_cursor = 0;
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { shift, .. } => {
-                        this.submit_modal_inner(*shift, window, cx);
-                    }
-                    _ => {}
+        let modal_sub = cx.subscribe_in(
+            &modal_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.modal_cursor = 0;
+                    cx.notify();
                 }
-            });
+                InputEvent::PressEnter { shift, .. } => {
+                    this.submit_modal_inner(*shift, window, cx);
+                }
+                _ => {}
+            },
+        );
 
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
             let b = window.bounds();
@@ -398,13 +394,15 @@ impl TaggyApp {
 
     pub fn save_ui_prefs(&mut self) {
         self.ui_prefs.sidebar_visible = self.sidebar_visible;
-        self.ui_prefs.sidebar_width = f32::from(self.sidebar_width).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        self.ui_prefs.sidebar_width =
+            f32::from(self.sidebar_width).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
         self.ui_prefs.sidebar_mode = match self.sidebar_mode {
             SidebarMode::Tags => "tags".to_string(),
             SidebarMode::Dirs => "dirs".to_string(),
         };
         self.ui_prefs.preview_open = self.preview.open;
-        self.ui_prefs.preview_width = f32::from(self.preview_width).clamp(DRAWER_MIN_W, DRAWER_MAX_W);
+        self.ui_prefs.preview_width =
+            f32::from(self.preview_width).clamp(DRAWER_MIN_W, DRAWER_MAX_W);
         self.ui_prefs.view_mode = match self.view_mode {
             ViewMode::List => "list".to_string(),
             ViewMode::Grid => "grid".to_string(),
@@ -2654,7 +2652,10 @@ impl TaggyApp {
         if err_count > 0 {
             self.set_flash(
                 FlashSeverity::Error,
-                format!("untag failed ({err_count}): {}", last_err.unwrap_or_default()),
+                format!(
+                    "untag failed ({err_count}): {}",
+                    last_err.unwrap_or_default()
+                ),
                 cx,
             );
         }

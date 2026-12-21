@@ -227,8 +227,8 @@ impl PreviewKind {
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "jxl" | "avif" | "heic" | "heif" | "bmp"
             | "ico" | "tif" | "tiff" | "tga" | "qoi" | "pnm" | "ppm" | "pgm" | "pbm" | "hdr"
             | "exr" => Self::Image,
-            "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "wmv" | "flv" | "mts"
-            | "m2ts" | "mpg" | "mpeg" | "ogv" | "3gp" => Self::Video,
+            "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "wmv" | "flv" | "mts" | "m2ts"
+            | "mpg" | "mpeg" | "ogv" | "3gp" => Self::Video,
             "wav" | "flac" | "mp3" | "ogg" | "m4a" | "aac" => Self::Audio,
             "md" | "txt" | "rs" | "toml" | "json" | "jsonl" | "yaml" | "yml" | "csv" | "log"
             | "nix" | "sh" | "py" | "js" | "ts" | "html" | "css" | "xml" | "ini" | "cfg" => {
@@ -286,7 +286,9 @@ pub fn load_preview_in_workspace(
             let needs_transcode = !is_gpui_native_image(&ext);
             let mut dimensions = image::image_dimensions(abs_path).ok();
             let meta = std::fs::symlink_metadata(abs_path).ok();
-            let too_large = meta.as_ref().is_some_and(|m| m.len() > PREVIEW_IMAGE_MAX_BYTES);
+            let too_large = meta
+                .as_ref()
+                .is_some_and(|m| m.len() > PREVIEW_IMAGE_MAX_BYTES);
 
             let display_path = if let Some(root) = workspace_root
                 && (needs_transcode || too_large)
@@ -310,14 +312,8 @@ pub fn load_preview_in_workspace(
                 } else {
                     (image::ImageFormat::Jpeg, "jpg")
                 };
-                match ensure_scaled_image(
-                    root,
-                    abs_path,
-                    &key,
-                    PREVIEW_IMAGE_MAX_DIM,
-                    fmt,
-                    out_ext,
-                ) {
+                match ensure_scaled_image(root, abs_path, &key, PREVIEW_IMAGE_MAX_DIM, fmt, out_ext)
+                {
                     Some(cached) => {
                         if dimensions.is_none() {
                             dimensions = image::image_dimensions(&cached).ok();
@@ -657,7 +653,11 @@ pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
 }
 
 /// Generate (or reuse cached) 256×256 PNG thumbnail under `.taggy/local/thumbs/<cache_key>.png`.
-pub fn ensure_thumbnail(workspace_root: &Path, abs_path: &Path, cache_key: &str) -> Option<PathBuf> {
+pub fn ensure_thumbnail(
+    workspace_root: &Path,
+    abs_path: &Path,
+    cache_key: &str,
+) -> Option<PathBuf> {
     ensure_scaled_image(
         workspace_root,
         abs_path,
@@ -832,11 +832,7 @@ pub fn ensure_video_thumbnail(
             SUBPROCESS_TIMEOUT,
         )
         .is_some_and(|o| o.status.success());
-        if ok_t1
-            && tmp_jpg
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
-        {
+        if ok_t1 && tmp_jpg.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return std::fs::rename(&tmp_jpg, &out_jpg).ok().map(|_| out_jpg);
         }
         let _ = std::fs::remove_file(&tmp_jpg);
@@ -857,11 +853,7 @@ pub fn ensure_video_thumbnail(
                 SUBPROCESS_TIMEOUT,
             )
             .is_some_and(|o| o.status.success());
-            if ok
-                && tmp_jpg
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() > 0)
-            {
+            if ok && tmp_jpg.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
                 return std::fs::rename(&tmp_jpg, &out_jpg).ok().map(|_| out_jpg);
             }
             let _ = std::fs::remove_file(&tmp_jpg);
@@ -1228,7 +1220,11 @@ mod tests {
     #[test]
     fn classifies_jxl_and_extra_image_formats() {
         for name in ["a.jxl", "b.JXL", "c.avif", "d.heic", "e.tiff", "f.bmp"] {
-            assert_eq!(PreviewKind::classify(name, false), PreviewKind::Image, "{name}");
+            assert_eq!(
+                PreviewKind::classify(name, false),
+                PreviewKind::Image,
+                "{name}"
+            );
         }
         assert!(!is_gpui_native_image("jxl"));
         assert!(!is_gpui_native_image("avif"));
@@ -1249,9 +1245,7 @@ mod tests {
         if image::open(&src).is_ok() {
             let thumb = ensure_thumbnail(dir.path(), &src, "jxl_test").unwrap();
             assert!(thumb.is_file());
-            match load_preview_in_workspace(Some(dir.path()), &src, "tiny.jxl", false, None)
-                .data
-            {
+            match load_preview_in_workspace(Some(dir.path()), &src, "tiny.jxl", false, None).data {
                 PreviewData::Image { path, .. } => {
                     assert_eq!(path.extension().and_then(|s| s.to_str()), Some("png"));
                     assert!(path.is_file());
@@ -1264,7 +1258,11 @@ mod tests {
     #[test]
     fn classifies_video_and_reuses_cached_poster() {
         for name in ["a.mp4", "b.MKV", "c.mov", "d.webm", "e.avi"] {
-            assert_eq!(PreviewKind::classify(name, false), PreviewKind::Video, "{name}");
+            assert_eq!(
+                PreviewKind::classify(name, false),
+                PreviewKind::Video,
+                "{name}"
+            );
         }
         let dir = tempdir().unwrap();
         let td = thumbs_dir(dir.path());

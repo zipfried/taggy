@@ -136,12 +136,7 @@ impl RenderOnce for TagPill {
             )
             .child(div().min_w_0().truncate().child(self.label))
             .when_some(self.count_label, |el, count| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(c(TEXT_MUTED))
-                        .child(count),
-                )
+                el.child(div().flex_shrink_0().text_color(c(TEXT_MUTED)).child(count))
             })
             .when(show_promote, |el| {
                 let on_promote = self.on_promote.expect("checked above");

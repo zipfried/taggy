@@ -324,9 +324,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                     .items_center()
                                     .justify_center()
                                     .when_some(poster, |el, p| {
-                                        el.child(
-                                            img(p).size_full().object_fit(ObjectFit::Contain),
-                                        )
+                                        el.child(img(p).size_full().object_fit(ObjectFit::Contain))
                                     })
                                     .when(!has_poster, |el| {
                                         el.child(
@@ -425,52 +423,56 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .justify_between()
                                             .h(px(56.0))
                                             .gap(px(1.5))
-                                            .children(peaks.into_iter().enumerate().map(|(i, p)| {
-                                                let h = (p * 52.0).max(3.0);
-                                                let frac = i as f32 / bar_count as f32;
-                                                let is_played = is_audio_playing
-                                                    && audio_progress
-                                                        .map(|prog| frac <= prog)
-                                                        .unwrap_or(true);
-                                                let seek_path = path.clone();
-                                                let offset_ms = (((i as f32 + 0.5)
-                                                    / bar_count as f32)
-                                                    * duration_ms as f32)
-                                                    as u64;
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "wf-bar-{i}"
-                                                    )))
-                                                    .flex_1()
-                                                    .h_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .when(seek_enabled, |el| {
-                                                        el.cursor_pointer()
-                                                            .tooltip(text_tooltip("Click to seek"))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.seek_audio(
-                                                                        seek_path.clone(),
-                                                                        offset_ms,
-                                                                        duration_ms_opt,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .h(px(h))
-                                                            .rounded(px(1.0))
-                                                            .bg(c(if is_played {
-                                                                ACCENT
-                                                            } else {
-                                                                TEXT_MUTED
-                                                            })),
-                                                    )
-                                            })),
+                                            .children(peaks.into_iter().enumerate().map(
+                                                |(i, p)| {
+                                                    let h = (p * 52.0).max(3.0);
+                                                    let frac = i as f32 / bar_count as f32;
+                                                    let is_played = is_audio_playing
+                                                        && audio_progress
+                                                            .map(|prog| frac <= prog)
+                                                            .unwrap_or(true);
+                                                    let seek_path = path.clone();
+                                                    let offset_ms = (((i as f32 + 0.5)
+                                                        / bar_count as f32)
+                                                        * duration_ms as f32)
+                                                        as u64;
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "wf-bar-{i}"
+                                                        )))
+                                                        .flex_1()
+                                                        .h_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .when(seek_enabled, |el| {
+                                                            el.cursor_pointer()
+                                                                .tooltip(text_tooltip(
+                                                                    "Click to seek",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.seek_audio(
+                                                                            seek_path.clone(),
+                                                                            offset_ms,
+                                                                            duration_ms_opt,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h(px(h))
+                                                                .rounded(px(1.0))
+                                                                .bg(c(if is_played {
+                                                                    ACCENT
+                                                                } else {
+                                                                    TEXT_MUTED
+                                                                })),
+                                                        )
+                                                },
+                                            )),
                                     )
                                     // Transport strip
                                     .child(

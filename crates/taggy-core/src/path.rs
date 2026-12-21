@@ -87,9 +87,15 @@ pub fn rel_name(rel_path: &str) -> &str {
 pub fn validate_tag_name(name: &str) -> Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(TaggyError::InvalidTagName("tag name cannot be empty".into()));
+        return Err(TaggyError::InvalidTagName(
+            "tag name cannot be empty".into(),
+        ));
     }
-    if trimmed.contains('/') || trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+    if trimmed.contains('/')
+        || trimmed.contains('\0')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
         return Err(TaggyError::InvalidTagName(trimmed.to_string()));
     }
     if trimmed.starts_with('=') || trimmed.starts_with('-') {
@@ -111,7 +117,9 @@ pub fn validate_divider_name(name: &str) -> Result<String> {
 pub fn split_tag_path(path: &str) -> Result<Vec<String>> {
     let trimmed = path.trim().trim_matches('/');
     if trimmed.is_empty() {
-        return Err(TaggyError::InvalidTagName("tag path cannot be empty".into()));
+        return Err(TaggyError::InvalidTagName(
+            "tag path cannot be empty".into(),
+        ));
     }
     trimmed.split('/').map(validate_tag_name).collect()
 }

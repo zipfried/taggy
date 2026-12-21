@@ -348,11 +348,7 @@ impl DomainState {
                 .filter(|&a| {
                     // Drop `a` if any other tag `d` on the same entry has `a` as a strict ancestor.
                     !tid_set.iter().any(|&d| {
-                        d != a
-                            && self
-                                .ancestors
-                                .get(&d)
-                                .is_some_and(|ancs| ancs.contains(&a))
+                        d != a && self.ancestors.get(&d).is_some_and(|ancs| ancs.contains(&a))
                     })
                 })
                 .collect();

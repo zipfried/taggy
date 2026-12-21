@@ -197,7 +197,10 @@ fn would_create_cycle(
         if pid == tag_id || !visited.insert(pid) {
             return true;
         }
-        cur = tags.get(&pid).filter(|t| !t.deleted).and_then(|t| t.parent_id);
+        cur = tags
+            .get(&pid)
+            .filter(|t| !t.deleted)
+            .and_then(|t| t.parent_id);
     }
     false
 }
@@ -559,10 +562,7 @@ fn replay_legacy_oplogs(root: &Path) -> Result<DomainState> {
 
     let mut entry_tags: HashSet<(EntryId, TagId)> = HashSet::new();
     for ((eid, tid), (active, _)) in raw_entry_tags {
-        if active
-            && entries.contains_key(&eid)
-            && tags.get(&tid).is_some_and(|t| !t.is_divider)
-        {
+        if active && entries.contains_key(&eid) && tags.get(&tid).is_some_and(|t| !t.is_divider) {
             entry_tags.insert((eid, tid));
         }
     }
@@ -584,7 +584,8 @@ fn migrate_legacy_local_db(legacy_path: &Path, target: &mut Connection) -> Resul
     let old = Connection::open_with_flags(legacy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = target.transaction()?;
 
-    if let Ok(mut stmt) = old.prepare("SELECT entry_id, volume_id, file_id, updated_at FROM local_file_ids")
+    if let Ok(mut stmt) =
+        old.prepare("SELECT entry_id, volume_id, file_id, updated_at FROM local_file_ids")
     {
         let mut ins = tx.prepare_cached(
             "INSERT OR IGNORE INTO local_file_ids (entry_id, volume_id, file_id, updated_at)

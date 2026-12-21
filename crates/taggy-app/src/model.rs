@@ -434,23 +434,14 @@ mod tests {
             tag(orphan, Some(missing_parent), "orphan", 0, false),
         ];
 
-        let expected = vec![
-            orphan,
-            parent,
-            child_early,
-            grandchild,
-            child_late,
-            sibling,
-        ];
+        let expected = vec![orphan, parent, child_early, grandchild, child_late, sibling];
         let order = build_tag_library_order(&tags);
         for (pos, tag_id) in expected.iter().enumerate() {
             assert_eq!(order.get(tag_id), Some(&pos));
         }
         assert!(!order.contains_key(&divider));
 
-        let visible_ids = |expanded: &HashSet<TagId>,
-                           collapsed: &HashSet<TagId>|
-         -> Vec<TagId> {
+        let visible_ids = |expanded: &HashSet<TagId>, collapsed: &HashSet<TagId>| -> Vec<TagId> {
             build_sidebar_tag_rows(&tags, &HashMap::new(), expanded, collapsed)
                 .into_iter()
                 .filter_map(|row| match row {

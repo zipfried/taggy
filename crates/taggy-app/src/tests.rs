@@ -168,14 +168,22 @@ fn negated_and_untagged_filters_include_unmanaged_and_untagged_entries(cx: &mut 
     let app = setup(cx, Some(dir.path().to_path_buf()));
     let (foo_id, cleared_id) = app.update(cx, |app, cx| {
         app.init_current_dir(cx);
-        let t_key =
-            ItemKey::from_browse(app.items.iter().find(|e| e.rel_path == "tagged.wav").unwrap());
+        let t_key = ItemKey::from_browse(
+            app.items
+                .iter()
+                .find(|e| e.rel_path == "tagged.wav")
+                .unwrap(),
+        );
         app.selected_keys.clear();
         app.selected_keys.insert(t_key);
         app.apply_quick_tag_text("foo", cx);
 
-        let c_key =
-            ItemKey::from_browse(app.items.iter().find(|e| e.rel_path == "cleared.wav").unwrap());
+        let c_key = ItemKey::from_browse(
+            app.items
+                .iter()
+                .find(|e| e.rel_path == "cleared.wav")
+                .unwrap(),
+        );
         app.selected_keys.clear();
         app.selected_keys.insert(c_key);
         app.apply_quick_tag_text("foo", cx);
@@ -536,13 +544,7 @@ fn dividers_organize_collapse_rename_reorder_and_delete_safely(cx: &mut TestAppC
     app.read_with(cx, |app, _| {
         assert_eq!(
             summarize(&app.tag_rows),
-            vec![
-                "D:0:+:(2)",
-                "T:0:A",
-                "T:0:B",
-                "D:0:+:Misc(1)",
-                "T:0:C",
-            ]
+            vec!["D:0:+:(2)", "T:0:A", "T:0:B", "D:0:+:Misc(1)", "T:0:C",]
         );
     });
 
@@ -584,7 +586,8 @@ fn dividers_organize_collapse_rename_reorder_and_delete_safely(cx: &mut TestAppC
 
     // Tagging song.wav and deleting d1 keeps A intact and filterable
     app.update(cx, |app, cx| {
-        let key = ItemKey::from_browse(app.items.iter().find(|e| e.rel_path == "song.wav").unwrap());
+        let key =
+            ItemKey::from_browse(app.items.iter().find(|e| e.rel_path == "song.wav").unwrap());
         app.selected_keys.clear();
         app.selected_keys.insert(key);
         app.apply_quick_tag_text("A", cx);
@@ -619,7 +622,10 @@ fn quick_jump_matches_collapsed_child_tags_and_skips_dividers(cx: &mut TestAppCo
 
     app.read_with(cx, |app, _| {
         let hits = app.filtered_quick_jump("kick");
-        assert!(hits.iter().any(|it| matches!(it, QuickJumpItem::Tag(id) if *id == kick_id)));
+        assert!(
+            hits.iter()
+                .any(|it| matches!(it, QuickJumpItem::Tag(id) if *id == kick_id))
+        );
         let divider_hits = app.filtered_quick_jump("acoustic");
         assert!(divider_hits.is_empty());
     });
@@ -683,7 +689,12 @@ fn child_dividers_promote_when_parent_deleted(cx: &mut TestAppContext) {
 
     let (drums, div_id, kick) = app.update(cx, |app, cx| {
         app.init_current_dir(cx);
-        let drums = app.workspace.as_mut().unwrap().create_tag(None, "drums", None).unwrap();
+        let drums = app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .create_tag(None, "drums", None)
+            .unwrap();
         let div_id = app.create_divider(Some(drums), None, cx).unwrap();
         let ws = app.workspace.as_mut().unwrap();
         ws.rename_tag(div_id, "Acoustic").unwrap();
@@ -815,7 +826,10 @@ fn confirm_modal_delete_tag_subtree_and_purge_missing(cx: &mut TestAppContext) {
             app.refresh_all(cx);
             assert_eq!(app.missing_count, 1);
 
-            app.toggle_special_term(taggy_core::Term::Status(taggy_core::EntryStatus::Missing), cx);
+            app.toggle_special_term(
+                taggy_core::Term::Status(taggy_core::EntryStatus::Missing),
+                cx,
+            );
             app.request_purge_missing(gone_id, window, cx);
             match app.modal.clone() {
                 ModalKind::Confirm {
@@ -850,7 +864,10 @@ fn command_palette_context_filtering(cx: &mut TestAppContext) {
     std::fs::write(&missing_path, b"m").unwrap();
 
     let cmd_ids = |app: &TaggyApp| -> Vec<CommandId> {
-        app.filtered_commands("").into_iter().map(|c| c.id).collect()
+        app.filtered_commands("")
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
     };
 
     let app = setup(cx, Some(dir.path().to_path_buf()));
@@ -930,7 +947,10 @@ fn command_palette_context_filtering(cx: &mut TestAppContext) {
         assert_eq!(app.missing_count, 1);
         assert!(cmd_ids(app).contains(&CommandId::FilterMissing));
 
-        app.toggle_special_term(taggy_core::Term::Status(taggy_core::EntryStatus::Missing), cx);
+        app.toggle_special_term(
+            taggy_core::Term::Status(taggy_core::EntryStatus::Missing),
+            cx,
+        );
         let miss_idx = app
             .items
             .iter()
@@ -1079,9 +1099,12 @@ fn quick_tag_multi_select_union_counts_and_comma_batch(cx: &mut TestAppContext) 
         let ws = app.workspace.as_mut().unwrap();
         let alpha = ws.create_tag(None, "alpha", None).unwrap();
         let beta = ws.create_tag(None, "beta", None).unwrap();
-        let a_id = ws.tag_path("a.wav", taggy_core::EntryKind::File, alpha).unwrap();
+        let a_id = ws
+            .tag_path("a.wav", taggy_core::EntryKind::File, alpha)
+            .unwrap();
         ws.tag_entry(a_id, beta).unwrap();
-        ws.tag_path("b.wav", taggy_core::EntryKind::File, beta).unwrap();
+        ws.tag_path("b.wav", taggy_core::EntryKind::File, beta)
+            .unwrap();
         app.refresh_all(cx);
 
         app.select_all(cx);
@@ -1158,7 +1181,10 @@ fn switch_workspace_recent_filtering(cx: &mut TestAppContext) {
         let p3 = PathBuf::from(r"C:\Work\drums_backup");
         app.recent.recent = vec![p1.clone(), p2.clone(), p3.clone()];
 
-        assert_eq!(app.filtered_recent_workspaces(""), vec![p1.clone(), p2.clone(), p3.clone()]);
+        assert_eq!(
+            app.filtered_recent_workspaces(""),
+            vec![p1.clone(), p2.clone(), p3.clone()]
+        );
         assert_eq!(app.filtered_recent_workspaces("DRUMS"), vec![p1, p3]);
         assert_eq!(app.filtered_recent_workspaces("  travel  "), vec![p2]);
         assert!(app.filtered_recent_workspaces("nonexistent").is_empty());
@@ -1413,7 +1439,10 @@ fn undo_redo_actions_flash_and_command_palette_visibility(cx: &mut TestAppContex
     std::fs::write(dir.path().join("c.wav"), b"c").unwrap();
 
     let cmd_ids = |app: &TaggyApp| -> Vec<CommandId> {
-        app.filtered_commands("").into_iter().map(|c| c.id).collect()
+        app.filtered_commands("")
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
     };
 
     let app = setup(cx, Some(dir.path().to_path_buf()));
@@ -1456,7 +1485,11 @@ fn undo_redo_actions_flash_and_command_palette_visibility(cx: &mut TestAppContex
         let f = app.status_flash.as_ref().unwrap();
         assert_eq!(f.severity, FlashSeverity::Info);
         assert!(f.message.starts_with("Undid: "), "got: {}", f.message);
-        assert!(app.items.iter().all(|i| !i.explicit_tags.contains(&rock_id)));
+        assert!(
+            app.items
+                .iter()
+                .all(|i| !i.explicit_tags.contains(&rock_id))
+        );
         assert!(cmd_ids(app).contains(&CommandId::Redo));
 
         app.redo_action(cx);
@@ -1503,10 +1536,18 @@ fn undo_redo_actions_flash_and_command_palette_visibility(cx: &mut TestAppContex
             .resolve_tag_path("indie")
             .unwrap()
             .unwrap();
-        assert!(app.items.iter().all(|i| i.explicit_tags.contains(&indie_id)));
+        assert!(
+            app.items
+                .iter()
+                .all(|i| i.explicit_tags.contains(&indie_id))
+        );
         // Filter by `indie` then undo tagging (chip still valid since tag itself exists)
         app.undo_action(cx);
-        assert!(app.items.iter().all(|i| !i.explicit_tags.contains(&indie_id)));
+        assert!(
+            app.items
+                .iter()
+                .all(|i| !i.explicit_tags.contains(&indie_id))
+        );
 
         // Filter by `indie`, then undo creating `indie` -> stale filter chip is pruned!
         app.set_tag_filter(indie_id, false, false, cx);
@@ -1551,7 +1592,8 @@ fn video_metadata_uses_unified_media_meta_without_sidecar(cx: &mut TestAppContex
     app.update(cx, |app, cx| {
         app.init_current_dir(cx);
         let ws = app.workspace.as_mut().unwrap();
-        ws.upsert_media_meta(&[(rel.to_string(), expected)]).unwrap();
+        ws.upsert_media_meta(&[(rel.to_string(), expected)])
+            .unwrap();
         app.index.upsert_media_meta_entry(rel.to_string(), expected);
     });
 

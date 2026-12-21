@@ -135,7 +135,10 @@ mod tests {
         assert_eq!(q2.len(), 64);
 
         // Mutating a byte in the tail must change quick_hash.
-        let mut lf = std::fs::OpenOptions::new().write(true).open(&large).unwrap();
+        let mut lf = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&large)
+            .unwrap();
         lf.seek(SeekFrom::End(-1)).unwrap();
         lf.write_all(&[255]).unwrap();
         lf.flush().unwrap();

@@ -41,7 +41,10 @@ pub fn render_main_pane(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
     }
 }
 
-fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+fn render_empty_or_uninitialized(
+    app: &mut TaggyApp,
+    cx: &mut Context<TaggyApp>,
+) -> impl IntoElement {
     let uninit = app.uninitialized_dir.clone();
     let recent = app.recent.recent.clone();
 
@@ -173,11 +176,7 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
                                     div()
                                         .flex_shrink_0()
                                         .text_xs()
-                                        .text_color(c(if exists {
-                                            TEXT_PRIMARY
-                                        } else {
-                                            WARNING
-                                        }))
+                                        .text_color(c(if exists { TEXT_PRIMARY } else { WARNING }))
                                         .child(name),
                                 )
                                 .child(
@@ -216,8 +215,7 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
                                         .opacity(0.0)
                                         .group_hover(recent_group, |s| s.opacity(1.0))
                                         .hover(|s| {
-                                            s.bg(c(BG_ELEVATED_HOVER))
-                                                .text_color(c(TEXT_PRIMARY))
+                                            s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY))
                                         })
                                         .tooltip(text_tooltip("Remove from recent"))
                                         .child("×")
@@ -328,7 +326,11 @@ fn render_list_header(sort_order: SortOrder, cx: &mut Context<TaggyApp>) -> impl
                 .flex_1()
                 .min_w_0()
                 .cursor_pointer()
-                .text_color(c(if name_active { TEXT_PRIMARY } else { TEXT_MUTED }))
+                .text_color(c(if name_active {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                }))
                 .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                 .child(format!("Name{name_ind}"))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -353,7 +355,11 @@ fn render_list_header(sort_order: SortOrder, cx: &mut Context<TaggyApp>) -> impl
                 .flex()
                 .justify_end()
                 .cursor_pointer()
-                .text_color(c(if size_active { TEXT_PRIMARY } else { TEXT_MUTED }))
+                .text_color(c(if size_active {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                }))
                 .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                 .child(format!("Size{size_ind}"))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -373,7 +379,11 @@ fn render_list_header(sort_order: SortOrder, cx: &mut Context<TaggyApp>) -> impl
                 .flex()
                 .justify_end()
                 .cursor_pointer()
-                .text_color(c(if date_active { TEXT_PRIMARY } else { TEXT_MUTED }))
+                .text_color(c(if date_active {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                }))
                 .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                 .child(format!("Modified{date_ind}"))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -436,200 +446,206 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                 uniform_list(
                     "file-list",
                     count,
-                    cx.processor(move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
-                        let mut rows = Vec::with_capacity(range.len());
-                        let root_ref = root_for_rows.as_deref();
-                        let offset = usize::from(show_parent);
+                    cx.processor(
+                        move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
+                            let mut rows = Vec::with_capacity(range.len());
+                            let root_ref = root_for_rows.as_deref();
+                            let offset = usize::from(show_parent);
 
-                        for raw_idx in range {
-                            if show_parent && raw_idx == 0 {
-                                rows.push(render_parent_list_row(cx).into_any_element());
-                                continue;
-                            }
+                            for raw_idx in range {
+                                if show_parent && raw_idx == 0 {
+                                    rows.push(render_parent_list_row(cx).into_any_element());
+                                    continue;
+                                }
 
-                            let idx = raw_idx - offset;
-                            let Some(item) = this.items.get(idx).cloned() else {
-                                continue;
-                            };
-                            let key = ItemKey::from_browse(&item);
-                            let is_selected = this.selected_keys.contains(&key);
-                            let is_focused = this.focused_index == Some(idx);
-                            let is_missing = item.status == EntryStatus::Missing;
-                            let rel = item.rel_path.clone();
-                            let kind = item.kind;
-                            let eid_opt = item.entry_id;
+                                let idx = raw_idx - offset;
+                                let Some(item) = this.items.get(idx).cloned() else {
+                                    continue;
+                                };
+                                let key = ItemKey::from_browse(&item);
+                                let is_selected = this.selected_keys.contains(&key);
+                                let is_focused = this.focused_index == Some(idx);
+                                let is_missing = item.status == EntryStatus::Missing;
+                                let rel = item.rel_path.clone();
+                                let kind = item.kind;
+                                let eid_opt = item.entry_id;
 
-                            let (icon_name, icon_color) = entry_icon(&rel, kind, is_missing);
+                                let (icon_name, icon_color) = entry_icon(&rel, kind, is_missing);
 
-                            let drag_items = if is_selected && !this.selected_keys.is_empty() {
-                                this.selected_or_focused_targets()
-                            } else {
-                                vec![(eid_opt, rel.clone(), kind)]
-                            };
-                            let drag_label = if drag_items.len() == 1 {
-                                taggy_core::path::rel_name(&rel).to_string()
-                            } else {
-                                format!("{} items", drag_items.len())
-                            };
-                            let drag_payload = DragEntries {
-                                items: drag_items,
-                                label: drag_label,
-                            };
-                            let root_for_drag = root_ref.map(PathBuf::from);
-
-                            let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
-                            let visible_tags: Vec<_> = ordered_tags
-                                .iter()
-                                .take(MAX_LIST_TAGS)
-                                .enumerate()
-                                .map(|(ti, &tid)| {
-                                    let label = this
-                                        .display_tag_names
-                                        .get(&tid)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    let dot_color = this
-                                        .tag_colors
-                                        .get(&tid)
-                                        .copied()
-                                        .unwrap_or_else(|| tag_color_for(None, ti));
-                                    (tid, label, dot_color)
-                                })
-                                .collect();
-                            let overflow_count = ordered_tags.len().saturating_sub(MAX_LIST_TAGS);
-                            let overflow_tooltip = if overflow_count > 0 {
-                                Some(
-                                    ordered_tags[MAX_LIST_TAGS..]
-                                        .iter()
-                                        .filter_map(|tid| this.display_tag_names.get(tid))
-                                        .cloned()
-                                        .collect::<Vec<_>>()
-                                        .join(", "),
-                                )
-                            } else {
-                                None
-                            };
-
-                            let size_text = if is_missing {
-                                "missing".to_string()
-                            } else if kind == EntryKind::Dir {
-                                "—".to_string()
-                            } else {
-                                item.size.map(format_bytes).unwrap_or_default()
-                            };
-                            let mtime_text = if is_missing || kind == EntryKind::Dir {
-                                "—".to_string()
-                            } else {
-                                item.mtime_ms
-                                    .map(format_mtime_compact)
-                                    .unwrap_or_else(|| "—".to_string())
-                            };
-
-                            let display_name = if browse_mode {
-                                taggy_core::path::rel_name(&rel).to_string()
-                            } else {
-                                rel.clone()
-                            };
-
-                            let item_for_menu = item.clone();
-                            let row = div()
-                                .id(SharedString::from(format!("row-{rel}")))
-                                .flex()
-                                .items_center()
-                                .w_full()
-                                .h(px(ROW_H))
-                                .px_2()
-                                .gap_2()
-                                .border_l_2()
-                                .border_color(if is_focused {
-                                    c(ACCENT)
+                                let drag_items = if is_selected && !this.selected_keys.is_empty() {
+                                    this.selected_or_focused_targets()
                                 } else {
-                                    rgba(0x00000000).into()
-                                })
-                                .cursor_pointer()
-                                .bg(if is_selected {
-                                    c(BG_SELECTED)
+                                    vec![(eid_opt, rel.clone(), kind)]
+                                };
+                                let drag_label = if drag_items.len() == 1 {
+                                    taggy_core::path::rel_name(&rel).to_string()
                                 } else {
-                                    c(BG_BASE)
-                                })
-                                .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        let k = ItemKey::from_browse(&item_for_menu);
-                                        if !this.selected_keys.contains(&k) {
-                                            this.select_row(idx, false, false, cx);
-                                        }
-                                        this.open_context_menu(
-                                            ContextMenuTarget::Entry(item_for_menu.clone()),
-                                            ev.position,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                                .external_drag_payload(move |drag: &DragEntries, _, _| {
-                                    let root = root_for_drag.as_ref()?;
-                                    let files: Vec<(PathBuf, bool)> = drag
-                                        .items
-                                        .iter()
-                                        .map(|(_, r, k)| {
-                                            (join_rel_path(root, r), *k == EntryKind::Dir)
-                                        })
-                                        .filter(|(p, _)| p.exists())
-                                        .collect();
-                                    if files.is_empty() {
-                                        None
+                                    format!("{} items", drag_items.len())
+                                };
+                                let drag_payload = DragEntries {
+                                    items: drag_items,
+                                    label: drag_label,
+                                };
+                                let root_for_drag = root_ref.map(PathBuf::from);
+
+                                let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
+                                let visible_tags: Vec<_> = ordered_tags
+                                    .iter()
+                                    .take(MAX_LIST_TAGS)
+                                    .enumerate()
+                                    .map(|(ti, &tid)| {
+                                        let label = this
+                                            .display_tag_names
+                                            .get(&tid)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let dot_color = this
+                                            .tag_colors
+                                            .get(&tid)
+                                            .copied()
+                                            .unwrap_or_else(|| tag_color_for(None, ti));
+                                        (tid, label, dot_color)
+                                    })
+                                    .collect();
+                                let overflow_count =
+                                    ordered_tags.len().saturating_sub(MAX_LIST_TAGS);
+                                let overflow_tooltip = if overflow_count > 0 {
+                                    Some(
+                                        ordered_tags[MAX_LIST_TAGS..]
+                                            .iter()
+                                            .filter_map(|tid| this.display_tag_names.get(tid))
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    )
+                                } else {
+                                    None
+                                };
+
+                                let size_text = if is_missing {
+                                    "missing".to_string()
+                                } else if kind == EntryKind::Dir {
+                                    "—".to_string()
+                                } else {
+                                    item.size.map(format_bytes).unwrap_or_default()
+                                };
+                                let mtime_text = if is_missing || kind == EntryKind::Dir {
+                                    "—".to_string()
+                                } else {
+                                    item.mtime_ms
+                                        .map(format_mtime_compact)
+                                        .unwrap_or_else(|| "—".to_string())
+                                };
+
+                                let display_name = if browse_mode {
+                                    taggy_core::path::rel_name(&rel).to_string()
+                                } else {
+                                    rel.clone()
+                                };
+
+                                let item_for_menu = item.clone();
+                                let row = div()
+                                    .id(SharedString::from(format!("row-{rel}")))
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .h(px(ROW_H))
+                                    .px_2()
+                                    .gap_2()
+                                    .border_l_2()
+                                    .border_color(if is_focused {
+                                        c(ACCENT)
                                     } else {
-                                        Some(ExternalDragPayload::Files(FileDragPaths::new(files)))
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                    let mods = ev.modifiers();
-                                    if ev.click_count() >= 2 {
-                                        this.select_row(idx, false, false, cx);
-                                        this.open_selected_entry(cx);
+                                        rgba(0x00000000).into()
+                                    })
+                                    .cursor_pointer()
+                                    .bg(if is_selected {
+                                        c(BG_SELECTED)
                                     } else {
-                                        this.select_row(
-                                            idx,
-                                            mods.shift,
-                                            mods.platform || mods.control,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(
-                                    Icon::new(icon_name)
-                                        .with_size(Size::XSmall)
-                                        .flex_shrink_0()
-                                        .text_color(c(icon_color)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(c(if is_missing {
-                                            WARNING
+                                        c(BG_BASE)
+                                    })
+                                    .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            let k = ItemKey::from_browse(&item_for_menu);
+                                            if !this.selected_keys.contains(&k) {
+                                                this.select_row(idx, false, false, cx);
+                                            }
+                                            this.open_context_menu(
+                                                ContextMenuTarget::Entry(item_for_menu.clone()),
+                                                ev.position,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_drag(drag_payload, |drag, _, _, cx| {
+                                        cx.new(|_| drag.clone())
+                                    })
+                                    .external_drag_payload(move |drag: &DragEntries, _, _| {
+                                        let root = root_for_drag.as_ref()?;
+                                        let files: Vec<(PathBuf, bool)> = drag
+                                            .items
+                                            .iter()
+                                            .map(|(_, r, k)| {
+                                                (join_rel_path(root, r), *k == EntryKind::Dir)
+                                            })
+                                            .filter(|(p, _)| p.exists())
+                                            .collect();
+                                        if files.is_empty() {
+                                            None
                                         } else {
-                                            TEXT_PRIMARY
-                                        }))
-                                        .truncate()
-                                        .child(display_name),
-                                )
-                                .when_some(eid_opt, |el, tag_eid| {
-                                    el.when(!visible_tags.is_empty(), |e| {
-                                        e.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .min_w_0()
-                                                .max_w(px(320.0))
-                                                .children(visible_tags.into_iter().map(
-                                                    |(tid, label, dot)| {
-                                                        tag_pill(
+                                            Some(ExternalDragPayload::Files(FileDragPaths::new(
+                                                files,
+                                            )))
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                        let mods = ev.modifiers();
+                                        if ev.click_count() >= 2 {
+                                            this.select_row(idx, false, false, cx);
+                                            this.open_selected_entry(cx);
+                                        } else {
+                                            this.select_row(
+                                                idx,
+                                                mods.shift,
+                                                mods.platform || mods.control,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(icon_name)
+                                            .with_size(Size::XSmall)
+                                            .flex_shrink_0()
+                                            .text_color(c(icon_color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(c(if is_missing {
+                                                WARNING
+                                            } else {
+                                                TEXT_PRIMARY
+                                            }))
+                                            .truncate()
+                                            .child(display_name),
+                                    )
+                                    .when_some(eid_opt, |el, tag_eid| {
+                                        el.when(!visible_tags.is_empty(), |e| {
+                                            e.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .min_w_0()
+                                                    .max_w(px(320.0))
+                                                    .children(visible_tags.into_iter().map(
+                                                        |(tid, label, dot)| {
+                                                            tag_pill(
                                                             format!("epill-{tag_eid}-{tid}"),
                                                             label,
                                                             dot,
@@ -667,64 +683,67 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                                 }
                                                             },
                                                         ))
-                                                    },
-                                                ))
-                                                .when(overflow_count > 0, |row_tags| {
-                                                    let tip = overflow_tooltip
-                                                        .clone()
-                                                        .unwrap_or_default();
-                                                    row_tags.child(
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "epill-more-{tag_eid}"
-                                                            )))
-                                                            .flex_shrink_0()
-                                                            .h(px(16.0))
-                                                            .px(px(4.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .rounded(px(3.0))
-                                                            .bg(c(BG_ELEVATED))
-                                                            .border_1()
-                                                            .border_color(c(BORDER))
-                                                            .text_xs()
-                                                            .text_color(c(TEXT_MUTED))
-                                                            .tooltip(text_tooltip(tip))
-                                                            .child(format!("+{overflow_count}")),
-                                                    )
-                                                }),
-                                        )
+                                                        },
+                                                    ))
+                                                    .when(overflow_count > 0, |row_tags| {
+                                                        let tip = overflow_tooltip
+                                                            .clone()
+                                                            .unwrap_or_default();
+                                                        row_tags.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "epill-more-{tag_eid}"
+                                                                )))
+                                                                .flex_shrink_0()
+                                                                .h(px(16.0))
+                                                                .px(px(4.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .rounded(px(3.0))
+                                                                .bg(c(BG_ELEVATED))
+                                                                .border_1()
+                                                                .border_color(c(BORDER))
+                                                                .text_xs()
+                                                                .text_color(c(TEXT_MUTED))
+                                                                .tooltip(text_tooltip(tip))
+                                                                .child(format!(
+                                                                    "+{overflow_count}"
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                        })
                                     })
-                                })
-                                .child(
-                                    div()
-                                        .w(px(LIST_SIZE_COL_W))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_end()
-                                        .text_xs()
-                                        .text_color(c(if is_missing {
-                                            WARNING
-                                        } else {
-                                            TEXT_MUTED
-                                        }))
-                                        .child(size_text),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(LIST_MODIFIED_COL_W))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_end()
-                                        .font_family(mono_for_rows.clone())
-                                        .text_xs()
-                                        .text_color(c(TEXT_MUTED))
-                                        .child(mtime_text),
-                                );
-                            rows.push(row.into_any_element());
-                        }
-                        rows
-                    }),
+                                    .child(
+                                        div()
+                                            .w(px(LIST_SIZE_COL_W))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .text_xs()
+                                            .text_color(c(if is_missing {
+                                                WARNING
+                                            } else {
+                                                TEXT_MUTED
+                                            }))
+                                            .child(size_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(LIST_MODIFIED_COL_W))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .font_family(mono_for_rows.clone())
+                                            .text_xs()
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(mtime_text),
+                                    );
+                                rows.push(row.into_any_element());
+                            }
+                            rows
+                        },
+                    ),
                 )
                 .size_full()
                 .track_scroll(&app.list_scroll),

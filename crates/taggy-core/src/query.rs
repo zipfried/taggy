@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
+use crate::domain::{EntryKind, EntryStatus};
 use crate::error::Result;
 use crate::id::TagId;
-use crate::domain::{EntryKind, EntryStatus};
 use crate::path::join_rel_path;
 use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::{BrowseItem, MediaDimsCache, Workspace, sort_browse_items};
@@ -146,9 +146,7 @@ impl Term {
     pub fn needs_image_dims(&self) -> bool {
         matches!(
             self,
-            Term::ImageResolution { .. }
-                | Term::ImageOrientation(_)
-                | Term::NotImageOrientation(_)
+            Term::ImageResolution { .. } | Term::ImageOrientation(_) | Term::NotImageOrientation(_)
         )
     }
 }
@@ -769,7 +767,11 @@ impl Workspace {
                 if !matches_dir_scope(&item.rel_path, scope) {
                     continue;
                 }
-                let managed_id = self.state.present_path_to_entry.get(&item.rel_path).copied();
+                let managed_id = self
+                    .state
+                    .present_path_to_entry
+                    .get(&item.rel_path)
+                    .copied();
                 let explicit = managed_id
                     .map(|eid| self.state.active_entry_tags(eid))
                     .unwrap_or(&[]);
@@ -1371,20 +1373,26 @@ mod tests {
         meta_cache.insert("notes.md".into(), (128, t_2024));
 
         ws.upsert_media_dims(&[
-            ("wide.png".into(), 2 * 1024 * 1024, t_2025, Some((3840, 2160))),
+            (
+                "wide.png".into(),
+                2 * 1024 * 1024,
+                t_2025,
+                Some((3840, 2160)),
+            ),
             ("tall.jxl".into(), 500 * 1024, t_2024, Some((1080, 1920))),
             ("sq.webp".into(), 1024, t_2025, Some((800, 800))),
         ])
         .unwrap();
         let media = ws.load_media_dims_cache().unwrap();
 
-        let paths = |q: &str, mc: &HashMap<String, (u64, i64)>, md: &MediaDimsCache| -> Vec<String> {
-            let spec = ws.parse_query(q).unwrap();
-            ws.eval_query(&spec, &disk, mc, md)
-                .into_iter()
-                .map(|r| r.rel_path)
-                .collect()
-        };
+        let paths =
+            |q: &str, mc: &HashMap<String, (u64, i64)>, md: &MediaDimsCache| -> Vec<String> {
+                let spec = ws.parse_query(q).unwrap();
+                ws.eval_query(&spec, &disk, mc, md)
+                    .into_iter()
+                    .map(|r| r.rel_path)
+                    .collect()
+            };
 
         assert_eq!(paths("ext:png", &meta_cache, &media), vec!["wide.png"]);
         assert_eq!(
@@ -1437,16 +1445,14 @@ mod tests {
             paths("orientation:landscape", &meta_cache, &media),
             vec!["wide.png"]
         );
+        assert_eq!(paths("is:portrait", &meta_cache, &media), vec!["tall.jxl"]);
+        assert_eq!(paths("aspect:square", &meta_cache, &media), vec!["sq.webp"]);
         assert_eq!(
-            paths("is:portrait", &meta_cache, &media),
-            vec!["tall.jxl"]
-        );
-        assert_eq!(
-            paths("aspect:square", &meta_cache, &media),
-            vec!["sq.webp"]
-        );
-        assert_eq!(
-            paths("-orientation:landscape ext:png,jxl,webp", &meta_cache, &media),
+            paths(
+                "-orientation:landscape ext:png,jxl,webp",
+                &meta_cache,
+                &media
+            ),
             vec!["sq.webp", "tall.jxl"]
         );
 
@@ -1501,15 +1507,21 @@ mod tests {
         assert_eq!(paths_and, vec!["a.wav"]);
         assert_eq!(out_and.warnings, warns_and);
 
-        let (spec_or, warns_or) = ws.parse_query_with_warnings("drums | -nonexistent").unwrap();
+        let (spec_or, warns_or) = ws
+            .parse_query_with_warnings("drums | -nonexistent")
+            .unwrap();
         assert_eq!(warns_or, vec!["Unknown tag '-nonexistent'"]);
         let out_or = ws.query_output(&spec_or).unwrap();
         assert_eq!(out_or.total_matched, 2);
 
         // Malformed structured filters surface warnings; incomplete ones do not.
-        let (_, w_bad) = ws.parse_query_with_warnings("size:abc res:nope orientation:diag").unwrap();
+        let (_, w_bad) = ws
+            .parse_query_with_warnings("size:abc res:nope orientation:diag")
+            .unwrap();
         assert_eq!(w_bad.len(), 3);
-        let (_, w_inc) = ws.parse_query_with_warnings("ext: size:> date:2025- res:").unwrap();
+        let (_, w_inc) = ws
+            .parse_query_with_warnings("ext: size:> date:2025- res:")
+            .unwrap();
         assert!(w_inc.is_empty());
     }
 

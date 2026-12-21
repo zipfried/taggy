@@ -1,11 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::component::{Icon, IconName, Sizable, Size};
-use gpui_kit::{
-    AnyElement, AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
-    px, uniform_list,
-};
 use crate::model::{
     ContextMenuTarget, DragEntries, DragTag, ModalKind, SidebarMode, SidebarTagRow,
 };
@@ -15,6 +9,12 @@ use crate::theme::{
     BG_SURFACE, BORDER, DANGER, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, tag_color_for,
 };
 use crate::views::components::{empty_state, text_tooltip, text_tooltip_with_kbd};
+use gpui_kit::component::{Icon, IconName, Sizable, Size};
+use gpui_kit::{
+    AnyElement, AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px, uniform_list,
+};
 
 const MAX_VISUAL_DEPTH: usize = 6;
 
@@ -741,10 +741,12 @@ fn render_tag_row(
                                 })
                                 .with_size(Size::XSmall),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_tag_expanded(tid, cx);
-                            }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_tag_expanded(tid, cx);
+                                },
+                            ))
                         }),
                 )
                 .child(
@@ -842,7 +844,11 @@ fn tab_pill(
         .rounded(px(3.0))
         .cursor_pointer()
         .text_xs()
-        .bg(if active { c(BG_ELEVATED) } else { c(BG_SURFACE) })
+        .bg(if active {
+            c(BG_ELEVATED)
+        } else {
+            c(BG_SURFACE)
+        })
         .text_color(c(if active { TEXT_PRIMARY } else { TEXT_MUTED }))
         .hover(move |s| {
             let s = s.text_color(c(TEXT_PRIMARY));

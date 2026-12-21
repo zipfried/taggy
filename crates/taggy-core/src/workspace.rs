@@ -10,7 +10,9 @@ use crate::db::{
     load_media_dims_cache, load_media_meta_cache, load_recent_tags, open_db, rename_media_meta,
     upsert_media_dims, upsert_media_meta, upsert_recent_tag,
 };
-use crate::domain::{DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState};
+use crate::domain::{
+    DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState,
+};
 use crate::error::{Result, TaggyError};
 use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
 use crate::id::{EntryId, TagId};
@@ -183,9 +185,8 @@ impl Workspace {
         if self.recent_tags.len() > MAX_RECENT_TAGS {
             let mut entries: Vec<(TagId, i64)> =
                 self.recent_tags.iter().map(|(&id, &t)| (id, t)).collect();
-            entries.sort_by(|(a_id, a_ts), (b_id, b_ts)| {
-                b_ts.cmp(a_ts).then_with(|| a_id.cmp(b_id))
-            });
+            entries
+                .sort_by(|(a_id, a_ts), (b_id, b_ts)| b_ts.cmp(a_ts).then_with(|| a_id.cmp(b_id)));
             entries.truncate(MAX_RECENT_TAGS);
             self.recent_tags = entries.into_iter().collect();
         }
@@ -199,7 +200,11 @@ impl Workspace {
 
     /// Atomically commit a user-initiated mutation to SQLite, update in-memory state,
     /// and push an entry onto the bounded Undo stack.
-    pub(crate) fn commit_patch(&mut self, patch: DomainPatch, label: impl Into<String>) -> Result<()> {
+    pub(crate) fn commit_patch(
+        &mut self,
+        patch: DomainPatch,
+        label: impl Into<String>,
+    ) -> Result<()> {
         if patch.is_empty() {
             return Ok(());
         }
@@ -429,8 +434,15 @@ impl Workspace {
                 (t.sort_order, name, t.id)
             })
             .collect();
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-        items.into_iter().map(|(order, _, id)| (id, order)).collect()
+        items.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        items
+            .into_iter()
+            .map(|(order, _, id)| (id, order))
+            .collect()
     }
 
     fn next_sort_order(&self, parent_id: Option<TagId>) -> i64 {
@@ -884,14 +896,9 @@ impl Workspace {
                 removed_tag_ids.insert(tag_id);
 
                 if !current.is_divider {
-                    deleted_entries.extend(
-                        self.state
-                            .explicit_tags
-                            .iter()
-                            .filter_map(|(&eid, tags)| {
-                                (tags.len() == 1 && tags[0] == tag_id).then_some(eid)
-                            }),
-                    );
+                    deleted_entries.extend(self.state.explicit_tags.iter().filter_map(
+                        |(&eid, tags)| (tags.len() == 1 && tags[0] == tag_id).then_some(eid),
+                    ));
                 }
             }
             DeleteTagMode::Cascade => {
@@ -916,16 +923,12 @@ impl Workspace {
                 }
 
                 if !desc_non_dividers.is_empty() {
-                    deleted_entries.extend(
-                        self.state
-                            .explicit_tags
-                            .iter()
-                            .filter_map(|(&eid, tags)| {
-                                (!tags.is_empty()
-                                    && tags.iter().all(|t| desc_non_dividers.contains(t)))
+                    deleted_entries.extend(self.state.explicit_tags.iter().filter_map(
+                        |(&eid, tags)| {
+                            (!tags.is_empty() && tags.iter().all(|t| desc_non_dividers.contains(t)))
                                 .then_some(eid)
-                            }),
-                    );
+                        },
+                    ));
                 }
             }
         }
@@ -1012,18 +1015,14 @@ impl Workspace {
         for eid in entries {
             // Canonical antichain: only add target if no descendant of target is already on eid
             // (other than source itself, which is being removed).
-            let already_covered = self
-                .state
-                .active_entry_tags(eid)
-                .iter()
-                .any(|&et| {
-                    et != source
-                        && self
-                            .state
-                            .ancestors
-                            .get(&et)
-                            .is_some_and(|ancs| ancs.contains(&target))
-                });
+            let already_covered = self.state.active_entry_tags(eid).iter().any(|&et| {
+                et != source
+                    && self
+                        .state
+                        .ancestors
+                        .get(&et)
+                        .is_some_and(|ancs| ancs.contains(&target))
+            });
             if !already_covered {
                 if let Some(target_ancs) = self.state.ancestors.get(&target) {
                     for &et in self.state.active_entry_tags(eid) {
@@ -1635,7 +1634,12 @@ impl Workspace {
         self.state
             .present_path_to_entry
             .iter()
-            .map(|(rel, &eid)| (rel.clone(), (eid, self.state.active_entry_tags(eid).to_vec())))
+            .map(|(rel, &eid)| {
+                (
+                    rel.clone(),
+                    (eid, self.state.active_entry_tags(eid).to_vec()),
+                )
+            })
             .collect()
     }
 }
@@ -1724,13 +1728,37 @@ mod tests {
         ws.tag_entry(e, foo).unwrap();
         assert_eq!(ws.entry_explicit_tags(e), vec![bar]);
 
-        assert_eq!(ws.tag_counts()[&foo], TagCounts { subtree: 1, direct: 0 });
-        assert_eq!(ws.tag_counts()[&bar], TagCounts { subtree: 1, direct: 1 });
+        assert_eq!(
+            ws.tag_counts()[&foo],
+            TagCounts {
+                subtree: 1,
+                direct: 0
+            }
+        );
+        assert_eq!(
+            ws.tag_counts()[&bar],
+            TagCounts {
+                subtree: 1,
+                direct: 1
+            }
+        );
 
         ws.promote_entry_tag_to_parent(e, bar).unwrap();
         assert_eq!(ws.entry_explicit_tags(e), vec![foo]);
-        assert_eq!(ws.tag_counts()[&foo], TagCounts { subtree: 1, direct: 1 });
-        assert_eq!(ws.tag_counts()[&bar], TagCounts { subtree: 0, direct: 0 });
+        assert_eq!(
+            ws.tag_counts()[&foo],
+            TagCounts {
+                subtree: 1,
+                direct: 1
+            }
+        );
+        assert_eq!(
+            ws.tag_counts()[&bar],
+            TagCounts {
+                subtree: 0,
+                direct: 0
+            }
+        );
 
         ws.promote_entry_tag_to_parent(e, foo).unwrap();
         assert!(ws.state().present_path_to_entry.is_empty());
@@ -1746,7 +1774,10 @@ mod tests {
         let a1 = ws.ensure_tag_path("a/1").unwrap();
         let b = ws.ensure_tag_path("b").unwrap();
 
-        assert!(matches!(ws.move_tag(a, Some(a1)), Err(TaggyError::CycleDetected)));
+        assert!(matches!(
+            ws.move_tag(a, Some(a1)),
+            Err(TaggyError::CycleDetected)
+        ));
 
         let e = ws.tag_path("track.wav", EntryKind::File, a).unwrap();
         ws.tag_entry(e, b).unwrap();
@@ -2061,7 +2092,10 @@ mod tests {
         // tag_path & tag_paths (batch = single undo step)
         let e1 = ws.tag_path("a.wav", EntryKind::File, root_tag).unwrap();
         let ids = ws
-            .tag_paths(&[("a.wav", EntryKind::File), ("b.wav", EntryKind::File)], child_tag)
+            .tag_paths(
+                &[("a.wav", EntryKind::File), ("b.wav", EntryKind::File)],
+                child_tag,
+            )
             .unwrap();
         assert_eq!(ids.len(), 2);
         let e2 = ids[1];

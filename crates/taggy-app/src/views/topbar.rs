@@ -536,8 +536,20 @@ fn list_view_glyph() -> impl IntoElement {
                 .flex()
                 .items_center()
                 .gap(px(2.0))
-                .child(div().w(px(2.0)).h(px(1.5)).rounded(px(0.5)).bg(c(TEXT_SECONDARY)))
-                .child(div().flex_1().h(px(1.5)).rounded(px(0.5)).bg(c(TEXT_SECONDARY)))
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h(px(1.5))
+                        .rounded(px(0.5))
+                        .bg(c(TEXT_SECONDARY)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(1.5))
+                        .rounded(px(0.5))
+                        .bg(c(TEXT_SECONDARY)),
+                )
         }))
 }
 
@@ -558,15 +570,19 @@ fn icon_btn(
         .h(px(24.0))
         .rounded(px(3.0))
         .cursor_pointer()
-        .bg(if active { c(BG_ELEVATED) } else { c(BG_SURFACE) })
-        .text_color(c(if active || busy { ACCENT } else { TEXT_SECONDARY }))
+        .bg(if active {
+            c(BG_ELEVATED)
+        } else {
+            c(BG_SURFACE)
+        })
+        .text_color(c(if active || busy {
+            ACCENT
+        } else {
+            TEXT_SECONDARY
+        }))
         .hover(move |s| {
-            s.bg(c(if active {
-                BG_ELEVATED_HOVER
-            } else {
-                BG_HOVER
-            }))
-            .text_color(c(if busy { ACCENT } else { TEXT_PRIMARY }))
+            s.bg(c(if active { BG_ELEVATED_HOVER } else { BG_HOVER }))
+                .text_color(c(if busy { ACCENT } else { TEXT_PRIMARY }))
         })
         .child(Icon::new(icon).with_size(Size::XSmall))
         .on_click(on_click)

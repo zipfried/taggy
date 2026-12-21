@@ -2,9 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui_kit::{App, Context, PathPromptOptions, Window};
-use taggy_core::{
-    DeleteTagMode, EntryId, EntryKind, EntryStatus, Term, path::normalize_rel_path,
-};
+use taggy_core::{DeleteTagMode, EntryId, EntryKind, EntryStatus, Term, path::normalize_rel_path};
 
 use crate::model::{ConfirmAction, FlashSeverity, ItemKey, ModalKind, ViewMode};
 use crate::state::TaggyApp;
@@ -32,9 +30,7 @@ impl TaggyApp {
         self.recent
             .recent
             .iter()
-            .filter(|p| {
-                lower.is_empty() || p.display().to_string().to_lowercase().contains(&lower)
-            })
+            .filter(|p| lower.is_empty() || p.display().to_string().to_lowercase().contains(&lower))
             .cloned()
             .collect()
     }
@@ -106,11 +102,8 @@ impl TaggyApp {
                 .then_with(|| a_path.to_lowercase().cmp(&b_path.to_lowercase()))
         });
         out.truncate(12);
-        let exact = !lower.is_empty()
-            && self
-                .tag_paths
-                .values()
-                .any(|fp| fp.to_lowercase() == lower);
+        let exact =
+            !lower.is_empty() && self.tag_paths.values().any(|fp| fp.to_lowercase() == lower);
         let mut candidates: Vec<QuickTagCandidate> = out
             .into_iter()
             .map(|(_, ts, path)| QuickTagCandidate::Existing {

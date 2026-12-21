@@ -167,22 +167,19 @@ impl WorkspaceWatcher {
                     .into_iter()
                     .collect();
 
-            let to_remove: Vec<PathBuf> = self
-                .dynamic_dirs
-                .difference(&desired)
-                .cloned()
-                .collect();
+            let to_remove: Vec<PathBuf> = self.dynamic_dirs.difference(&desired).cloned().collect();
             for dir in to_remove {
                 let _ = self.watcher.unwatch(&dir);
                 self.dynamic_dirs.remove(&dir);
             }
 
-            let to_add: Vec<PathBuf> = desired
-                .difference(&self.dynamic_dirs)
-                .cloned()
-                .collect();
+            let to_add: Vec<PathBuf> = desired.difference(&self.dynamic_dirs).cloned().collect();
             for dir in to_add {
-                if self.watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                if self
+                    .watcher
+                    .watch(&dir, RecursiveMode::NonRecursive)
+                    .is_ok()
+                {
                     self.dynamic_dirs.insert(dir);
                 }
             }

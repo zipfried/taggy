@@ -168,9 +168,8 @@ pub fn is_domain_empty(conn: &Connection) -> Result<bool> {
 pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
     let mut tags: HashMap<TagId, TagState> = HashMap::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, parent_id, color, is_divider, sort_order FROM tags",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT id, name, parent_id, color, is_divider, sort_order FROM tags")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -221,8 +220,17 @@ pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
             ))
         })?;
         for row in rows {
-            let (id_s, rel_path, kind_s, status_s, size, mtime_ms, quick_hash, content_hash, dir_sig) =
-                row?;
+            let (
+                id_s,
+                rel_path,
+                kind_s,
+                status_s,
+                size,
+                mtime_ms,
+                quick_hash,
+                content_hash,
+                dir_sig,
+            ) = row?;
             let Ok(id) = EntryId::from_str(&id_s) else {
                 continue;
             };
@@ -246,9 +254,7 @@ pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
     let mut entry_tags: HashSet<(EntryId, TagId)> = HashSet::new();
     {
         let mut stmt = conn.prepare("SELECT entry_id, tag_id FROM entry_tags")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (es, ts) = row?;
             if let (Ok(eid), Ok(tid)) = (EntryId::from_str(&es), TagId::from_str(&ts))
@@ -329,11 +335,7 @@ pub fn replace_domain_state(conn: &mut Connection, state: &DomainState) -> Resul
 /// Atomically persist a `DomainPatch` (`forward = true` applies after-state; `false` restores before-state)
 /// in a single SQLite transaction. Preserves `entry_tags` on entry updates and avoids `UNIQUE(rel_path)`
 /// collisions during swaps/renames.
-pub fn apply_domain_patch(
-    conn: &mut Connection,
-    patch: &DomainPatch,
-    forward: bool,
-) -> Result<()> {
+pub fn apply_domain_patch(conn: &mut Connection, patch: &DomainPatch, forward: bool) -> Result<()> {
     if patch.is_empty() {
         return Ok(());
     }
@@ -913,10 +915,16 @@ mod tests {
         .unwrap();
 
         // upsert_media_dims with same size/mtime preserves duration_ms.
-        upsert_media_dims(&mut conn, &[("dir/clip.mp4".into(), 500, 42, Some((1920, 1080)))])
-            .unwrap();
+        upsert_media_dims(
+            &mut conn,
+            &[("dir/clip.mp4".into(), 500, 42, Some((1920, 1080)))],
+        )
+        .unwrap();
         assert_eq!(
-            get_media_meta(&conn, "dir/clip.mp4").unwrap().unwrap().duration_ms,
+            get_media_meta(&conn, "dir/clip.mp4")
+                .unwrap()
+                .unwrap()
+                .duration_ms,
             Some(12_345)
         );
 
@@ -935,10 +943,16 @@ mod tests {
         );
 
         // upsert_media_dims with changed size clears stale duration_ms.
-        upsert_media_dims(&mut conn, &[("renamed/clip.mp4".into(), 999, 42, Some((1280, 720)))])
-            .unwrap();
+        upsert_media_dims(
+            &mut conn,
+            &[("renamed/clip.mp4".into(), 999, 42, Some((1280, 720)))],
+        )
+        .unwrap();
         assert_eq!(
-            get_media_meta(&conn, "renamed/clip.mp4").unwrap().unwrap().duration_ms,
+            get_media_meta(&conn, "renamed/clip.mp4")
+                .unwrap()
+                .unwrap()
+                .duration_ms,
             None
         );
 

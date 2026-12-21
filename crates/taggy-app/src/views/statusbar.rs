@@ -44,8 +44,12 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                 .when(truncated, |el| el.text_color(c(WARNING)))
                 .child(count_label),
         )
-        .when(scanning, |el| el.child(div().flex_shrink_0().child("scanning…")))
-        .when(probing, |el| el.child(div().flex_shrink_0().child("indexing…")))
+        .when(scanning, |el| {
+            el.child(div().flex_shrink_0().child("scanning…"))
+        })
+        .when(probing, |el| {
+            el.child(div().flex_shrink_0().child("indexing…"))
+        })
         .when(missing_count > 0, |el| {
             el.child(
                 div()
@@ -63,25 +67,20 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                     })),
             )
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .when_some(flash, |el, flash| {
-                    let color = match flash.severity {
-                        FlashSeverity::Info => TEXT_SECONDARY,
-                        FlashSeverity::Warn => WARNING,
-                        FlashSeverity::Error => DANGER,
-                    };
-                    el.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(c(color))
-                            .child(flash.message),
-                    )
-                }),
-        )
+        .child(div().flex_1().min_w_0().when_some(flash, |el, flash| {
+            let color = match flash.severity {
+                FlashSeverity::Info => TEXT_SECONDARY,
+                FlashSeverity::Warn => WARNING,
+                FlashSeverity::Error => DANGER,
+            };
+            el.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(c(color))
+                    .child(flash.message),
+            )
+        }))
         .when(selected_count > 0, |el| {
             el.child(
                 div()

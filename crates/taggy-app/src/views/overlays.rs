@@ -81,7 +81,10 @@ fn footer_hint(items: Vec<(&'static str, &'static str)>) -> impl IntoElement {
         }))
 }
 
-pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<gpui_kit::AnyElement> {
+pub fn render_overlay(
+    app: &mut TaggyApp,
+    cx: &mut Context<TaggyApp>,
+) -> Option<gpui_kit::AnyElement> {
     let modal = app.modal.clone();
     if modal == ModalKind::None {
         return None;
@@ -109,7 +112,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 440.0,
                 title,
                 None,
-                div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(c(ACCENT))
+                    .child("#")
+                    .into_any_element(),
                 true,
             )
         }
@@ -117,7 +124,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             440.0,
             "Commands".to_string(),
             None,
-            div().text_xs().text_color(c(ACCENT)).child(">").into_any_element(),
+            div()
+                .text_xs()
+                .text_color(c(ACCENT))
+                .child(">")
+                .into_any_element(),
             true,
         ),
         ModalKind::QuickJump => (
@@ -144,7 +155,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             360.0,
             "New Folder".to_string(),
             app.active_dir.clone(),
-            div().text_xs().text_color(c(TEXT_MUTED)).child("/").into_any_element(),
+            div()
+                .text_xs()
+                .text_color(c(TEXT_MUTED))
+                .child("/")
+                .into_any_element(),
             true,
         ),
         ModalKind::NewTag(parent_id) => {
@@ -153,7 +168,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 360.0,
                 "New Tag".to_string(),
                 parent_badge,
-                div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(c(ACCENT))
+                    .child("#")
+                    .into_any_element(),
                 true,
             )
         }
@@ -172,7 +191,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                     "Rename Tag".to_string()
                 },
                 ctx_badge,
-                div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(c(ACCENT))
+                    .child("#")
+                    .into_any_element(),
                 true,
             )
         }
@@ -182,7 +205,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 360.0,
                 "Tag Color".to_string(),
                 ctx_badge,
-                div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(c(ACCENT))
+                    .child("#")
+                    .into_any_element(),
                 true,
             )
         }
@@ -191,13 +218,22 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 .tag_paths
                 .get(tid)
                 .cloned()
-                .or_else(|| app.tags.iter().find(|t| t.id == *tid).map(|t| t.name.clone()))
+                .or_else(|| {
+                    app.tags
+                        .iter()
+                        .find(|t| t.id == *tid)
+                        .map(|t| t.name.clone())
+                })
                 .unwrap_or_else(|| "tag".to_string());
             (
                 400.0,
                 format!("Merge \"{src_name}\" into…"),
                 None,
-                div().text_xs().text_color(c(ACCENT)).child("→").into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(c(ACCENT))
+                    .child("→")
+                    .into_any_element(),
                 true,
             )
         }
@@ -205,7 +241,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             420.0,
             "Relink Missing Entry".to_string(),
             None,
-            div().text_xs().text_color(c(ACCENT)).child("→").into_any_element(),
+            div()
+                .text_xs()
+                .text_color(c(ACCENT))
+                .child("→")
+                .into_any_element(),
             true,
         ),
         ModalKind::RenamePath(rel) => {
@@ -234,664 +274,649 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
         ModalKind::None => return None,
     };
 
-    let (body, footer): (Option<gpui_kit::AnyElement>, Option<gpui_kit::AnyElement>) =
-        match modal.clone() {
-            ModalKind::None => return None,
-            ModalKind::QuickTag => {
-                let candidates = app.quick_tag_candidates(&query);
-                let selection_tags = app.quick_tag_selection_tags();
+    let (body, footer): (Option<gpui_kit::AnyElement>, Option<gpui_kit::AnyElement>) = match modal
+        .clone()
+    {
+        ModalKind::None => return None,
+        ModalKind::QuickTag => {
+            let candidates = app.quick_tag_candidates(&query);
+            let selection_tags = app.quick_tag_selection_tags();
 
-                let el = div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .id("qt-list")
-                            .flex()
-                            .flex_col()
-                            .max_h(px(260.0))
-                            .overflow_y_scroll()
-                            .border_t_1()
-                            .border_color(c(BORDER))
-                            .when(candidates.is_empty(), |el| {
-                                el.child(empty_list_row("No matches"))
-                            })
-                            .children(candidates.into_iter().enumerate().map(|(i, cand)| {
-                                let target = cand.text().to_string();
-                                let (label, is_create, is_recent) = match cand {
-                                    QuickTagCandidate::Existing { path, recent } => {
-                                        (path, false, recent)
-                                    }
-                                    QuickTagCandidate::CreateNew(s) => (format!("+ {s}"), true, false),
-                                };
-                                let is_cur = i == cursor;
-                                div()
-                                    .id(SharedString::from(format!("qt-item-{i}")))
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .h(px(24.0))
-                                    .px_2()
-                                    .cursor_pointer()
-                                    .bg(if is_cur {
-                                        c(BG_SELECTED)
-                                    } else {
-                                        c(BG_SURFACE)
-                                    })
-                                    .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                                    .text_xs()
-                                    .text_color(c(if is_create { ACCENT } else { TEXT_PRIMARY }))
-                                    .child(div().min_w_0().truncate().child(label))
-                                    .when(is_recent, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px_1()
-                                                .rounded(px(2.0))
-                                                .bg(c(BG_ELEVATED))
-                                                .text_xs()
-                                                .text_color(c(TEXT_MUTED))
-                                                .child("recent"),
-                                        )
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.apply_quick_tag_text(&target, cx);
-                                        this.close_modal(window, cx);
-                                    }))
-                            })),
-                    )
-                    .when(!selection_tags.is_empty(), |el| {
-                        let entity = cx.entity().clone();
-                        el.child(
+            let el = div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("qt-list")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(c(BORDER))
+                        .when(candidates.is_empty(), |el| {
+                            el.child(empty_list_row("No matches"))
+                        })
+                        .children(candidates.into_iter().enumerate().map(|(i, cand)| {
+                            let target = cand.text().to_string();
+                            let (label, is_create, is_recent) = match cand {
+                                QuickTagCandidate::Existing { path, recent } => {
+                                    (path, false, recent)
+                                }
+                                QuickTagCandidate::CreateNew(s) => (format!("+ {s}"), true, false),
+                            };
+                            let is_cur = i == cursor;
                             div()
+                                .id(SharedString::from(format!("qt-item-{i}")))
                                 .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .px_2()
-                                .py_1()
-                                .border_t_1()
-                                .border_color(c(BORDER))
-                                .children(selection_tags.into_iter().enumerate().map(
-                                    |(idx, (tag, count, total))| {
-                                        let tid = tag.id;
-                                        let full = app
-                                            .tag_paths
-                                            .get(&tid)
-                                            .cloned()
-                                            .unwrap_or_else(|| tag.name.clone());
-                                        let color = app
-                                            .tag_colors
-                                            .get(&tid)
-                                            .copied()
-                                            .unwrap_or_else(|| {
-                                                tag_color_for(tag.color.as_deref(), idx)
-                                            });
-                                        let e_promote = entity.clone();
-                                        let e_remove = entity.clone();
-                                        let mut pill = tag_pill(
-                                            SharedString::from(format!("qt-cur-{tid}")),
-                                            full,
-                                            color,
-                                        )
-                                        .has_parent(tag.parent_id.is_some())
-                                        .on_promote(move |_, _, cx| {
-                                            e_promote.update(cx, |this, cx| {
-                                                this.promote_selected_entries_tag(tid, cx);
-                                            });
-                                        })
-                                        .on_remove(move |_, _, cx| {
-                                            e_remove.update(cx, |this, cx| {
-                                                this.untag_selected_entries(tid, cx);
-                                            });
-                                        });
-                                        if total > 1 {
-                                            pill = pill.count_label(format!("{count}/{total}"));
-                                        }
-                                        pill
-                                    },
-                                )),
-                        )
-                    })
-                    .into_any_element();
-                let hint = footer_hint(vec![
-                    ("Tab", "complete"),
-                    ("Shift+Enter", "add & keep"),
-                    ("Enter", "apply"),
-                    ("Esc", "close"),
-                ])
-                .into_any_element();
-                (Some(el), Some(hint))
-            }
-            ModalKind::CommandPalette => {
-                let cmds = app.filtered_commands(&trimmed);
-                let el = div()
-                    .id("cmd-list")
-                    .flex()
-                    .flex_col()
-                    .max_h(px(300.0))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(c(BORDER))
-                    .when(cmds.is_empty(), |el| el.child(empty_list_row("No matches")))
-                    .children(cmds.into_iter().enumerate().map(|(i, cmd)| {
-                        let id = cmd.id;
-                        let is_cur = i == cursor;
-                        div()
-                            .id(SharedString::from(format!("cmd-{i}")))
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .h(px(26.0))
-                            .px_2()
-                            .cursor_pointer()
-                            .bg(if is_cur {
-                                c(BG_SELECTED)
-                            } else {
-                                c(BG_SURFACE)
-                            })
-                            .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                            .text_xs()
-                            .text_color(c(TEXT_PRIMARY))
-                            .child(div().min_w_0().truncate().child(cmd.label))
-                            .when_some(cmd.shortcut, |el, sc| el.child(kbd_badge(sc)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_modal(window, cx);
-                                this.run_command(id, window, cx);
-                            }))
-                    }))
-                    .into_any_element();
-                let hint = footer_hint(vec![("Enter", "run"), ("Esc", "close")]).into_any_element();
-                (Some(el), Some(hint))
-            }
-            ModalKind::QuickJump => {
-                let items = app.filtered_quick_jump(&trimmed);
-                let el = div()
-                    .id("qj-list")
-                    .flex()
-                    .flex_col()
-                    .max_h(px(300.0))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(c(BORDER))
-                    .when(items.is_empty(), |el| el.child(empty_list_row("No matches")))
-                    .children(items.into_iter().enumerate().map(|(i, item)| {
-                        let is_cur = i == cursor;
-                        let (label, icon_el): (String, gpui_kit::AnyElement) = match &item {
-                            QuickJumpItem::Path { rel_path, is_dir } => (
-                                rel_path.clone(),
-                                Icon::new(if *is_dir {
-                                    IconName::Folder
-                                } else {
-                                    IconName::File
-                                })
-                                .with_size(Size::XSmall)
                                 .flex_shrink_0()
-                                .text_color(c(if *is_dir { ACCENT } else { TEXT_MUTED }))
-                                .into_any_element(),
-                            ),
-                            QuickJumpItem::Tag(tid) => (
-                                app.tag_paths.get(tid).cloned().unwrap_or_default(),
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(14.0))
-                                    .text_center()
-                                    .text_color(c(ACCENT))
-                                    .child("#")
-                                    .into_any_element(),
-                            ),
-                        };
-                        div()
-                            .id(SharedString::from(format!("qj-{i}")))
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .h(px(24.0))
-                            .px_2()
-                            .gap_2()
-                            .cursor_pointer()
-                            .bg(if is_cur {
-                                c(BG_SELECTED)
-                            } else {
-                                c(BG_SURFACE)
-                            })
-                            .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                            .text_xs()
-                            .child(icon_el)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .child(label),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.jump_to_quick_item(item.clone(), window, cx);
-                            }))
-                    }))
-                    .into_any_element();
-                let hint = footer_hint(vec![("Enter", "open"), ("Esc", "close")]).into_any_element();
-                (Some(el), Some(hint))
-            }
-            ModalKind::SwitchWorkspace => {
-                let recents = app.filtered_recent_workspaces(&query);
-                let el = div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .id("ws-list")
-                            .flex()
-                            .flex_col()
-                            .max_h(px(260.0))
-                            .overflow_y_scroll()
-                            .border_t_1()
-                            .border_color(c(BORDER))
-                            .when(recents.is_empty(), |el| {
-                                el.child(empty_list_row("No recent workspaces"))
-                            })
-                            .children(recents.into_iter().enumerate().map(|(i, path)| {
-                                let is_cur = i == cursor;
-                                let exists = path.exists();
-                                let name = path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("workspace")
-                                    .to_string();
-                                let display = path.display().to_string();
-                                let path_click = path.clone();
-                                div()
-                                    .id(SharedString::from(format!("ws-item-{i}")))
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .h(px(36.0))
-                                    .px_2()
-                                    .cursor_pointer()
-                                    .bg(if is_cur {
-                                        c(BG_SELECTED)
-                                    } else {
-                                        c(BG_SURFACE)
-                                    })
-                                    .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                                    .child(
-                                        Icon::new(if exists {
-                                            IconName::Folder
-                                        } else {
-                                            IconName::TriangleAlert
-                                        })
-                                        .with_size(Size::XSmall)
-                                        .flex_shrink_0()
-                                        .text_color(c(if exists { TEXT_MUTED } else { WARNING })),
-                                    )
-                                    .child(
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .h(px(24.0))
+                                .px_2()
+                                .cursor_pointer()
+                                .bg(if is_cur {
+                                    c(BG_SELECTED)
+                                } else {
+                                    c(BG_SURFACE)
+                                })
+                                .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
+                                .text_xs()
+                                .text_color(c(if is_create { ACCENT } else { TEXT_PRIMARY }))
+                                .child(div().min_w_0().truncate().child(label))
+                                .when(is_recent, |el| {
+                                    el.child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(c(if exists {
-                                                        TEXT_PRIMARY
-                                                    } else {
-                                                        TEXT_MUTED
-                                                    }))
-                                                    .truncate()
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(c(TEXT_MUTED))
-                                                    .truncate()
-                                                    .child(display),
-                                            ),
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(px(2.0))
+                                            .bg(c(BG_ELEVATED))
+                                            .text_xs()
+                                            .text_color(c(TEXT_MUTED))
+                                            .child("recent"),
                                     )
-                                    .when(!exists, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px_1()
-                                                .rounded(px(2.0))
-                                                .bg(c(BG_DANGER_SUBTLE))
-                                                .text_xs()
-                                                .text_color(c(WARNING))
-                                                .child("missing"),
-                                        )
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.close_modal(window, cx);
-                                        this.open_workspace_path(&path_click, cx);
-                                    }))
-                            })),
-                    )
-                    .child(
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_quick_tag_text(&target, cx);
+                                    this.close_modal(window, cx);
+                                }))
+                        })),
+                )
+                .when(!selection_tags.is_empty(), |el| {
+                    let entity = cx.entity().clone();
+                    el.child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_wrap()
+                            .gap_1()
                             .px_2()
                             .py_1()
                             .border_t_1()
                             .border_color(c(BORDER))
-                            .child(
-                                div()
-                                    .id("ws-open-folder")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_2()
-                                    .h(px(24.0))
-                                    .rounded(px(3.0))
-                                    .cursor_pointer()
-                                    .bg(c(BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(c(BORDER_STRONG))
-                                    .text_xs()
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).border_color(c(ACCENT)))
-                                    .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
-                                    .child("Open Folder…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_modal(window, cx);
-                                        this.prompt_open_workspace(cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(kbd_badge("Enter"))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(c(TEXT_MUTED))
-                                                    .child("open"),
-                                            ),
+                            .children(selection_tags.into_iter().enumerate().map(
+                                |(idx, (tag, count, total))| {
+                                    let tid = tag.id;
+                                    let full = app
+                                        .tag_paths
+                                        .get(&tid)
+                                        .cloned()
+                                        .unwrap_or_else(|| tag.name.clone());
+                                    let color =
+                                        app.tag_colors.get(&tid).copied().unwrap_or_else(|| {
+                                            tag_color_for(tag.color.as_deref(), idx)
+                                        });
+                                    let e_promote = entity.clone();
+                                    let e_remove = entity.clone();
+                                    let mut pill = tag_pill(
+                                        SharedString::from(format!("qt-cur-{tid}")),
+                                        full,
+                                        color,
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(kbd_badge("Esc"))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(c(TEXT_MUTED))
-                                                    .child("close"),
-                                            ),
-                                    ),
-                            ),
+                                    .has_parent(tag.parent_id.is_some())
+                                    .on_promote(move |_, _, cx| {
+                                        e_promote.update(cx, |this, cx| {
+                                            this.promote_selected_entries_tag(tid, cx);
+                                        });
+                                    })
+                                    .on_remove(
+                                        move |_, _, cx| {
+                                            e_remove.update(cx, |this, cx| {
+                                                this.untag_selected_entries(tid, cx);
+                                            });
+                                        },
+                                    );
+                                    if total > 1 {
+                                        pill = pill.count_label(format!("{count}/{total}"));
+                                    }
+                                    pill
+                                },
+                            )),
                     )
-                    .into_any_element();
-                (Some(el), None)
-            }
-            ModalKind::MergeTag(source_id) => {
-                let cands = app.merge_candidates(source_id, &query);
-                let el = div()
-                    .id("merge-list")
-                    .flex()
-                    .flex_col()
-                    .max_h(px(260.0))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(c(BORDER))
-                    .when(cands.is_empty(), |el| el.child(empty_list_row("No matches")))
-                    .children(cands.into_iter().enumerate().map(|(i, (target_id, path))| {
-                        let is_cur = i == cursor;
-                        div()
-                            .id(SharedString::from(format!("merge-item-{i}")))
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_2()
-                            .h(px(24.0))
-                            .px_2()
-                            .cursor_pointer()
-                            .bg(if is_cur {
-                                c(BG_SELECTED)
+                })
+                .into_any_element();
+            let hint = footer_hint(vec![
+                ("Tab", "complete"),
+                ("Shift+Enter", "add & keep"),
+                ("Enter", "apply"),
+                ("Esc", "close"),
+            ])
+            .into_any_element();
+            (Some(el), Some(hint))
+        }
+        ModalKind::CommandPalette => {
+            let cmds = app.filtered_commands(&trimmed);
+            let el = div()
+                .id("cmd-list")
+                .flex()
+                .flex_col()
+                .max_h(px(300.0))
+                .overflow_y_scroll()
+                .border_t_1()
+                .border_color(c(BORDER))
+                .when(cmds.is_empty(), |el| el.child(empty_list_row("No matches")))
+                .children(cmds.into_iter().enumerate().map(|(i, cmd)| {
+                    let id = cmd.id;
+                    let is_cur = i == cursor;
+                    div()
+                        .id(SharedString::from(format!("cmd-{i}")))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .h(px(26.0))
+                        .px_2()
+                        .cursor_pointer()
+                        .bg(if is_cur {
+                            c(BG_SELECTED)
+                        } else {
+                            c(BG_SURFACE)
+                        })
+                        .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
+                        .text_xs()
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(div().min_w_0().truncate().child(cmd.label))
+                        .when_some(cmd.shortcut, |el, sc| el.child(kbd_badge(sc)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_modal(window, cx);
+                            this.run_command(id, window, cx);
+                        }))
+                }))
+                .into_any_element();
+            let hint = footer_hint(vec![("Enter", "run"), ("Esc", "close")]).into_any_element();
+            (Some(el), Some(hint))
+        }
+        ModalKind::QuickJump => {
+            let items = app.filtered_quick_jump(&trimmed);
+            let el = div()
+                .id("qj-list")
+                .flex()
+                .flex_col()
+                .max_h(px(300.0))
+                .overflow_y_scroll()
+                .border_t_1()
+                .border_color(c(BORDER))
+                .when(items.is_empty(), |el| {
+                    el.child(empty_list_row("No matches"))
+                })
+                .children(items.into_iter().enumerate().map(|(i, item)| {
+                    let is_cur = i == cursor;
+                    let (label, icon_el): (String, gpui_kit::AnyElement) = match &item {
+                        QuickJumpItem::Path { rel_path, is_dir } => (
+                            rel_path.clone(),
+                            Icon::new(if *is_dir {
+                                IconName::Folder
                             } else {
-                                c(BG_SURFACE)
+                                IconName::File
                             })
-                            .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                            .text_xs()
-                            .text_color(c(TEXT_PRIMARY))
-                            .child(div().text_color(c(ACCENT)).child("#"))
-                            .child(div().min_w_0().truncate().child(path))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.merge_tag(source_id, target_id, cx);
-                                this.close_modal(window, cx);
-                            }))
-                    }))
-                    .into_any_element();
-                let hint = footer_hint(vec![("Enter", "merge"), ("Esc", "close")]).into_any_element();
-                (Some(el), Some(hint))
-            }
-            ModalKind::RelinkEntry(entry_id) => {
-                let el = div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(c(BORDER))
-                    .child(
-                        div()
-                            .id("relink-browse")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .h(px(24.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .bg(c(BG_ELEVATED))
-                            .border_1()
-                            .border_color(c(BORDER_STRONG))
-                            .text_xs()
-                            .text_color(c(TEXT_PRIMARY))
-                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).border_color(c(ACCENT)))
-                            .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
-                            .child("Browse…")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_relink_target(entry_id, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(kbd_badge("Enter"))
-                                    .child(
+                            .with_size(Size::XSmall)
+                            .flex_shrink_0()
+                            .text_color(c(if *is_dir { ACCENT } else { TEXT_MUTED }))
+                            .into_any_element(),
+                        ),
+                        QuickJumpItem::Tag(tid) => (
+                            app.tag_paths.get(tid).cloned().unwrap_or_default(),
+                            div()
+                                .flex_shrink_0()
+                                .w(px(14.0))
+                                .text_center()
+                                .text_color(c(ACCENT))
+                                .child("#")
+                                .into_any_element(),
+                        ),
+                    };
+                    div()
+                        .id(SharedString::from(format!("qj-{i}")))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .h(px(24.0))
+                        .px_2()
+                        .gap_2()
+                        .cursor_pointer()
+                        .bg(if is_cur {
+                            c(BG_SELECTED)
+                        } else {
+                            c(BG_SURFACE)
+                        })
+                        .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
+                        .text_xs()
+                        .child(icon_el)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(label),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_quick_item(item.clone(), window, cx);
+                        }))
+                }))
+                .into_any_element();
+            let hint = footer_hint(vec![("Enter", "open"), ("Esc", "close")]).into_any_element();
+            (Some(el), Some(hint))
+        }
+        ModalKind::SwitchWorkspace => {
+            let recents = app.filtered_recent_workspaces(&query);
+            let el = div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("ws-list")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(c(BORDER))
+                        .when(recents.is_empty(), |el| {
+                            el.child(empty_list_row("No recent workspaces"))
+                        })
+                        .children(recents.into_iter().enumerate().map(|(i, path)| {
+                            let is_cur = i == cursor;
+                            let exists = path.exists();
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("workspace")
+                                .to_string();
+                            let display = path.display().to_string();
+                            let path_click = path.clone();
+                            div()
+                                .id(SharedString::from(format!("ws-item-{i}")))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_2()
+                                .h(px(36.0))
+                                .px_2()
+                                .cursor_pointer()
+                                .bg(if is_cur {
+                                    c(BG_SELECTED)
+                                } else {
+                                    c(BG_SURFACE)
+                                })
+                                .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
+                                .child(
+                                    Icon::new(if exists {
+                                        IconName::Folder
+                                    } else {
+                                        IconName::TriangleAlert
+                                    })
+                                    .with_size(Size::XSmall)
+                                    .flex_shrink_0()
+                                    .text_color(c(if exists { TEXT_MUTED } else { WARNING })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c(if exists {
+                                                    TEXT_PRIMARY
+                                                } else {
+                                                    TEXT_MUTED
+                                                }))
+                                                .truncate()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c(TEXT_MUTED))
+                                                .truncate()
+                                                .child(display),
+                                        ),
+                                )
+                                .when(!exists, |el| {
+                                    el.child(
                                         div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(px(2.0))
+                                            .bg(c(BG_DANGER_SUBTLE))
                                             .text_xs()
-                                            .text_color(c(TEXT_MUTED))
-                                            .child("relink"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(kbd_badge("Esc"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c(TEXT_MUTED))
-                                            .child("close"),
-                                    ),
-                            ),
-                    )
-                    .into_any_element();
-                (Some(el), None)
-            }
-            ModalKind::RecolorTag(tag_id) => {
-                let current_norm = if !trimmed.is_empty() {
-                    trimmed.trim_start_matches('#').to_string()
-                } else {
-                    app.tags
-                        .iter()
-                        .find(|t| t.id == tag_id)
-                        .and_then(|t| t.color.as_deref())
-                        .map(|s| s.trim().trim_start_matches('#').to_lowercase())
-                        .unwrap_or_default()
-                };
-                let el = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(c(BORDER))
-                    .children(TAG_PALETTE.iter().enumerate().map(|(i, &hex)| {
-                        let hex_bare = format!("{hex:06x}");
-                        let hex_str = format!("#{hex_bare}");
-                        let is_selected = current_norm == hex_bare;
-                        div()
-                            .id(SharedString::from(format!("swatch-{i}")))
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(c(hex))
-                            .border_2()
-                            .border_color(c(if is_selected { TEXT_PRIMARY } else { BORDER }))
-                            .when(!is_selected, |el| {
-                                el.hover(|s| s.border_color(c(TEXT_SECONDARY)))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.recolor_tag(tag_id, Some(hex_str.clone()), cx);
-                                this.close_modal(window, cx);
-                            }))
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("swatch-clear")
-                            .px_2()
-                            .h(px(20.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .bg(c(BG_ELEVATED))
-                            .border_1()
-                            .border_color(c(BORDER))
-                            .text_xs()
-                            .text_color(c(TEXT_SECONDARY))
-                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
-                            .child("Clear")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.recolor_tag(tag_id, None, cx);
-                                this.close_modal(window, cx);
-                            })),
-                    )
-                    .into_any_element();
-                let hint = footer_hint(vec![("Enter", "apply hex"), ("Esc", "close")])
-                    .into_any_element();
-                (Some(el), Some(hint))
-            }
-            ModalKind::Confirm {
-                detail,
-                confirm_label,
-                action,
-                ..
-            } => {
-                let el = div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(c(TEXT_SECONDARY))
-                            .child(detail),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("confirm-cancel")
-                                    .px_3()
-                                    .h(px(26.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .bg(c(BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(c(BORDER_STRONG))
-                                    .text_xs()
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
-                                    .child("Cancel")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_modal(window, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("confirm-ok")
-                                    .px_3()
-                                    .h(px(26.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(4.0))
-                                    .cursor_pointer()
-                                    .bg(c(BG_DANGER_SUBTLE))
-                                    .border_1()
-                                    .border_color(c(DANGER))
-                                    .text_xs()
-                                    .text_color(c(DANGER))
-                                    .hover(|s| s.bg(c(DANGER)).text_color(c(BG_SURFACE)))
-                                    .child(confirm_label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.execute_confirm_action(action.clone(), window, cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element();
-                let hint = footer_hint(vec![("Enter", "confirm"), ("Esc", "cancel")])
-                    .into_any_element();
-                (Some(el), Some(hint))
-            }
-            ModalKind::RenamePath(_)
-            | ModalKind::NewFolder
-            | ModalKind::NewTag(_)
-            | ModalKind::RenameTag(_) => {
-                let hint = footer_hint(vec![("Enter", "save"), ("Esc", "cancel")])
-                    .into_any_element();
-                (None, Some(hint))
-            }
-        };
+                                            .text_color(c(WARNING))
+                                            .child("missing"),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                    this.open_workspace_path(&path_click, cx);
+                                }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(c(BORDER))
+                        .child(
+                            div()
+                                .id("ws-open-folder")
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .h(px(24.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .text_xs()
+                                .text_color(c(TEXT_PRIMARY))
+                                .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).border_color(c(ACCENT)))
+                                .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
+                                .child("Open Folder…")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                    this.prompt_open_workspace(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(kbd_badge("Enter"))
+                                        .child(
+                                            div().text_xs().text_color(c(TEXT_MUTED)).child("open"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(kbd_badge("Esc"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c(TEXT_MUTED))
+                                                .child("close"),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element();
+            (Some(el), None)
+        }
+        ModalKind::MergeTag(source_id) => {
+            let cands = app.merge_candidates(source_id, &query);
+            let el = div()
+                .id("merge-list")
+                .flex()
+                .flex_col()
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .border_t_1()
+                .border_color(c(BORDER))
+                .when(cands.is_empty(), |el| {
+                    el.child(empty_list_row("No matches"))
+                })
+                .children(cands.into_iter().enumerate().map(|(i, (target_id, path))| {
+                    let is_cur = i == cursor;
+                    div()
+                        .id(SharedString::from(format!("merge-item-{i}")))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .h(px(24.0))
+                        .px_2()
+                        .cursor_pointer()
+                        .bg(if is_cur {
+                            c(BG_SELECTED)
+                        } else {
+                            c(BG_SURFACE)
+                        })
+                        .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
+                        .text_xs()
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(div().text_color(c(ACCENT)).child("#"))
+                        .child(div().min_w_0().truncate().child(path))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.merge_tag(source_id, target_id, cx);
+                            this.close_modal(window, cx);
+                        }))
+                }))
+                .into_any_element();
+            let hint = footer_hint(vec![("Enter", "merge"), ("Esc", "close")]).into_any_element();
+            (Some(el), Some(hint))
+        }
+        ModalKind::RelinkEntry(entry_id) => {
+            let el = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .py_2()
+                .border_t_1()
+                .border_color(c(BORDER))
+                .child(
+                    div()
+                        .id("relink-browse")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .h(px(24.0))
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(c(BG_ELEVATED))
+                        .border_1()
+                        .border_color(c(BORDER_STRONG))
+                        .text_xs()
+                        .text_color(c(TEXT_PRIMARY))
+                        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).border_color(c(ACCENT)))
+                        .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
+                        .child("Browse…")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick_relink_target(entry_id, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(kbd_badge("Enter"))
+                                .child(div().text_xs().text_color(c(TEXT_MUTED)).child("relink")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(kbd_badge("Esc"))
+                                .child(div().text_xs().text_color(c(TEXT_MUTED)).child("close")),
+                        ),
+                )
+                .into_any_element();
+            (Some(el), None)
+        }
+        ModalKind::RecolorTag(tag_id) => {
+            let current_norm = if !trimmed.is_empty() {
+                trimmed.trim_start_matches('#').to_string()
+            } else {
+                app.tags
+                    .iter()
+                    .find(|t| t.id == tag_id)
+                    .and_then(|t| t.color.as_deref())
+                    .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+                    .unwrap_or_default()
+            };
+            let el = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_2()
+                .border_t_1()
+                .border_color(c(BORDER))
+                .children(TAG_PALETTE.iter().enumerate().map(|(i, &hex)| {
+                    let hex_bare = format!("{hex:06x}");
+                    let hex_str = format!("#{hex_bare}");
+                    let is_selected = current_norm == hex_bare;
+                    div()
+                        .id(SharedString::from(format!("swatch-{i}")))
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .bg(c(hex))
+                        .border_2()
+                        .border_color(c(if is_selected { TEXT_PRIMARY } else { BORDER }))
+                        .when(!is_selected, |el| {
+                            el.hover(|s| s.border_color(c(TEXT_SECONDARY)))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.recolor_tag(tag_id, Some(hex_str.clone()), cx);
+                            this.close_modal(window, cx);
+                        }))
+                }))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("swatch-clear")
+                        .px_2()
+                        .h(px(20.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .bg(c(BG_ELEVATED))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .text_xs()
+                        .text_color(c(TEXT_SECONDARY))
+                        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
+                        .child("Clear")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.recolor_tag(tag_id, None, cx);
+                            this.close_modal(window, cx);
+                        })),
+                )
+                .into_any_element();
+            let hint =
+                footer_hint(vec![("Enter", "apply hex"), ("Esc", "close")]).into_any_element();
+            (Some(el), Some(hint))
+        }
+        ModalKind::Confirm {
+            detail,
+            confirm_label,
+            action,
+            ..
+        } => {
+            let el = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_3()
+                .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(detail))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("confirm-cancel")
+                                .px_3()
+                                .h(px(26.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .text_xs()
+                                .text_color(c(TEXT_PRIMARY))
+                                .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+                                .child("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("confirm-ok")
+                                .px_3()
+                                .h(px(26.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(c(BG_DANGER_SUBTLE))
+                                .border_1()
+                                .border_color(c(DANGER))
+                                .text_xs()
+                                .text_color(c(DANGER))
+                                .hover(|s| s.bg(c(DANGER)).text_color(c(BG_SURFACE)))
+                                .child(confirm_label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.execute_confirm_action(action.clone(), window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+            let hint =
+                footer_hint(vec![("Enter", "confirm"), ("Esc", "cancel")]).into_any_element();
+            (Some(el), Some(hint))
+        }
+        ModalKind::RenamePath(_)
+        | ModalKind::NewFolder
+        | ModalKind::NewTag(_)
+        | ModalKind::RenameTag(_) => {
+            let hint = footer_hint(vec![("Enter", "save"), ("Esc", "cancel")]).into_any_element();
+            (None, Some(hint))
+        }
+    };
 
     Some(
         div()
@@ -1544,13 +1569,7 @@ fn menu_item(
         .cursor_pointer()
         .text_xs()
         .text_color(c(if danger { DANGER } else { TEXT_PRIMARY }))
-        .hover(move |s| {
-            s.bg(c(if danger {
-                BG_DANGER_SUBTLE
-            } else {
-                BG_HOVER
-            }))
-        })
+        .hover(move |s| s.bg(c(if danger { BG_DANGER_SUBTLE } else { BG_HOVER })))
         .child(div().min_w_0().truncate().child(label))
         .when_some(shortcut, |el, sc| el.child(kbd_badge(&sc)))
         .on_click(on_click)

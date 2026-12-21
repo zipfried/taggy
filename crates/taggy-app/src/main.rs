@@ -66,12 +66,14 @@ impl Render for TaggyApp {
                 }
                 this.search_input.update(cx, |s, cx| s.focus(window, cx));
             }))
-            .on_action(cx.listener(|this, _: &actions::OpenCommandPalette, window, cx| {
-                if this.modal != ModalKind::None {
-                    return;
-                }
-                this.open_modal(ModalKind::CommandPalette, "", window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &actions::OpenCommandPalette, window, cx| {
+                    if this.modal != ModalKind::None {
+                        return;
+                    }
+                    this.open_modal(ModalKind::CommandPalette, "", window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &actions::OpenQuickJump, window, cx| {
                 if this.modal != ModalKind::None {
                     return;
@@ -200,7 +202,8 @@ impl Render for TaggyApp {
                         this.open_selected_entry(cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::OpenQuickTag, window, cx| {
-                        if this.workspace.is_some() && !this.selected_or_focused_targets().is_empty()
+                        if this.workspace.is_some()
+                            && !this.selected_or_focused_targets().is_empty()
                         {
                             this.open_modal(ModalKind::QuickTag, "", window, cx);
                         }
@@ -208,13 +211,15 @@ impl Render for TaggyApp {
                     .on_action(cx.listener(|this, _: &actions::TogglePreview, _, cx| {
                         this.handle_space_key(cx);
                     }))
-                    .on_action(cx.listener(|this, _: &actions::RenameSelected, window, cx| {
-                        if let Some(item) = this.focused_item() {
-                            let rel = item.rel_path.clone();
-                            let name = taggy_core::path::rel_name(&rel).to_string();
-                            this.open_modal(ModalKind::RenamePath(rel), &name, window, cx);
-                        }
-                    }))
+                    .on_action(
+                        cx.listener(|this, _: &actions::RenameSelected, window, cx| {
+                            if let Some(item) = this.focused_item() {
+                                let rel = item.rel_path.clone();
+                                let name = taggy_core::path::rel_name(&rel).to_string();
+                                this.open_modal(ModalKind::RenamePath(rel), &name, window, cx);
+                            }
+                        }),
+                    )
                     .on_action(cx.listener(|this, _: &actions::TrashSelected, _, cx| {
                         this.trash_selected_entries(cx);
                     }))
@@ -224,9 +229,11 @@ impl Render for TaggyApp {
                     .on_action(cx.listener(|this, _: &actions::CopyPlainPaths, _, cx| {
                         this.copy_plain_paths(cx);
                     }))
-                    .on_action(cx.listener(|this, _: &actions::RevealInFileManager, _, cx| {
-                        this.reveal_selected_in_file_manager(cx);
-                    }))
+                    .on_action(
+                        cx.listener(|this, _: &actions::RevealInFileManager, _, cx| {
+                            this.reveal_selected_in_file_manager(cx);
+                        }),
+                    )
                     .on_action(cx.listener(|this, _: &actions::Undo, _, cx| {
                         this.undo_action(cx);
                     }))

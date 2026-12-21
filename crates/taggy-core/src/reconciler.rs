@@ -7,8 +7,8 @@ use rayon::prelude::*;
 
 use crate::config::WorkspaceConfig;
 use crate::db::{
-    current_wall_ms, delete_local_file_id, load_local_file_ids, rename_media_meta,
-    set_local_file_id, get_local_file_id_row,
+    current_wall_ms, delete_local_file_id, get_local_file_id_row, load_local_file_ids,
+    rename_media_meta, set_local_file_id,
 };
 use crate::domain::{DomainPatch, EntryKind, EntryStatus};
 use crate::error::{Result, TaggyError};
@@ -189,10 +189,7 @@ fn load_managed_entries(ws: &Workspace) -> Result<Vec<DbEntry>> {
         .entries
         .values()
         .map(|e| {
-            let status = ws
-                .state
-                .entry_status(e.id)
-                .unwrap_or(EntryStatus::Missing);
+            let status = ws.state.entry_status(e.id).unwrap_or(EntryStatus::Missing);
             DbEntry {
                 id: e.id,
                 kind: e.kind,
@@ -937,9 +934,7 @@ fn match_l3(
                 let (sim, inter) = db_sig.similarity(dsig);
                 let strong = sim >= 0.8
                     && (inter >= 2
-                        || (inter == 1
-                            && db_sig.children.len() == 1
-                            && dsig.children.len() == 1));
+                        || (inter == 1 && db_sig.children.len() == 1 && dsig.children.len() == 1));
                 if strong {
                     let sim_key = (sim * 1_000_000.0) as i64;
                     scored.push((
@@ -1272,7 +1267,9 @@ mod tests {
         let vr = ws.verify_managed().unwrap();
         assert_eq!(vr.newly_missing_ids, vec![e_gone]);
 
-        let input = ws.prepare_reconcile_missing_from_verify(&vr, false).unwrap();
+        let input = ws
+            .prepare_reconcile_missing_from_verify(&vr, false)
+            .unwrap();
         assert!(!input.is_empty());
         assert_eq!(input.missing.len(), 1);
         assert_eq!(input.missing[0].id, e_gone);
