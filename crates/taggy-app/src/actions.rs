@@ -2,6 +2,7 @@ use gpui_kit::{App, KeyBinding, actions};
 
 pub const GLOBAL_CONTEXT: &str = "TaggyApp";
 pub const CONTEXT: &str = "TaggyWorkspace";
+pub const MODAL_CONTEXT: &str = "TaggyModal";
 
 actions!(
     taggy,
@@ -38,6 +39,8 @@ actions!(
         Undo,
         Redo,
         CloseModal,
+        ModalTab,
+        ModalTabPrev,
     ]
 );
 
@@ -45,6 +48,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         // Global shortcuts (safe while inputs/modals are focused).
         KeyBinding::new("escape", CloseModal, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("tab", ModalTab, Some(MODAL_CONTEXT)),
+        KeyBinding::new("shift-tab", ModalTabPrev, Some(MODAL_CONTEXT)),
         KeyBinding::new("f5", RefreshReconcile, Some(GLOBAL_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-f", FocusSearch, Some(GLOBAL_CONTEXT)),

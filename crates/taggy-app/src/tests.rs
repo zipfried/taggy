@@ -1793,3 +1793,76 @@ fn quick_tag_candidates_prioritize_recent_tags_and_persist_across_reopen(cx: &mu
         assert!(app.recent_tags.is_empty());
     });
 }
+
+#[gpui_kit::test]
+fn quick_tag_tab_autocompletes_and_keeps_focus_in_modal(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, Focusable as _, VisualTestContext};
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("sample.png"), b"img").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+
+    let app_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let app_cell_init = app_cell.clone();
+    let dir_path = dir.path().to_path_buf();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| TaggyApp::new(Some(dir_path.clone()), window, cx));
+        *app_cell_init.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let app = app_cell.borrow().clone().unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            app.workspace
+                .as_mut()
+                .unwrap()
+                .ensure_tag_path("ZZZ")
+                .unwrap();
+            app.refresh_all(cx);
+            app.select_row(0, false, false, cx);
+            app.open_modal(crate::model::ModalKind::QuickTag, "", window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    vcx.simulate_keystrokes("tab");
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        app.read_with(cx, |app, cx| {
+            assert_eq!(app.modal_input.read(cx).value(), "ZZZ");
+            assert!(
+                app.modal_input.read(cx).focus_handle(cx).is_focused(window),
+                "Tab must keep focus in modal input"
+            );
+            assert!(
+                !app.search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "Tab must not move focus to search bar"
+            );
+        });
+    });
+
+    // Shift+Tab must also remain trapped in the modal.
+    vcx.simulate_keystrokes("shift-tab");
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        app.read_with(cx, |app, cx| {
+            assert!(app.modal_input.read(cx).focus_handle(cx).is_focused(window));
+            assert!(
+                !app.search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+    });
+}

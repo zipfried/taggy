@@ -929,6 +929,7 @@ pub fn render_overlay(
     Some(
         div()
             .id("modal-backdrop")
+            .key_context(crate::actions::MODAL_CONTEXT)
             .occlude()
             .cursor_default()
             .absolute()
@@ -938,6 +939,14 @@ pub fn render_overlay(
             .justify_center()
             .pt(px(80.0))
             .bg(gpui_kit::rgba(OVERLAY_SCRIM))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::ModalTab, window, cx| {
+                    if this.modal == ModalKind::QuickTag {
+                        this.autocomplete_quick_tag(window, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|_, _: &crate::actions::ModalTabPrev, _, _| {}))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let ks = &ev.keystroke;
                 match ks.key.as_str() {
@@ -965,10 +974,6 @@ pub fn render_overlay(
                     }
                     "n" if ks.modifiers.control => {
                         this.move_modal_cursor(1, cx);
-                        cx.stop_propagation();
-                    }
-                    "tab" if this.modal == ModalKind::QuickTag => {
-                        this.autocomplete_quick_tag(window, cx);
                         cx.stop_propagation();
                     }
                     _ => {}
