@@ -15,14 +15,23 @@ mod views;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
     AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    ParentElement, Render, Styled, TaskExt, Window, WindowBounds, WindowOptions, bounds, div,
-    point, prelude::FluentBuilder, px, size,
+    ParentElement, Render, Styled, TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    bounds, div, point, prelude::FluentBuilder, px, size,
 };
 use model::ModalKind;
 use state::TaggyApp;
 
 impl Render for TaggyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desired_title = if self.workspace.is_some() {
+            format!("{} — Taggy", self.workspace_name())
+        } else {
+            "Taggy".to_string()
+        };
+        if self.last_window_title != desired_title {
+            window.set_window_title(&desired_title);
+            self.last_window_title = desired_title;
+        }
         if self.pending_clear_search {
             self.pending_clear_search = false;
             self.search_input
@@ -242,9 +251,39 @@ impl Render for TaggyApp {
     }
 }
 
+enum CliAction {
+    Run(Option<std::path::PathBuf>),
+    Exit,
+}
+
+fn parse_cli_args() -> CliAction {
+    let mut args = std::env::args_os().skip(1);
+    let Some(first) = args.next() else {
+        return CliAction::Run(None);
+    };
+    match first.to_str() {
+        Some("-V" | "--version") => {
+            println!("taggy {}", env!("CARGO_PKG_VERSION"));
+            CliAction::Exit
+        }
+        Some("-h" | "--help") => {
+            println!(
+                "taggy {}\n\nUsage: taggy [WORKSPACE_DIR]\n\nOptions:\n  -V, --version  Print version\n  -h, --help     Print help",
+                env!("CARGO_PKG_VERSION")
+            );
+            CliAction::Exit
+        }
+        Some("--") => CliAction::Run(args.next().map(std::path::PathBuf::from)),
+        _ => CliAction::Run(Some(std::path::PathBuf::from(first))),
+    }
+}
+
 fn main() {
+    let initial_path = match parse_cli_args() {
+        CliAction::Run(path) => path,
+        CliAction::Exit => return,
+    };
     preview::init_decoders();
-    let initial_path = std::env::args().nth(1).map(std::path::PathBuf::from);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -261,6 +300,12 @@ fn main() {
                     point(px(x), px(y)),
                     size(px(w), px(h)),
                 ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Taggy".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("dev.taggy.Taggy".to_string()),
+                window_min_size: Some(size(px(640.0), px(420.0))),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {

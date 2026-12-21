@@ -62,9 +62,16 @@ fn render_empty_or_uninitialized(app: &mut TaggyApp, cx: &mut Context<TaggyApp>)
                 .gap_1()
                 .child(
                     div()
-                        .text_lg()
-                        .text_color(c(TEXT_PRIMARY))
-                        .child("Taggy"),
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(div().text_lg().text_color(c(TEXT_PRIMARY)).child("Taggy"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(TEXT_MUTED))
+                                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                        ),
                 )
                 .child(
                     div()

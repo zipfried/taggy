@@ -3,6 +3,10 @@ name = "taggy-app"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "taggy"
+path = "src/main.rs"
+
 [dependencies]
 async-channel = "2"
 directories = "6"
