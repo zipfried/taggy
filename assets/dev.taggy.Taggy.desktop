@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Taggy
+GenericName=File and Media Tagger
+Comment=Fast, local-first desktop file and media tagger
+Exec=taggy %f
+Icon=dev.taggy.Taggy
+Terminal=false
+Categories=Utility;FileTools;AudioVideo;
+StartupWMClass=dev.taggy.Taggy
