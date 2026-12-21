@@ -81,21 +81,43 @@ impl TaggyApp {
         let segment = raw.rsplit_once(',').map(|(_, s)| s).unwrap_or(raw);
         let trimmed = segment.trim();
         let lower = trimmed.to_lowercase();
-        let mut out: Vec<String> = self
+        let mut out: Vec<(bool, Option<i64>, String)> = self
             .tag_paths
-            .values()
-            .filter(|fp| lower.is_empty() || fp.to_lowercase().contains(&lower))
-            .cloned()
+            .iter()
+            .filter_map(|(tid, fp)| {
+                let fp_lower = fp.to_lowercase();
+                if !lower.is_empty() && !fp_lower.contains(&lower) {
+                    return None;
+                }
+                let is_exact = !lower.is_empty() && fp_lower == lower;
+                let recent_ts = self.recent_tags.get(tid).copied();
+                Some((is_exact, recent_ts, fp.clone()))
+            })
             .collect();
-        out.sort_by_key(|s| s.to_lowercase());
+        out.sort_by(|(a_exact, a_ts, a_path), (b_exact, b_ts, b_path)| {
+            b_exact
+                .cmp(a_exact)
+                .then_with(|| match (a_ts, b_ts) {
+                    (Some(at), Some(bt)) => bt.cmp(at),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| a_path.to_lowercase().cmp(&b_path.to_lowercase()))
+        });
         out.truncate(12);
-        let exact = !trimmed.is_empty()
+        let exact = !lower.is_empty()
             && self
                 .tag_paths
                 .values()
-                .any(|fp| fp.eq_ignore_ascii_case(trimmed));
-        let mut candidates: Vec<QuickTagCandidate> =
-            out.into_iter().map(QuickTagCandidate::Existing).collect();
+                .any(|fp| fp.to_lowercase() == lower);
+        let mut candidates: Vec<QuickTagCandidate> = out
+            .into_iter()
+            .map(|(_, ts, path)| QuickTagCandidate::Existing {
+                path,
+                recent: ts.is_some(),
+            })
+            .collect();
         if !trimmed.is_empty() && !exact {
             candidates.push(QuickTagCandidate::CreateNew(trimmed.to_string()));
         }
@@ -1024,14 +1046,14 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickTagCandidate {
-    Existing(String),
+    Existing { path: String, recent: bool },
     CreateNew(String),
 }
 
 impl QuickTagCandidate {
     pub fn text(&self) -> &str {
         match self {
-            QuickTagCandidate::Existing(s) | QuickTagCandidate::CreateNew(s) => s,
+            QuickTagCandidate::Existing { path, .. } | QuickTagCandidate::CreateNew(path) => path,
         }
     }
 }

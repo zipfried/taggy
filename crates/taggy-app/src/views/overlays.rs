@@ -258,9 +258,11 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                             })
                             .children(candidates.into_iter().enumerate().map(|(i, cand)| {
                                 let target = cand.text().to_string();
-                                let (label, is_create) = match cand {
-                                    QuickTagCandidate::Existing(s) => (s, false),
-                                    QuickTagCandidate::CreateNew(s) => (format!("+ {s}"), true),
+                                let (label, is_create, is_recent) = match cand {
+                                    QuickTagCandidate::Existing { path, recent } => {
+                                        (path, false, recent)
+                                    }
+                                    QuickTagCandidate::CreateNew(s) => (format!("+ {s}"), true, false),
                                 };
                                 let is_cur = i == cursor;
                                 div()
@@ -268,6 +270,8 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                                     .flex()
                                     .flex_shrink_0()
                                     .items_center()
+                                    .justify_between()
+                                    .gap_2()
                                     .h(px(24.0))
                                     .px_2()
                                     .cursor_pointer()
@@ -279,7 +283,19 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                                     .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
                                     .text_xs()
                                     .text_color(c(if is_create { ACCENT } else { TEXT_PRIMARY }))
-                                    .child(label)
+                                    .child(div().min_w_0().truncate().child(label))
+                                    .when(is_recent, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded(px(2.0))
+                                                .bg(c(BG_ELEVATED))
+                                                .text_xs()
+                                                .text_color(c(TEXT_MUTED))
+                                                .child("recent"),
+                                        )
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.apply_quick_tag_text(&target, cx);
                                         this.close_modal(window, cx);

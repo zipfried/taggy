@@ -5,10 +5,10 @@ use rusqlite::Connection;
 
 use crate::config::WorkspaceConfig;
 use crate::db::{
-    MediaMeta, MediaMetaCache, apply_domain_patch, current_wall_ms, delete_media_meta,
-    get_local_file_id_row, get_media_meta, is_domain_empty, load_domain_state,
-    load_media_dims_cache, load_media_meta_cache, open_db, rename_media_meta, upsert_media_dims,
-    upsert_media_meta,
+    MAX_RECENT_TAGS, MediaMeta, MediaMetaCache, apply_domain_patch, current_wall_ms,
+    delete_media_meta, get_local_file_id_row, get_media_meta, is_domain_empty, load_domain_state,
+    load_media_dims_cache, load_media_meta_cache, load_recent_tags, open_db, rename_media_meta,
+    upsert_media_dims, upsert_media_meta, upsert_recent_tag,
 };
 use crate::domain::{DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState};
 use crate::error::{Result, TaggyError};
@@ -91,6 +91,8 @@ pub struct Workspace {
     pub(crate) conn: Connection,
     pub(crate) state: DomainState,
     pub(crate) undo: UndoStack,
+    pub(crate) recent_tags: HashMap<TagId, i64>,
+    pub(crate) recent_tag_seq: i64,
 }
 
 impl Workspace {
@@ -112,12 +114,17 @@ impl Workspace {
         }
 
         let state = load_domain_state(&conn)?;
+        let mut recent_tags = load_recent_tags(&conn)?;
+        recent_tags.retain(|tid, _| state.tags.get(tid).is_some_and(|t| !t.is_divider));
+        let recent_tag_seq = recent_tags.values().copied().max().unwrap_or(0);
         Ok(Self {
             root,
             config,
             conn,
             state,
             undo: UndoStack::new(MAX_UNDO_STEPS),
+            recent_tags,
+            recent_tag_seq,
         })
     }
 
@@ -142,10 +149,52 @@ impl Workspace {
         &self.state
     }
 
+    pub fn recent_tags(&self) -> &HashMap<TagId, i64> {
+        &self.recent_tags
+    }
+
     /// Reload authoritative state from `.taggy/taggy.sqlite`.
     pub fn reload_state(&mut self) -> Result<()> {
         self.state = load_domain_state(&self.conn)?;
+        let mut recent_tags = load_recent_tags(&self.conn)?;
+        recent_tags.retain(|tid, _| self.state.tags.get(tid).is_some_and(|t| !t.is_divider));
+        let loaded_max = recent_tags.values().copied().max().unwrap_or(0);
+        self.recent_tag_seq = self.recent_tag_seq.max(loaded_max);
+        self.recent_tags = recent_tags;
         Ok(())
+    }
+
+    fn prune_stale_recent_tags(&mut self) {
+        self.recent_tags
+            .retain(|tid, _| self.state.tags.get(tid).is_some_and(|t| !t.is_divider));
+    }
+
+    fn record_recent_tag_at(&mut self, tag_id: TagId, ts: i64) {
+        if !self.state.tags.get(&tag_id).is_some_and(|t| !t.is_divider) {
+            return;
+        }
+        let effective_ts = self
+            .recent_tags
+            .get(&tag_id)
+            .copied()
+            .map_or(ts, |prev| prev.max(ts));
+        self.recent_tag_seq = self.recent_tag_seq.max(effective_ts);
+        self.recent_tags.insert(tag_id, effective_ts);
+        if self.recent_tags.len() > MAX_RECENT_TAGS {
+            let mut entries: Vec<(TagId, i64)> =
+                self.recent_tags.iter().map(|(&id, &t)| (id, t)).collect();
+            entries.sort_by(|(a_id, a_ts), (b_id, b_ts)| {
+                b_ts.cmp(a_ts).then_with(|| a_id.cmp(b_id))
+            });
+            entries.truncate(MAX_RECENT_TAGS);
+            self.recent_tags = entries.into_iter().collect();
+        }
+        let _ = upsert_recent_tag(&self.conn, tag_id, effective_ts, MAX_RECENT_TAGS);
+    }
+
+    fn record_recent_tag(&mut self, tag_id: TagId) {
+        let ts = current_wall_ms().max(self.recent_tag_seq + 1);
+        self.record_recent_tag_at(tag_id, ts);
     }
 
     /// Atomically commit a user-initiated mutation to SQLite, update in-memory state,
@@ -156,6 +205,7 @@ impl Workspace {
         }
         apply_domain_patch(&mut self.conn, &patch, true)?;
         self.state.apply_patch(&patch, true);
+        self.prune_stale_recent_tags();
         self.undo.push(label, patch);
         Ok(())
     }
@@ -168,6 +218,7 @@ impl Workspace {
         }
         apply_domain_patch(&mut self.conn, &patch, true)?;
         self.state.apply_patch(&patch, true);
+        self.prune_stale_recent_tags();
         Ok(())
     }
 
@@ -204,6 +255,7 @@ impl Workspace {
             return Err(err);
         }
         self.state.apply_patch(&entry.patch, false);
+        self.prune_stale_recent_tags();
         let label = entry.label.clone();
         self.undo.push_redo(entry);
         Ok(Some(label))
@@ -222,6 +274,7 @@ impl Workspace {
             return Err(err);
         }
         self.state.apply_patch(&entry.patch, true);
+        self.prune_stale_recent_tags();
         let label = entry.label.clone();
         self.undo.push_undo_without_clearing_redo(entry);
         Ok(Some(label))
@@ -991,10 +1044,15 @@ impl Workspace {
         }
         patch.record_tag(&self.state, source, None);
 
+        let inherited_ts = self.recent_tags.get(&source).copied();
         self.commit_patch(
             patch,
             format!("Merge tag '{}' into '{}'", src.name, tgt.name),
-        )
+        )?;
+        if let Some(ts) = inherited_ts {
+            self.record_recent_tag_at(target, ts);
+        }
+        Ok(())
     }
 
     pub fn tag_counts(&self) -> &HashMap<TagId, TagCounts> {
@@ -1060,12 +1118,15 @@ impl Workspace {
             return Err(TaggyError::EntryNotFound(entry_id));
         };
         if self.is_covered_by_tag(entry_id, tag_id) {
+            self.record_recent_tag(tag_id);
             return Ok(());
         }
         let label = format!("Tag '{}' with '{}'", rel_name(&entry.rel_path), tag.name);
         let mut patch = DomainPatch::default();
         self.record_antichain_tag_add(&mut patch, entry_id, tag_id);
-        self.commit_patch(patch, label)
+        self.commit_patch(patch, label)?;
+        self.record_recent_tag(tag_id);
+        Ok(())
     }
 
     fn probe_new_entry(
@@ -1169,6 +1230,7 @@ impl Workspace {
             patch.record_file_id(entry_id, None, Some((fid, current_wall_ms())));
         }
         self.commit_patch(patch, label)?;
+        self.record_recent_tag(tag_id);
         Ok(entry_id)
     }
 
@@ -1228,6 +1290,9 @@ impl Workspace {
                 format!("Tag {count} items with '{}'", tag.name)
             };
             self.commit_patch(patch, label)?;
+        }
+        if !items.is_empty() {
+            self.record_recent_tag(tag_id);
         }
         Ok(result_ids)
     }
@@ -1311,7 +1376,11 @@ impl Workspace {
             Some(pname) => format!("Promote '{}' to '{pname}'", tag.name),
             None => format!("Remove tag '{}'", tag.name),
         };
-        self.commit_patch(patch, label)
+        self.commit_patch(patch, label)?;
+        if let Some(pid) = parent_id {
+            self.record_recent_tag(pid);
+        }
+        Ok(())
     }
 
     pub fn entry_explicit_tags(&self, entry_id: EntryId) -> Vec<TagId> {
@@ -2095,5 +2164,56 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, MAX_UNDO_STEPS);
+    }
+
+    #[test]
+    fn recent_tags_track_tagging_promote_rename_delete_merge_and_persist() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.wav"), b"a").unwrap();
+        std::fs::write(root.join("b.wav"), b"b").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let drums = ws.ensure_tag_path("drums").unwrap();
+        let kick = ws.ensure_tag_path("drums/kick").unwrap();
+        let synth = ws.ensure_tag_path("synth").unwrap();
+        let pad = ws.ensure_tag_path("pad").unwrap();
+        assert!(ws.recent_tags().is_empty());
+
+        // tag_path, tag_paths, and tag_entry record monotonic recency timestamps.
+        let e_a = ws.tag_path("a.wav", EntryKind::File, synth).unwrap();
+        ws.tag_paths(&[("b.wav", EntryKind::File)], kick).unwrap();
+        ws.tag_entry(e_a, pad).unwrap();
+        let ts_synth = ws.recent_tags()[&synth];
+        let ts_kick = ws.recent_tags()[&kick];
+        let ts_pad = ws.recent_tags()[&pad];
+        assert!(ts_synth < ts_kick && ts_kick < ts_pad);
+
+        // Promoting child tag to parent records parent tag as most recent.
+        let e_b = ws.state().present_path_to_entry["b.wav"];
+        ws.promote_entry_tag_to_parent(e_b, kick).unwrap();
+        let ts_drums = ws.recent_tags()[&drums];
+        assert!(ts_drums > ts_pad);
+
+        // Renaming preserves recency by TagId.
+        ws.rename_tag(synth, "analog_synth").unwrap();
+        assert_eq!(ws.recent_tags().get(&synth), Some(&ts_synth));
+
+        // Merging source into target transfers recency timestamp to target.
+        ws.merge_tags(pad, synth).unwrap();
+        assert!(!ws.recent_tags().contains_key(&pad));
+        assert_eq!(ws.recent_tags().get(&synth), Some(&ts_pad));
+
+        // Deleting a tag removes it from recent_tags.
+        ws.delete_tag(kick, DeleteTagMode::PromoteChildren).unwrap();
+        assert!(!ws.recent_tags().contains_key(&kick));
+
+        // Persists across Workspace::open.
+        drop(ws);
+        let ws2 = Workspace::open(root).unwrap();
+        assert_eq!(ws2.recent_tags().get(&drums), Some(&ts_drums));
+        assert_eq!(ws2.recent_tags().get(&synth), Some(&ts_pad));
+        assert!(!ws2.recent_tags().contains_key(&kick));
+        assert!(!ws2.recent_tags().contains_key(&pad));
     }
 }

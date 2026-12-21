@@ -123,6 +123,7 @@ pub struct TaggyApp {
     pub display_tag_names: HashMap<TagId, String>,
     pub tag_colors: HashMap<TagId, Hsla>,
     pub tag_counts: HashMap<TagId, TagCounts>,
+    pub recent_tags: HashMap<TagId, i64>,
     pub tag_rows: Vec<SidebarTagRow>,
     pub expanded_tags: HashSet<TagId>,
 
@@ -309,6 +310,7 @@ impl TaggyApp {
             display_tag_names: HashMap::new(),
             tag_colors: HashMap::new(),
             tag_counts: HashMap::new(),
+            recent_tags: HashMap::new(),
             tag_rows: Vec::new(),
             expanded_tags: HashSet::new(),
 
@@ -566,6 +568,7 @@ impl TaggyApp {
         self.display_tag_names.clear();
         self.tag_library_order.clear();
         self.tag_colors.clear();
+        self.recent_tags.clear();
         self.active_dir = None;
         self.selected_keys.clear();
         self.focused_index = None;
@@ -1120,6 +1123,7 @@ impl TaggyApp {
             .map(|(i, t)| (t.id, tag_color_for(t.color.as_deref(), i)))
             .collect();
         self.tag_counts = ws.tag_counts().clone();
+        self.recent_tags = ws.recent_tags().clone();
         self.missing_count = ws.missing_count();
         self.rebuild_tag_rows();
         self.rebuild_dir_rows();

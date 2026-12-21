@@ -12,6 +12,7 @@ use crate::os_id::OsFileId;
 use crate::workspace::{MediaDimsCache, MediaDimsRow};
 
 pub const DB_VERSION: i32 = 3;
+pub const MAX_RECENT_TAGS: usize = 50;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS tags (
@@ -64,6 +65,13 @@ CREATE TABLE IF NOT EXISTS local_media_meta (
     height      INTEGER,
     duration_ms INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS local_recent_tags (
+    tag_id       TEXT PRIMARY KEY,
+    last_used_at INTEGER NOT NULL,
+    FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_local_recent_tags_used ON local_recent_tags(last_used_at DESC);
 "#;
 
 const DROP_ALL_TABLES_SQL: &str = r#"
@@ -71,6 +79,7 @@ PRAGMA foreign_keys = OFF;
 DROP TABLE IF EXISTS entries_fts;
 DROP TABLE IF EXISTS entry_tags;
 DROP TABLE IF EXISTS tag_closure;
+DROP TABLE IF EXISTS local_recent_tags;
 DROP TABLE IF EXISTS tags;
 DROP TABLE IF EXISTS tag_groups;
 DROP TABLE IF EXISTS entries;
@@ -723,6 +732,48 @@ pub fn delete_media_meta(conn: &Connection, rel_path: &str) -> Result<()> {
     Ok(())
 }
 
+// -------------------------------------------------------------------------
+// Local Recent Tags Cache
+// -------------------------------------------------------------------------
+
+pub fn load_recent_tags(conn: &Connection) -> Result<HashMap<TagId, i64>> {
+    let mut map = HashMap::new();
+    let mut stmt = conn.prepare("SELECT tag_id, last_used_at FROM local_recent_tags")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (ts, last_used_at) = row?;
+        if let Ok(tag_id) = TagId::from_str(&ts) {
+            map.insert(tag_id, last_used_at);
+        }
+    }
+    Ok(map)
+}
+
+pub fn upsert_recent_tag(
+    conn: &Connection,
+    tag_id: TagId,
+    last_used_at: i64,
+    max_rows: usize,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO local_recent_tags (tag_id, last_used_at)
+         VALUES (?1, ?2)
+         ON CONFLICT(tag_id) DO UPDATE SET
+             last_used_at = MAX(local_recent_tags.last_used_at, excluded.last_used_at)",
+        params![tag_id.to_string(), last_used_at],
+    )?;
+    conn.execute(
+        "DELETE FROM local_recent_tags
+         WHERE tag_id NOT IN (
+             SELECT tag_id FROM local_recent_tags
+             ORDER BY last_used_at DESC, tag_id ASC
+             LIMIT ?1
+         )",
+        params![max_rows as i64],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,5 +900,46 @@ mod tests {
         delete_media_meta(&conn, "renamed").unwrap();
         assert!(get_media_meta(&conn, "renamed/clip.mp4").unwrap().is_none());
         assert!(get_media_meta(&conn, "dir_other/b.png").unwrap().is_some());
+    }
+
+    #[test]
+    fn recent_tags_upsert_prunes_cascades_and_upgrades_existing_v3_db() {
+        let conn = open_in_memory().unwrap();
+        let t1 = TagId::new_v7();
+        let t2 = TagId::new_v7();
+        let t3 = TagId::new_v7();
+        for (id, name) in [(t1, "a"), (t2, "b"), (t3, "c")] {
+            conn.execute(
+                "INSERT INTO tags (id, name, is_divider, sort_order) VALUES (?1, ?2, 0, 0)",
+                params![id.to_string(), name],
+            )
+            .unwrap();
+        }
+
+        upsert_recent_tag(&conn, t1, 100, 2).unwrap();
+        upsert_recent_tag(&conn, t2, 200, 2).unwrap();
+        upsert_recent_tag(&conn, t3, 300, 2).unwrap();
+
+        let loaded = load_recent_tags(&conn).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(!loaded.contains_key(&t1));
+        assert_eq!(loaded.get(&t2), Some(&200));
+        assert_eq!(loaded.get(&t3), Some(&300));
+
+        // Deleting a tag cascades into local_recent_tags.
+        conn.execute("DELETE FROM tags WHERE id = ?1", params![t3.to_string()])
+            .unwrap();
+        let after_delete = load_recent_tags(&conn).unwrap();
+        assert_eq!(after_delete.len(), 1);
+        assert_eq!(after_delete.get(&t2), Some(&200));
+
+        // Existing v3 DB without local_recent_tags gets upgraded non-destructively.
+        conn.execute("DROP TABLE local_recent_tags", []).unwrap();
+        init_connection(&conn).unwrap();
+        assert!(load_recent_tags(&conn).unwrap().is_empty());
+        let tag_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tag_count, 2);
     }
 }

@@ -232,16 +232,20 @@ fn quick_tag_candidates_prefer_existing_and_offer_create_new(cx: &mut TestAppCon
         assert_eq!(
             cands,
             vec![
-                crate::state::QuickTagCandidate::Existing("drums/kick".into()),
+                crate::state::QuickTagCandidate::Existing {
+                    path: "drums/kick".into(),
+                    recent: false,
+                },
                 crate::state::QuickTagCandidate::CreateNew("kic".into()),
             ]
         );
         let exact = app.quick_tag_candidates("drums/kick");
         assert_eq!(
             exact,
-            vec![crate::state::QuickTagCandidate::Existing(
-                "drums/kick".into()
-            )]
+            vec![crate::state::QuickTagCandidate::Existing {
+                path: "drums/kick".into(),
+                recent: false,
+            }]
         );
     });
 }
@@ -1587,4 +1591,163 @@ fn video_metadata_uses_unified_media_meta_without_sidecar(cx: &mut TestAppContex
         .flatten()
         .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("meta"));
     assert!(!any_meta);
+}
+
+#[gpui_kit::test]
+fn quick_tag_candidates_prioritize_recent_tags_and_persist_across_reopen(cx: &mut TestAppContext) {
+    use crate::state::QuickTagCandidate;
+    use taggy_core::EntryKind;
+
+    let dir = tempdir().unwrap();
+    let other_dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("track.wav"), b"t").unwrap();
+    std::fs::write(other_dir.path().join("other.wav"), b"o").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        ws.ensure_tag_path("alpha").unwrap();
+        ws.ensure_tag_path("drums").unwrap();
+        ws.ensure_tag_path("drums/kick").unwrap();
+        let zeta = ws.ensure_tag_path("zeta").unwrap();
+        let mid_kick = ws.ensure_tag_path("mid/kick").unwrap();
+        app.refresh_all(cx);
+
+        // Before any tagging, candidates are purely alphabetical and not marked recent.
+        let initial = app.quick_tag_candidates("");
+        assert_eq!(
+            initial,
+            vec![
+                QuickTagCandidate::Existing {
+                    path: "alpha".into(),
+                    recent: false,
+                },
+                QuickTagCandidate::Existing {
+                    path: "drums".into(),
+                    recent: false,
+                },
+                QuickTagCandidate::Existing {
+                    path: "drums/kick".into(),
+                    recent: false,
+                },
+                QuickTagCandidate::Existing {
+                    path: "mid".into(),
+                    recent: false,
+                },
+                QuickTagCandidate::Existing {
+                    path: "mid/kick".into(),
+                    recent: false,
+                },
+                QuickTagCandidate::Existing {
+                    path: "zeta".into(),
+                    recent: false,
+                },
+            ]
+        );
+
+        // Quick-tag `drums/kick`, then drag-tag `zeta`, then drag-tag `mid/kick`.
+        app.focused_index = Some(0);
+        app.apply_quick_tag_text("drums/kick", cx);
+        let targets = vec![(None, "track.wav".to_string(), EntryKind::File)];
+        app.tag_dragged_items(&targets, zeta, cx);
+        app.tag_dragged_items(&targets, mid_kick, cx);
+
+        // Empty query puts most recently used tags first, then unused alphabetically.
+        let empty = app.quick_tag_candidates("");
+        assert_eq!(
+            empty,
+            vec![
+                QuickTagCandidate::Existing {
+                    path: "mid/kick".into(),
+                    recent: true,
+                },
+                QuickTagCandidate::Existing {
+                    path: "zeta".into(),
+                    recent: true,
+                },
+                QuickTagCandidate::Existing {
+                    path: "drums/kick".into(),
+                    recent: true,
+                },
+                QuickTagCandidate::Existing {
+                    path: "alpha".into(),
+                    recent: false,
+                },
+                QuickTagCandidate::Existing {
+                    path: "drums".into(),
+                    recent: false,
+                },
+                QuickTagCandidate::Existing {
+                    path: "mid".into(),
+                    recent: false,
+                },
+            ]
+        );
+
+        // Filtered query ranks recent matches before non-recent matches.
+        let filtered = app.quick_tag_candidates("kick");
+        assert_eq!(
+            filtered,
+            vec![
+                QuickTagCandidate::Existing {
+                    path: "mid/kick".into(),
+                    recent: true,
+                },
+                QuickTagCandidate::Existing {
+                    path: "drums/kick".into(),
+                    recent: true,
+                },
+                QuickTagCandidate::CreateNew("kick".into()),
+            ]
+        );
+
+        // Exact match still ranks first even if a longer substring match is recent.
+        let exact_parent = app.quick_tag_candidates("drums");
+        assert_eq!(
+            exact_parent,
+            vec![
+                QuickTagCandidate::Existing {
+                    path: "drums".into(),
+                    recent: false,
+                },
+                QuickTagCandidate::Existing {
+                    path: "drums/kick".into(),
+                    recent: true,
+                },
+            ]
+        );
+
+        // Promoting `drums/kick` to `drums` marks `drums` as the most recent tag.
+        let entry_id = app.items[0].entry_id.unwrap();
+        let kick_id = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .resolve_tag_path("drums/kick")
+            .unwrap()
+            .unwrap();
+        app.promote_entry_tag(entry_id, kick_id, cx);
+        assert_eq!(
+            app.quick_tag_candidates("").first(),
+            Some(&QuickTagCandidate::Existing {
+                path: "drums".into(),
+                recent: true,
+            })
+        );
+
+        // Reopening the same workspace preserves recent tag order from SQLite.
+        app.open_workspace_path(dir.path(), cx);
+        assert_eq!(
+            app.quick_tag_candidates("").first(),
+            Some(&QuickTagCandidate::Existing {
+                path: "drums".into(),
+                recent: true,
+            })
+        );
+
+        // Switching to a different workspace resets recent_tags cleanly.
+        app.open_workspace_path(other_dir.path(), cx);
+        assert!(app.recent_tags.is_empty());
+    });
 }
