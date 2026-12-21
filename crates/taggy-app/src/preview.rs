@@ -997,6 +997,10 @@ impl AudioPlayer {
         duration_ms: Option<u64>,
     ) -> Option<async_channel::Receiver<()>> {
         self.stop();
+        // Avoid spawning external audio processes and OS waiter threads inside GPUI tests.
+        if cfg!(test) {
+            return None;
+        }
         let mut child = spawn_player_from(path, offset_ms)?;
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = async_channel::bounded::<()>(1);

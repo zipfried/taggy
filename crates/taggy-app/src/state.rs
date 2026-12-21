@@ -788,6 +788,10 @@ impl TaggyApp {
     }
 
     fn start_watcher(&mut self, cx: &mut Context<Self>) {
+        // Real OS notify + std::thread wakeups violate GPUI TestScheduler determinism.
+        if cfg!(test) {
+            return;
+        }
         let Some(ws) = &self.workspace else {
             return;
         };
