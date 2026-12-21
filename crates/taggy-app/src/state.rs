@@ -194,7 +194,8 @@ impl TaggyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search files or syntax…"));
         let modal_input = cx.new(|cx| InputState::new(window, cx));
         let ui_prefs = UiPrefs::load();
 

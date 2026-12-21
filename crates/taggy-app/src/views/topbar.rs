@@ -311,32 +311,15 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
 
     search_children.push(
         div()
-            .relative()
-            .flex()
             .flex_1()
             .min_w(px(60.0))
-            .items_center()
-            .when(search_empty, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .pl(px(2.0))
-                        .text_xs()
-                        .text_color(c(TEXT_MUTED))
-                        .truncate()
-                        .child("Search files or syntax…"),
-                )
-            })
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&app.search_input)
-                        .appearance(false)
-                        .cleanable(false)
-                        .small(),
-                ),
+                Input::new(&app.search_input)
+                    .appearance(false)
+                    .cleanable(false)
+                    .small()
+                    .px(px(2.0))
+                    .text_xs(),
             )
             .into_any_element(),
     );

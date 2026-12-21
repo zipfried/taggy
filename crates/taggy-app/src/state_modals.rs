@@ -9,6 +9,23 @@ use taggy_core::{
 use crate::model::{ConfirmAction, FlashSeverity, ItemKey, ModalKind, ViewMode};
 use crate::state::TaggyApp;
 
+fn modal_placeholder(kind: &ModalKind) -> &'static str {
+    match kind {
+        ModalKind::QuickTag => "tag or parent/child, another…",
+        ModalKind::CommandPalette => "Filter commands…",
+        ModalKind::QuickJump => "Search files, folders, or #tags…",
+        ModalKind::SwitchWorkspace => "Filter recent workspaces…",
+        ModalKind::NewFolder => "Folder name…",
+        ModalKind::NewTag(_) => "Tag name…",
+        ModalKind::RenameTag(_) => "New name…",
+        ModalKind::RecolorTag(_) => "#rrggbb",
+        ModalKind::MergeTag(_) => "Filter target tag…",
+        ModalKind::RelinkEntry(_) => "Relative path inside workspace…",
+        ModalKind::RenamePath(_) => "New file or folder name…",
+        ModalKind::Confirm { .. } | ModalKind::None => "",
+    }
+}
+
 impl TaggyApp {
     pub fn filtered_recent_workspaces(&self, filter: &str) -> Vec<PathBuf> {
         let lower = filter.trim().to_lowercase();
@@ -37,11 +54,13 @@ impl TaggyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let placeholder = modal_placeholder(&kind);
         self.modal = kind;
         self.context_menu = None;
         self.modal_cursor = 0;
         let val = initial.to_string();
         self.modal_input.update(cx, |s, cx| {
+            s.set_placeholder(placeholder, window, cx);
             s.set_value(val, window, cx);
             s.focus(window, cx);
         });

@@ -89,15 +89,13 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
 
     let query = app.modal_input.read(cx).value().to_string();
     let trimmed = query.trim().to_lowercase();
-    let input_empty = query.is_empty();
     let cursor = app.modal_cursor;
 
-    let (modal_width, title, badge, prefix, placeholder, has_input): (
+    let (modal_width, title, badge, prefix, has_input): (
         f32,
         String,
         Option<String>,
         gpui_kit::AnyElement,
-        &'static str,
         bool,
     ) = match &modal {
         ModalKind::QuickTag => {
@@ -112,7 +110,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 title,
                 None,
                 div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
-                "tag or parent/child, another…",
                 true,
             )
         }
@@ -121,7 +118,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             "Commands".to_string(),
             None,
             div().text_xs().text_color(c(ACCENT)).child(">").into_any_element(),
-            "Filter commands…",
             true,
         ),
         ModalKind::QuickJump => (
@@ -132,7 +128,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 .with_size(Size::XSmall)
                 .text_color(c(TEXT_MUTED))
                 .into_any_element(),
-            "Search files, folders, or #tags…",
             true,
         ),
         ModalKind::SwitchWorkspace => (
@@ -143,7 +138,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 .with_size(Size::XSmall)
                 .text_color(c(ACCENT))
                 .into_any_element(),
-            "Filter recent workspaces…",
             true,
         ),
         ModalKind::NewFolder => (
@@ -151,7 +145,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             "New Folder".to_string(),
             app.active_dir.clone(),
             div().text_xs().text_color(c(TEXT_MUTED)).child("/").into_any_element(),
-            "Folder name…",
             true,
         ),
         ModalKind::NewTag(parent_id) => {
@@ -161,7 +154,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 "New Tag".to_string(),
                 parent_badge,
                 div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
-                "Tag name…",
                 true,
             )
         }
@@ -181,7 +173,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 },
                 ctx_badge,
                 div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
-                "New name…",
                 true,
             )
         }
@@ -192,7 +183,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 "Tag Color".to_string(),
                 ctx_badge,
                 div().text_xs().text_color(c(ACCENT)).child("#").into_any_element(),
-                "#rrggbb",
                 true,
             )
         }
@@ -208,7 +198,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 format!("Merge \"{src_name}\" into…"),
                 None,
                 div().text_xs().text_color(c(ACCENT)).child("→").into_any_element(),
-                "Filter target tag…",
                 true,
             )
         }
@@ -217,7 +206,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
             "Relink Missing Entry".to_string(),
             None,
             div().text_xs().text_color(c(ACCENT)).child("→").into_any_element(),
-            "Relative path inside workspace…",
             true,
         ),
         ModalKind::RenamePath(rel) => {
@@ -230,7 +218,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                     .with_size(Size::XSmall)
                     .text_color(c(TEXT_MUTED))
                     .into_any_element(),
-                "New file or folder name…",
                 true,
             )
         }
@@ -242,7 +229,6 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                 .with_size(Size::XSmall)
                 .text_color(c(DANGER))
                 .into_any_element(),
-            "",
             false,
         ),
         ModalKind::None => return None,
@@ -1018,33 +1004,13 @@ pub fn render_overlay(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> Option<
                                 .gap_2()
                                 .child(prefix)
                                 .child(
-                                    div()
-                                        .relative()
-                                        .flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .when(input_empty && !placeholder.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .pl(px(2.0))
-                                                    .text_xs()
-                                                    .text_color(c(TEXT_MUTED))
-                                                    .truncate()
-                                                    .child(placeholder),
-                                            )
-                                        })
-                                        .child(
-                                            div().flex_1().min_w_0().child(
-                                                Input::new(&app.modal_input)
-                                                    .appearance(false)
-                                                    .small(),
-                                            ),
-                                        ),
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&app.modal_input)
+                                            .appearance(false)
+                                            .small()
+                                            .px(px(2.0))
+                                            .text_xs(),
+                                    ),
                                 ),
                         )
                     })
