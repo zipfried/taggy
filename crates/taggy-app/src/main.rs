@@ -255,6 +255,9 @@ impl Render for TaggyApp {
                     }),
             )
             .child(views::statusbar::render_statusbar(self, cx))
+            .when(self.workspace.is_some(), |el| {
+                el.child(views::topbar::render_query_syntax_hint(self))
+            })
             .when_some(overlay, |el, modal| el.child(modal))
             .when_some(context_menu, |el, menu| el.child(menu))
     }

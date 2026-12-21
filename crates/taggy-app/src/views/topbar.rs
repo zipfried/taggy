@@ -19,6 +19,12 @@ use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
 const SYNTAX_HINT: &str =
     "ext:  size:  date:  res:  orientation:  type:dir  untagged  status:missing";
 
+pub fn render_query_syntax_hint(app: &TaggyApp) -> impl IntoElement {
+    QuerySyntaxHint {
+        input: app.search_input.clone(),
+    }
+}
+
 #[derive(IntoElement)]
 struct QuerySyntaxHint {
     input: Entity<InputState>,
@@ -52,6 +58,7 @@ impl RenderOnce for QuerySyntaxHint {
             .bg(c(BG_ELEVATED))
             .border_b_1()
             .border_color(c(BORDER_STRONG))
+            .shadow_sm()
             .text_xs()
             .text_color(c(TEXT_MUTED))
             .truncate()
@@ -362,8 +369,6 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         ViewMode::Grid => "Switch to List view",
     };
 
-    let search_input_for_hint = app.search_input.clone();
-
     div()
         .id("topbar")
         .relative()
@@ -376,9 +381,6 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         .bg(c(BG_SURFACE))
         .border_b_1()
         .border_color(c(BORDER))
-        .child(QuerySyntaxHint {
-            input: search_input_for_hint,
-        })
         // Sidebar toggle
         .child(
             icon_btn(
