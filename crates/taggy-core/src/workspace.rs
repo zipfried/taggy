@@ -1542,6 +1542,28 @@ impl Workspace {
         Ok(out)
     }
 
+    /// Quickly check whether `rel_path` contains at least one visible subdirectory.
+    pub fn dir_has_child_dirs(&self, rel_path: &str) -> bool {
+        let Ok(norm) = normalize_rel_str(rel_path) else {
+            return false;
+        };
+        let abs = join_rel_path(&self.root, &norm);
+        let Ok(rd) = std::fs::read_dir(&abs) else {
+            return false;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == TAGGY_DIR || self.config.should_ignore_name(&name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() && !is_nested_workspace_dir(&self.root, &entry.path()) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn rename_path(&mut self, rel_path: &str, new_name: &str) -> Result<String> {
         let old_rel = normalize_rel_str(rel_path)?;
         let seg = new_name.trim();

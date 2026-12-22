@@ -126,6 +126,7 @@ pub struct TaggyApp {
     pub expanded_tags: HashSet<TagId>,
 
     pub loaded_dir_children: HashMap<String, Vec<String>>,
+    pub dir_has_children: HashMap<String, bool>,
     pub dir_rows: Vec<DirTreeRow>,
     pub expanded_dirs: HashSet<String>,
     pub active_dir: Option<String>,
@@ -313,6 +314,7 @@ impl TaggyApp {
             expanded_tags: HashSet::new(),
 
             loaded_dir_children: HashMap::new(),
+            dir_has_children: HashMap::new(),
             dir_rows: Vec::new(),
             expanded_dirs: HashSet::new(),
             active_dir: None,
@@ -583,6 +585,7 @@ impl TaggyApp {
         self.collapsed_dividers.clear();
         self.expanded_dirs.clear();
         self.loaded_dir_children.clear();
+        self.dir_has_children.clear();
         self.preview.reset();
     }
 
@@ -1081,11 +1084,25 @@ impl TaggyApp {
         cx.notify();
     }
 
+    fn store_dir_children(&mut self, parent_key: String, kids: Vec<String>) {
+        if let Some(ws) = &self.workspace {
+            for kid in &kids {
+                let has = ws.dir_has_child_dirs(kid);
+                self.dir_has_children.insert(kid.clone(), has);
+            }
+        }
+        if !parent_key.is_empty() {
+            self.dir_has_children
+                .insert(parent_key.clone(), !kids.is_empty());
+        }
+        self.loaded_dir_children.insert(parent_key, kids);
+        self.rebuild_dir_rows();
+    }
+
     pub fn reload_root_dirs(&mut self) {
         if let Some(ws) = &self.workspace {
             let kids = ws.list_child_dirs(None).unwrap_or_default();
-            self.loaded_dir_children.insert(String::new(), kids);
-            self.rebuild_dir_rows();
+            self.store_dir_children(String::new(), kids);
         }
     }
 
@@ -1098,8 +1115,7 @@ impl TaggyApp {
                 Some(key.as_str())
             };
             let kids = ws.list_child_dirs(dir_arg).unwrap_or_default();
-            self.loaded_dir_children.insert(key, kids);
-            self.rebuild_dir_rows();
+            self.store_dir_children(key, kids);
         }
     }
 
@@ -1159,7 +1175,11 @@ impl TaggyApp {
     }
 
     pub fn rebuild_dir_rows(&mut self) {
-        self.dir_rows = build_dir_tree_rows(&self.loaded_dir_children, &self.expanded_dirs);
+        self.dir_rows = build_dir_tree_rows(
+            &self.loaded_dir_children,
+            &self.dir_has_children,
+            &self.expanded_dirs,
+        );
     }
 
     pub fn refresh_items(&mut self, cx: &mut Context<Self>) {
@@ -1428,7 +1448,7 @@ impl TaggyApp {
                 && let Some(ws) = &self.workspace
             {
                 let kids = ws.list_child_dirs(Some(&rel_path)).unwrap_or_default();
-                self.loaded_dir_children.insert(rel_path.clone(), kids);
+                self.store_dir_children(rel_path.clone(), kids);
             }
             self.expanded_dirs.insert(rel_path);
         }

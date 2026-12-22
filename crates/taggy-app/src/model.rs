@@ -337,6 +337,7 @@ pub fn build_sidebar_tag_rows(
 /// Flatten lazily-loaded directory children (`""` = workspace root) according to `expanded`.
 pub fn build_dir_tree_rows(
     loaded_children: &HashMap<String, Vec<String>>,
+    known_has_children: &HashMap<String, bool>,
     expanded: &HashSet<String>,
 ) -> Vec<DirTreeRow> {
     let mut out = Vec::new();
@@ -344,6 +345,7 @@ pub fn build_dir_tree_rows(
         parent: &str,
         depth: usize,
         loaded_children: &HashMap<String, Vec<String>>,
+        known_has_children: &HashMap<String, bool>,
         expanded: &HashSet<String>,
         out: &mut Vec<DirTreeRow>,
     ) {
@@ -360,7 +362,8 @@ pub fn build_dir_tree_rows(
             let has_children = loaded_children
                 .get(rel_path)
                 .map(|v| !v.is_empty())
-                .unwrap_or(true);
+                .or_else(|| known_has_children.get(rel_path).copied())
+                .unwrap_or(false);
             out.push(DirTreeRow {
                 rel_path: rel_path.clone(),
                 name,
@@ -369,11 +372,25 @@ pub fn build_dir_tree_rows(
                 expanded: is_expanded,
             });
             if is_expanded {
-                visit(rel_path, depth + 1, loaded_children, expanded, out);
+                visit(
+                    rel_path,
+                    depth + 1,
+                    loaded_children,
+                    known_has_children,
+                    expanded,
+                    out,
+                );
             }
         }
     }
-    visit("", 0, loaded_children, expanded, &mut out);
+    visit(
+        "",
+        0,
+        loaded_children,
+        known_has_children,
+        expanded,
+        &mut out,
+    );
     out
 }
 

@@ -6,7 +6,8 @@ use crate::model::{
 use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER, BG_SELECTED,
-    BG_SURFACE, BORDER, DANGER, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, tag_color_for,
+    BG_SURFACE, BORDER, DANGER, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c,
+    tag_color_for,
 };
 use crate::views::components::{empty_state, text_tooltip, text_tooltip_with_kbd};
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
@@ -15,8 +16,10 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
     px, uniform_list,
 };
+use taggy_core::{EntryStatus, Term};
 
 const MAX_VISUAL_DEPTH: usize = 6;
+const DIVIDER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" x2="21" y1="12" y2="12"/><polyline points="8 8 12 4 16 8"/><polyline points="16 16 12 20 8 16"/></svg>"#;
 
 static TAG_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -98,14 +101,13 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                 .h(px(20.0))
                                 .rounded(px(3.0))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .text_color(c(TEXT_MUTED))
+                                .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
                                 .tooltip(text_tooltip("Add section divider"))
                                 .child(
-                                    div()
-                                        .w(px(10.0))
-                                        .h(px(1.5))
-                                        .rounded(px(1.0))
-                                        .bg(c(TEXT_MUTED)),
+                                    Icon::default()
+                                        .data(DIVIDER_ICON_SVG)
+                                        .with_size(Size::XSmall),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.create_divider(None, None, cx);
@@ -152,6 +154,67 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                 .min_h_0()
                 .py_1()
                 .when(mode == SidebarMode::Tags, |el| {
+                    let is_all_active =
+                        app.filter_chips.is_empty() && app.special_terms.is_empty();
+                    let is_untagged_active = app.special_terms.contains(&Term::Untagged);
+                    let is_missing_active = app
+                        .special_terms
+                        .contains(&Term::Status(EntryStatus::Missing));
+                    let missing_count = app.missing_count;
+
+                    let el = el.when(has_ws, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_shrink_0()
+                                .pb_1()
+                                .mb_1()
+                                .border_b_1()
+                                .border_color(c(BORDER))
+                                .child(smart_filter_row(
+                                    "smart-all",
+                                    IconName::Inbox,
+                                    "All Files",
+                                    is_all_active,
+                                    None,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.filter_chips.clear();
+                                        this.special_terms.clear();
+                                        this.refresh_items(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(smart_filter_row(
+                                    "smart-untagged",
+                                    IconName::File,
+                                    "Untagged",
+                                    is_untagged_active,
+                                    None,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_special_term(Term::Untagged, cx);
+                                    }),
+                                ))
+                                .when(missing_count > 0 || is_missing_active, |s| {
+                                    s.child(smart_filter_row(
+                                        "smart-missing",
+                                        IconName::TriangleAlert,
+                                        "Missing",
+                                        is_missing_active,
+                                        (missing_count > 0).then(|| format!("{missing_count}")),
+                                        true,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_special_term(
+                                                Term::Status(EntryStatus::Missing),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                }),
+                        )
+                    });
                     if tag_count == 0 {
                         el.child(
                             div()
@@ -254,6 +317,59 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                     )
                 })
                 .when(mode == SidebarMode::Dirs, |el| {
+                    let is_root_active = app.active_dir.is_none();
+                    let ws_name = app.workspace_name();
+                    let el = el.when(has_ws, |el| {
+                        el.child(
+                            div()
+                                .id("dir-row-root")
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .w_full()
+                                .h(px(ROW_H))
+                                .pl(px(8.0))
+                                .pr_2()
+                                .gap_1()
+                                .cursor_pointer()
+                                .bg(if is_root_active {
+                                    c(BG_SELECTED)
+                                } else {
+                                    c(BG_SURFACE)
+                                })
+                                .when(!is_root_active, |s| s.hover(|s| s.bg(c(BG_HOVER))))
+                                .drag_over::<DragEntries>(|s, _, _, _| s.bg(c(BG_SELECTED)))
+                                .on_drop(cx.listener(|this, drag: &DragEntries, _, cx| {
+                                    this.move_dragged_items(&drag.items, None, cx);
+                                }))
+                                .child(
+                                    Icon::new(if is_root_active {
+                                        IconName::FolderOpen
+                                    } else {
+                                        IconName::Folder
+                                    })
+                                    .with_size(Size::XSmall)
+                                    .flex_shrink_0()
+                                    .text_color(c(if is_root_active { ACCENT } else { TEXT_MUTED })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(c(if is_root_active {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            TEXT_SECONDARY
+                                        }))
+                                        .truncate()
+                                        .child(ws_name),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_active_dir(None, cx);
+                                })),
+                        )
+                    });
                     if dir_count == 0 {
                         el.child(
                             div()
@@ -298,7 +414,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                     == Some(row.rel_path.as_str());
                                                 let visual_depth = row.depth.min(MAX_VISUAL_DEPTH);
                                                 let indent =
-                                                    px((visual_depth as f32) * 12.0 + 6.0);
+                                                    px(((visual_depth + 1) as f32) * 12.0 + 6.0);
                                                 rows.push(
                                                     div()
                                                         .id(SharedString::from(format!(
@@ -691,8 +807,10 @@ fn render_tag_row(
                 label,
             };
 
+            let row_group = SharedString::from(format!("tag-row-grp-{tid}"));
             div()
                 .id(SharedString::from(format!("tag-row-{tid}")))
+                .group(row_group.clone())
                 .relative()
                 .flex()
                 .items_center()
@@ -789,22 +907,29 @@ fn render_tag_row(
                 .when(
                     row.counts.direct > 0 && row.counts.direct != row.counts.subtree,
                     |el| {
+                        let direct_count = row.counts.direct;
                         el.child(
                             div()
                                 .id(SharedString::from(format!("tag-direct-{tid}")))
                                 .flex_shrink_0()
+                                .when(!is_direct, |s| {
+                                    s.hidden()
+                                        .group_hover(row_group.clone(), |h| h.flex().items_center())
+                                })
                                 .px_1()
                                 .rounded(px(2.0))
                                 .bg(if is_direct {
                                     c(ACCENT_SUBTLE)
                                 } else {
-                                    c(row_bg)
+                                    c(BG_ELEVATED)
                                 })
                                 .text_xs()
                                 .text_color(c(if is_direct { ACCENT } else { TEXT_MUTED }))
                                 .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(ACCENT)))
-                                .tooltip(text_tooltip("Filter direct items only"))
-                                .child(format!("={}", row.counts.direct))
+                                .tooltip(text_tooltip(format!(
+                                    "Filter {direct_count} direct items only (Shift+Click)"
+                                )))
+                                .child(format!("={direct_count}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_tag_filter(tid, true, false, cx);
@@ -827,6 +952,73 @@ fn render_tag_row(
                 .into_any_element()
         }
     }
+}
+
+fn smart_filter_row(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    active: bool,
+    badge: Option<String>,
+    warning: bool,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    let icon_color = if warning {
+        WARNING
+    } else if active {
+        ACCENT
+    } else {
+        TEXT_MUTED
+    };
+    let text_color = if warning && active {
+        WARNING
+    } else if active {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(ROW_H))
+        .pl(px(10.0))
+        .pr_2()
+        .gap_2()
+        .cursor_pointer()
+        .bg(if active {
+            c(BG_SELECTED)
+        } else {
+            c(BG_SURFACE)
+        })
+        .when(!active, |s| s.hover(|s| s.bg(c(BG_HOVER))))
+        .child(
+            Icon::new(icon)
+                .with_size(Size::XSmall)
+                .flex_shrink_0()
+                .text_color(c(icon_color)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(c(text_color))
+                .truncate()
+                .child(label),
+        )
+        .when_some(badge, |el, count| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(c(if warning { WARNING } else { TEXT_MUTED }))
+                    .child(count),
+            )
+        })
+        .on_click(on_click)
 }
 
 fn tab_pill(
