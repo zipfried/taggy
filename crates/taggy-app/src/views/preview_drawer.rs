@@ -5,9 +5,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
-    prelude::FluentBuilder, px, rgba,
+    ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
+    img, prelude::FluentBuilder, px, rgba,
 };
 use taggy_core::{EntryKind, EntryStatus};
 
@@ -101,7 +101,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(c(TEXT_SECONDARY))
                             .truncate()
                             .child("Preview"),
@@ -178,7 +179,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c(if is_missing { WARNING } else { TEXT_PRIMARY }))
                                 .truncate()
                                 .child(name),

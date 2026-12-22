@@ -148,6 +148,8 @@ pub struct UiPrefs {
     pub auto_audition: bool,
     #[serde(default = "default_grid_cell_w")]
     pub grid_cell_w: f32,
+    #[serde(default)]
+    pub grid_cover: bool,
 }
 
 impl Default for UiPrefs {
@@ -166,6 +168,7 @@ impl Default for UiPrefs {
             sort_order: default_sort_order(),
             auto_audition: false,
             grid_cell_w: default_grid_cell_w(),
+            grid_cover: false,
         }
     }
 }
@@ -235,6 +238,7 @@ mod ui_prefs_tests {
             sort_order: "date".to_string(),
             auto_audition: true,
             grid_cell_w: 208.0,
+            grid_cover: true,
         };
 
         let encoded = toml::to_string_pretty(&prefs).unwrap();
@@ -254,6 +258,7 @@ mod ui_prefs_tests {
         assert_eq!(decoded.view_mode, "list");
         assert_eq!(decoded.sort_order, "name");
         assert!(!decoded.auto_audition);
+        assert!(!decoded.grid_cover);
         assert_eq!(decoded.window_x, None);
     }
 

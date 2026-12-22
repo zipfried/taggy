@@ -5,10 +5,10 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AppContext, ClickEvent, Context, ExternalDragPayload, FileDragPaths, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px, rgba,
-    uniform_list,
+    AppContext, ClickEvent, Context, ExternalDragPayload, FileDragPaths, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
+    prelude::FluentBuilder, px, rgba, uniform_list,
 };
 use taggy_core::{EntryKind, EntryStatus, SortOrder, path::join_rel_path};
 
@@ -20,7 +20,7 @@ use crate::state::TaggyApp;
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER, BG_SELECTED,
     BG_SURFACE, BORDER, GRID_GAP, OVERLAY_BADGE, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARNING, c, tag_color_for,
+    TEXT_SUBTLE, WARNING, c, tag_color_for,
 };
 
 use super::components::{empty_state, tag_pill, text_tooltip};
@@ -375,7 +375,8 @@ fn render_list_header(
         .border_b_1()
         .border_color(c(BORDER))
         .bg(c(BG_SURFACE))
-        .text_xs()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
         .child(
             div()
                 .id("col-sort-name")
@@ -383,9 +384,9 @@ fn render_list_header(
                 .min_w(px(100.0))
                 .cursor_pointer()
                 .text_color(c(if name_active {
-                    TEXT_PRIMARY
+                    TEXT_SECONDARY
                 } else {
-                    TEXT_MUTED
+                    TEXT_SUBTLE
                 }))
                 .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                 .child(format!("Name{name_ind}"))
@@ -402,7 +403,7 @@ fn render_list_header(
                 div()
                     .w(px(cols.tags_width))
                     .flex_shrink_0()
-                    .text_color(c(TEXT_MUTED))
+                    .text_color(c(TEXT_SUBTLE))
                     .child("Tags"),
             )
         })
@@ -416,9 +417,9 @@ fn render_list_header(
                     .justify_end()
                     .cursor_pointer()
                     .text_color(c(if size_active {
-                        TEXT_PRIMARY
+                        TEXT_SECONDARY
                     } else {
-                        TEXT_MUTED
+                        TEXT_SUBTLE
                     }))
                     .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                     .child(format!("Size{size_ind}"))
@@ -442,9 +443,9 @@ fn render_list_header(
                     .justify_end()
                     .cursor_pointer()
                     .text_color(c(if date_active {
-                        TEXT_PRIMARY
+                        TEXT_SECONDARY
                     } else {
-                        TEXT_MUTED
+                        TEXT_SUBTLE
                     }))
                     .hover(|s| s.text_color(c(TEXT_PRIMARY)))
                     .child(format!("Modified{date_ind}"))
@@ -786,6 +787,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                 .flex_shrink_0()
                                                 .flex()
                                                 .justify_end()
+                                                .font_family(mono_for_rows.clone())
                                                 .text_xs()
                                                 .text_color(c(if is_missing {
                                                     WARNING
@@ -829,6 +831,8 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
     let thumb_h = (app.grid_cell_w * 0.68).round().max(80.0);
     let card_h = thumb_h + GRID_FOOTER_H;
     let row_h = card_h + GRID_GAP;
+    let grid_cover = app.grid_cover;
+    let mono_font = cx.theme().mono_font_family.clone();
     let browse_mode = app.is_browse_mode(cx);
     let show_parent = app.active_dir.is_some() && browse_mode;
     let is_empty = app.items.is_empty();
@@ -1099,9 +1103,13 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                 .overflow_hidden()
                                                 .when_some(thumb, |el, p| {
                                                     el.child(
-                                                        img(p)
-                                                            .size_full()
-                                                            .object_fit(ObjectFit::Contain),
+                                                        img(p).size_full().object_fit(
+                                                            if grid_cover {
+                                                                ObjectFit::Cover
+                                                            } else {
+                                                                ObjectFit::Contain
+                                                            },
+                                                        ),
                                                     )
                                                 })
                                                 .when(has_thumb, |el| {
@@ -1115,7 +1123,9 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                 .py(px(1.0))
                                                                 .rounded(px(2.0))
                                                                 .bg(rgba(OVERLAY_BADGE))
-                                                                .text_xs()
+                                                                .font_family(mono_font.clone())
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(c(TEXT_SECONDARY))
                                                                 .child(ext),
                                                         )
@@ -1206,7 +1216,13 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                             .py(px(1.0))
                                                                             .rounded(px(2.0))
                                                                             .bg(c(BG_ELEVATED))
-                                                                            .text_xs()
+                                                                            .font_family(
+                                                                                mono_font.clone(),
+                                                                            )
+                                                                            .text_size(px(10.0))
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
                                                                             .text_color(c(
                                                                                 if is_missing {
                                                                                     WARNING

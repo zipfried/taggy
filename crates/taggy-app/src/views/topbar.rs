@@ -20,6 +20,8 @@ use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
 const SYNTAX_HINT: &str =
     "ext:  size:  date:  res:  orientation:  type:dir  untagged  status:missing";
 const SUBFOLDERS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M3 5a2 2 0 0 0 2 2h3"/><path d="M3 3v13a2 2 0 0 0 2 2h3"/></svg>"#;
+const FIT_CONTAIN_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="7" y="7" width="10" height="10" rx="1" fill="currentColor" fill-opacity="0.25"/></svg>"#;
+const FILL_COVER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2" fill="currentColor" fill-opacity="0.25"/><path d="M8 4v16M16 4v16" stroke-dasharray="2 2"/></svg>"#;
 
 pub fn render_query_syntax_hint(app: &TaggyApp) -> impl IntoElement {
     QuerySyntaxHint {
@@ -414,6 +416,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
     let reconcile_kbd = format!("{MOD}R");
     let can_zoom_out = app.grid_cell_w > GRID_CELL_MIN_W + 0.5;
     let can_zoom_in = app.grid_cell_w < GRID_CELL_MAX_W - 0.5;
+    let grid_cover = app.grid_cover;
 
     div()
         .id("topbar")
@@ -558,6 +561,49 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                         ))
                                         .child("+"),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-grid-fit")
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .bg(if grid_cover {
+                                    c(BG_ELEVATED)
+                                } else {
+                                    c(BG_SURFACE)
+                                })
+                                .text_color(c(if grid_cover { ACCENT } else { TEXT_SECONDARY }))
+                                .hover(move |s| {
+                                    s.bg(c(if grid_cover {
+                                        BG_ELEVATED_HOVER
+                                    } else {
+                                        BG_HOVER
+                                    }))
+                                    .text_color(c(TEXT_PRIMARY))
+                                })
+                                .tooltip(text_tooltip(if grid_cover {
+                                    "Fit thumbnails (Contain)"
+                                } else {
+                                    "Fill thumbnails (Cover)"
+                                }))
+                                .child(
+                                    Icon::default()
+                                        .data(if grid_cover {
+                                            FILL_COVER_ICON_SVG
+                                        } else {
+                                            FIT_CONTAIN_ICON_SVG
+                                        })
+                                        .with_size(Size::Size(px(13.0))),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_grid_fit(cx);
+                                })),
                         )
                     })
                     .child(

@@ -173,6 +173,7 @@ pub struct TaggyApp {
     pub view_mode: ViewMode,
     pub main_pane_width: f32,
     pub grid_cell_w: f32,
+    pub grid_cover: bool,
     pub grid_cols: usize,
     pub preview: PreviewState,
     pub modal: ModalKind,
@@ -363,6 +364,7 @@ impl TaggyApp {
             view_mode,
             main_pane_width: 800.0,
             grid_cell_w: ui_prefs.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W),
+            grid_cover: ui_prefs.grid_cover,
             grid_cols: 5,
             preview,
             modal: ModalKind::None,
@@ -428,6 +430,7 @@ impl TaggyApp {
         };
         self.ui_prefs.auto_audition = self.preview.auto_audition;
         self.ui_prefs.grid_cell_w = self.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
+        self.ui_prefs.grid_cover = self.grid_cover;
         self.ui_prefs.save();
     }
 
@@ -485,6 +488,12 @@ impl TaggyApp {
             self.save_ui_prefs();
             cx.notify();
         }
+    }
+
+    pub fn toggle_grid_fit(&mut self, cx: &mut Context<Self>) {
+        self.grid_cover = !self.grid_cover;
+        self.save_ui_prefs();
+        cx.notify();
     }
 
     pub fn start_resize(&mut self, side: ResizeSide, start_x: f32) {
