@@ -1,4 +1,5 @@
-use gpui_kit::{Hsla, rgb};
+use gpui_kit::component::theme::Theme;
+use gpui_kit::{App, Hsla, px, rgb};
 
 // Zed One Dark / Ableton neutral dark palette
 pub const BG_BASE: u32 = 0x18191c;
@@ -18,6 +19,7 @@ pub const ACCENT_SUBTLE: u32 = 0x3b2c1d;
 pub const TEXT_PRIMARY: u32 = 0xd8dce3;
 pub const TEXT_SECONDARY: u32 = 0xa7aebc;
 pub const TEXT_MUTED: u32 = 0x9097a6;
+pub const TEXT_SUBTLE: u32 = 0x767d8d;
 pub const DANGER: u32 = 0xe66a66;
 pub const WARNING: u32 = 0xd99b3c;
 
@@ -65,4 +67,29 @@ pub fn tag_color_for(color: Option<&str>, fallback_idx: usize) -> Hsla {
     color
         .and_then(parse_hex_color)
         .unwrap_or_else(|| c(TAG_PALETTE[fallback_idx % TAG_PALETTE.len()]))
+}
+
+/// Aligns `gpui_kit` component tokens (tooltips, borders, inputs, etc.) with
+/// Taggy's Zed One Dark palette. Call after `Theme::change(ThemeMode::Dark, ...)`.
+pub fn apply_gpui_theme(cx: &mut App) {
+    Theme::update(cx, |theme| {
+        theme.colors.background = c(BG_BASE);
+        theme.colors.foreground = c(TEXT_PRIMARY);
+        theme.colors.popover = c(BG_ELEVATED);
+        theme.colors.popover_foreground = c(TEXT_PRIMARY);
+        theme.colors.border = c(BORDER_STRONG);
+        theme.colors.muted = c(BG_SURFACE);
+        theme.colors.muted_foreground = c(TEXT_MUTED);
+        theme.colors.accent = c(ACCENT_SUBTLE);
+        theme.colors.accent_foreground = c(TEXT_PRIMARY);
+        theme.colors.primary = c(ACCENT);
+        theme.colors.primary_foreground = c(BG_BASE);
+        theme.colors.secondary = c(BG_ELEVATED);
+        theme.colors.secondary_foreground = c(TEXT_SECONDARY);
+        theme.colors.danger = c(DANGER);
+        theme.colors.warning = c(WARNING);
+        theme.colors.input = c(BORDER_STRONG);
+        theme.colors.ring = c(ACCENT);
+        theme.radius = px(4.0);
+    });
 }

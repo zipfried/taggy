@@ -328,6 +328,7 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
+            theme::apply_gpui_theme(cx);
             actions::bind_keys(cx);
             let prefs = app_config::UiPrefs::load();
             let w = prefs.window_w.unwrap_or(1200.0).clamp(640.0, 4096.0);
