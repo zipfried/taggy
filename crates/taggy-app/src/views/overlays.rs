@@ -1,8 +1,9 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
     px,
 };
@@ -15,7 +16,7 @@ use crate::theme::{
     BORDER, BORDER_STRONG, DANGER, OVERLAY_SCRIM, TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, WARNING, c, parse_hex_color, tag_color_for,
 };
-use crate::views::components::{kbd_badge, menu_separator, tag_pill};
+use crate::views::components::{kbd_badge, menu_separator, shortcut_text, tag_pill};
 
 #[cfg(target_os = "macos")]
 const MOD: &str = "⌘";
@@ -94,6 +95,8 @@ pub fn render_overlay(
     let query = app.modal_input.read(cx).value().to_string();
     let trimmed = query.trim().to_lowercase();
     let cursor = app.modal_cursor;
+    let mono_font = cx.theme().mono_font_family.clone();
+    let is_launcher = matches!(modal, ModalKind::CommandPalette | ModalKind::QuickJump);
 
     let (modal_width, title, badge, prefix, has_input): (
         f32,
@@ -130,7 +133,8 @@ pub fn render_overlay(
             "Commands".to_string(),
             None,
             div()
-                .text_xs()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c(ACCENT))
                 .child(">")
                 .into_any_element(),
@@ -141,7 +145,7 @@ pub fn render_overlay(
             "Quick Jump".to_string(),
             None,
             Icon::new(IconName::Search)
-                .with_size(Size::XSmall)
+                .with_size(Size::Small)
                 .text_color(c(TEXT_MUTED))
                 .into_any_element(),
             true,
@@ -529,7 +533,9 @@ pub fn render_overlay(
                                 .text_xs()
                                 .text_color(c(TEXT_PRIMARY))
                                 .child(div().min_w_0().truncate().child(cmd.label))
-                                .when_some(cmd.shortcut, |el, sc| el.child(kbd_badge(sc)))
+                                .when_some(cmd.shortcut, |el, sc| {
+                                    el.child(shortcut_text(sc, mono_font.clone()))
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_modal(window, cx);
                                     this.run_command(id, window, cx);
@@ -1137,61 +1143,71 @@ pub fn render_overlay(
                     .on_mouse_down(MouseButton::Right, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    // Unified title bar
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .h(px(28.0))
-                            .px_2()
-                            .bg(c(BG_ELEVATED))
-                            .border_b_1()
-                            .border_color(c(BORDER))
-                            .when(!has_input, |el| el.child(prefix_icon_clone(&modal)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c(TEXT_PRIMARY))
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .when_some(badge, |el, ctx_badge| {
-                                el.child(
+                    // Unified title bar (omitted for single-row launcher modals)
+                    .when(!is_launcher, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .h(px(30.0))
+                                .px_2()
+                                .bg(c(BG_ELEVATED))
+                                .border_b_1()
+                                .border_color(c(BORDER))
+                                .when(!has_input, |el| el.child(prefix_icon_clone(&modal)))
+                                .child(
                                     div()
-                                        .min_w_0()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(3.0))
-                                        .bg(c(BG_SURFACE))
-                                        .border_1()
-                                        .border_color(c(BORDER))
-                                        .text_xs()
-                                        .text_color(c(TEXT_MUTED))
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(TEXT_PRIMARY))
                                         .truncate()
-                                        .child(ctx_badge),
+                                        .child(title),
                                 )
-                            }),
-                    )
+                                .when_some(badge, |el, ctx_badge| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(c(BG_SURFACE))
+                                            .border_1()
+                                            .border_color(c(BORDER))
+                                            .text_xs()
+                                            .text_color(c(TEXT_MUTED))
+                                            .truncate()
+                                            .child(ctx_badge),
+                                    )
+                                }),
+                        )
+                    })
                     // Input row
                     .when(has_input, |el| {
                         el.child(
                             div()
                                 .flex()
                                 .items_center()
-                                .h(px(34.0))
-                                .px_2()
+                                .h(px(if is_launcher { 38.0 } else { 34.0 }))
+                                .px(px(if is_launcher { 12.0 } else { 8.0 }))
                                 .gap_2()
+                                .when(is_launcher, |s| {
+                                    s.bg(c(BG_ELEVATED)).border_b_1().border_color(c(BORDER))
+                                })
                                 .child(prefix)
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&app.modal_input)
-                                            .appearance(false)
-                                            .small()
-                                            .px(px(2.0))
-                                            .text_xs(),
-                                    ),
-                                ),
+                                .child(div().flex_1().min_w_0().child(if is_launcher {
+                                    Input::new(&app.modal_input)
+                                        .appearance(false)
+                                        .small()
+                                        .px(px(2.0))
+                                        .text_sm()
+                                } else {
+                                    Input::new(&app.modal_input)
+                                        .appearance(false)
+                                        .small()
+                                        .px(px(2.0))
+                                        .text_xs()
+                                })),
                         )
                     })
                     .when_some(body, |el, b| el.child(b))
@@ -1218,6 +1234,7 @@ pub fn render_context_menu(
 ) -> Option<gpui_kit::AnyElement> {
     let menu = app.context_menu.clone()?;
     let menu_w = 176.0_f32;
+    let mono_font = cx.theme().mono_font_family.clone();
     let (item_count, sep_count, items): (usize, usize, gpui_kit::AnyElement) = match menu.target {
         ContextMenuTarget::Tag(tid) => {
             let tag_opt = app.tags.iter().find(|t| t.id == tid);
@@ -1548,7 +1565,7 @@ pub fn render_context_menu(
                     .child(menu_item(
                         "cm-ent-tag",
                         tag_label,
-                        Some("T".to_string()),
+                        Some(("T".to_string(), mono_font.clone())),
                         false,
                         cx.listener(|this, _, window, cx| {
                             this.close_context_menu(cx);
@@ -1558,7 +1575,7 @@ pub fn render_context_menu(
                     .child(menu_item(
                         "cm-ent-copy-path",
                         copy_path_label,
-                        Some(copy_plain_kbd),
+                        Some((copy_plain_kbd, mono_font.clone())),
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.close_context_menu(cx);
@@ -1585,7 +1602,7 @@ pub fn render_context_menu(
                     .child(menu_item(
                         "cm-ent-tag",
                         tag_label,
-                        Some("T".to_string()),
+                        Some(("T".to_string(), mono_font.clone())),
                         false,
                         cx.listener(|this, _, window, cx| {
                             this.close_context_menu(cx);
@@ -1596,7 +1613,7 @@ pub fn render_context_menu(
                         el.child(menu_item(
                             "cm-ent-rename",
                             "Rename",
-                            Some("F2".to_string()),
+                            Some(("F2".to_string(), mono_font.clone())),
                             false,
                             cx.listener(move |this, _, window, cx| {
                                 this.close_context_menu(cx);
@@ -1617,7 +1634,7 @@ pub fn render_context_menu(
                             "Reveal in Finder",
                             #[cfg(not(target_os = "macos"))]
                             "Reveal in Explorer",
-                            Some(reveal_kbd),
+                            Some((reveal_kbd, mono_font.clone())),
                             false,
                             cx.listener(|this, _, _, cx| {
                                 this.close_context_menu(cx);
@@ -1628,7 +1645,7 @@ pub fn render_context_menu(
                     .child(menu_item(
                         "cm-ent-copy",
                         copy_label,
-                        Some(copy_kbd),
+                        Some((copy_kbd, mono_font.clone())),
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.close_context_menu(cx);
@@ -1638,7 +1655,7 @@ pub fn render_context_menu(
                     .child(menu_item(
                         "cm-ent-copy-path",
                         copy_path_label,
-                        Some(copy_plain_kbd),
+                        Some((copy_plain_kbd, mono_font.clone())),
                         false,
                         cx.listener(|this, _, _, cx| {
                             this.close_context_menu(cx);
@@ -1649,7 +1666,7 @@ pub fn render_context_menu(
                     .child(menu_item(
                         "cm-ent-trash",
                         trash_label,
-                        Some(trash_kbd.to_string()),
+                        Some((trash_kbd.to_string(), mono_font.clone())),
                         true,
                         cx.listener(|this, _, _, cx| {
                             this.close_context_menu(cx);
@@ -1719,7 +1736,7 @@ pub fn render_context_menu(
 fn menu_item(
     id: &'static str,
     label: impl Into<SharedString>,
-    shortcut: Option<String>,
+    shortcut: Option<(String, SharedString)>,
     danger: bool,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
@@ -1737,6 +1754,8 @@ fn menu_item(
         .text_color(c(if danger { DANGER } else { TEXT_PRIMARY }))
         .hover(move |s| s.bg(c(if danger { BG_DANGER_SUBTLE } else { BG_HOVER })))
         .child(div().min_w_0().truncate().child(label))
-        .when_some(shortcut, |el, sc| el.child(kbd_badge(&sc)))
+        .when_some(shortcut, |el, (sc, mono)| {
+            el.child(shortcut_text(&sc, mono))
+        })
         .on_click(on_click)
 }

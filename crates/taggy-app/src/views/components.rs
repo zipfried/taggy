@@ -7,7 +7,8 @@ use gpui_kit::{
 };
 
 use crate::theme::{
-    ACCENT, BG_ELEVATED, BORDER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
+    ACCENT, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, c,
 };
 
 type ClickCallback = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -182,6 +183,16 @@ pub fn menu_separator() -> impl IntoElement {
     div().w_full().h(px(1.0)).my_1().bg(c(BORDER))
 }
 
+/// Borderless monospace shortcut hint for menus and command lists.
+pub fn shortcut_text(text: &str, mono_font: SharedString) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .font_family(mono_font)
+        .text_size(px(11.0))
+        .text_color(c(TEXT_MUTED))
+        .child(SharedString::from(text.to_string()))
+}
+
 /// Compact keyboard-shortcut badge (`Ctrl+K`, `⇧Enter`, etc.).
 pub fn kbd_badge(text: &str) -> impl IntoElement {
     div()
@@ -305,7 +316,19 @@ pub fn text_tooltip_with_kbd(
                 .items_center()
                 .gap_2()
                 .child(label.clone())
-                .child(kbd_badge(&kbd))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(c(BG_SURFACE))
+                        .border_1()
+                        .border_color(c(BORDER_STRONG))
+                        .text_xs()
+                        .text_color(c(TEXT_MUTED))
+                        .child(kbd.clone()),
+                )
         })
         .build(window, cx)
     }
