@@ -26,10 +26,7 @@ use super::components::{empty_state, tag_pill, text_tooltip};
 
 const MAX_LIST_TAGS: usize = 3;
 const MAX_GRID_DOTS: usize = 4;
-const GRID_THUMB_H: f32 = 108.0;
-const GRID_FOOTER_H: f32 = 36.0;
-const GRID_CARD_H: f32 = GRID_THUMB_H + GRID_FOOTER_H;
-const GRID_ROW_H: f32 = GRID_CARD_H + GRID_GAP;
+const GRID_FOOTER_H: f32 = 34.0;
 const LIST_HEADER_H: f32 = 20.0;
 const LIST_SIZE_COL_W: f32 = 56.0;
 const LIST_MODIFIED_COL_W: f32 = 108.0;
@@ -816,6 +813,9 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
 /// Only visible cards are rendered and only visible images trigger thumbnail generation.
 fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let cols = app.grid_cols.max(1);
+    let thumb_h = (app.grid_cell_w * 0.68).round().max(80.0);
+    let card_h = thumb_h + GRID_FOOTER_H;
+    let row_h = card_h + GRID_GAP;
     let browse_mode = app.is_browse_mode(cx);
     let show_parent = app.active_dir.is_some() && browse_mode;
     let is_empty = app.items.is_empty();
@@ -829,6 +829,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
         .flex()
         .flex_col()
         .flex_1()
+        .min_w_0()
         .h_full()
         .bg(c(BG_BASE))
         .when(is_empty, |el| {
@@ -863,7 +864,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                             .flex_col()
                                             .flex_1()
                                             .min_w_0()
-                                            .h(px(GRID_CARD_H))
+                                            .h(px(card_h))
                                             .rounded(px(4.0))
                                             .bg(c(BG_SURFACE))
                                             .border_1()
@@ -877,7 +878,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                             .child(
                                                 div()
                                                     .w_full()
-                                                    .h(px(GRID_THUMB_H))
+                                                    .h(px(thumb_h))
                                                     .bg(c(BG_BASE))
                                                     .flex()
                                                     .items_center()
@@ -904,9 +905,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                 }
                                 let idx = slot - offset;
                                 let Some(item) = this.items.get(idx).cloned() else {
-                                    cards.push(
-                                        div().flex_1().h(px(GRID_CARD_H)).into_any_element(),
-                                    );
+                                    cards.push(div().flex_1().h(px(card_h)).into_any_element());
                                     continue;
                                 };
                                 let key = ItemKey::from_browse(&item);
@@ -920,6 +919,13 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                 } else {
                                     rel.clone()
                                 };
+                                let ext_badge = if item.kind == EntryKind::File {
+                                    rel.rsplit_once('.')
+                                        .map(|(_, e)| e.to_ascii_uppercase())
+                                        .filter(|e| !e.is_empty() && e.len() <= 5)
+                                } else {
+                                    None
+                                };
                                 let thumb = this.preview.thumb_paths.get(&rel).cloned();
                                 let has_thumb = thumb.is_some();
                                 let is_pending =
@@ -929,22 +935,42 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                 let preview_kind =
                                     PreviewKind::classify(&rel, item.kind == EntryKind::Dir);
                                 let is_video = preview_kind == PreviewKind::Video;
+                                let is_audio = preview_kind == PreviewKind::Audio;
                                 let (icon, icon_color) = entry_icon(&rel, item.kind, is_missing);
 
                                 let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
-                                let dot_colors: Vec<_> = ordered_tags
+                                let dot_items: Vec<_> = ordered_tags
                                     .iter()
                                     .take(MAX_GRID_DOTS)
                                     .enumerate()
-                                    .map(|(ti, tid)| {
-                                        this.tag_colors
-                                            .get(tid)
+                                    .map(|(ti, &tid)| {
+                                        let label = this
+                                            .display_tag_names
+                                            .get(&tid)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let col = this
+                                            .tag_colors
+                                            .get(&tid)
                                             .copied()
-                                            .unwrap_or_else(|| tag_color_for(None, ti))
+                                            .unwrap_or_else(|| tag_color_for(None, ti));
+                                        (tid, label, col)
                                     })
                                     .collect();
                                 let dot_overflow =
                                     ordered_tags.len().saturating_sub(MAX_GRID_DOTS);
+                                let dot_overflow_tip = if dot_overflow > 0 {
+                                    Some(
+                                        ordered_tags[MAX_GRID_DOTS..]
+                                            .iter()
+                                            .filter_map(|tid| this.display_tag_names.get(tid))
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    )
+                                } else {
+                                    None
+                                };
 
                                 let drag_items = if is_selected && !this.selected_keys.is_empty() {
                                     this.selected_or_focused_targets()
@@ -970,7 +996,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                         .flex_col()
                                         .flex_1()
                                         .min_w_0()
-                                        .h(px(GRID_CARD_H))
+                                        .h(px(card_h))
                                         .rounded(px(4.0))
                                         .bg(c(if is_selected { BG_SELECTED } else { BG_SURFACE }))
                                         .border_1()
@@ -1039,7 +1065,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                             div()
                                                 .relative()
                                                 .w_full()
-                                                .h(px(GRID_THUMB_H))
+                                                .h(px(thumb_h))
                                                 .bg(c(if is_pending { BG_SURFACE } else { BG_BASE }))
                                                 .flex()
                                                 .items_center()
@@ -1049,8 +1075,25 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                     el.child(
                                                         img(p)
                                                             .size_full()
-                                                            .object_fit(ObjectFit::Cover),
+                                                            .object_fit(ObjectFit::Contain),
                                                     )
+                                                })
+                                                .when(has_thumb, |el| {
+                                                    el.when_some(ext_badge.clone(), |el, ext| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .left(px(4.0))
+                                                                .bottom(px(4.0))
+                                                                .px(px(4.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(2.0))
+                                                                .bg(rgba(OVERLAY_BADGE))
+                                                                .text_xs()
+                                                                .text_color(c(TEXT_SECONDARY))
+                                                                .child(ext),
+                                                        )
+                                                    })
                                                 })
                                                 .when(has_thumb && is_video, |el| {
                                                     el.child(
@@ -1117,8 +1160,37 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                     !has_thumb && !is_pending && !is_failed,
                                                     |el| {
                                                         el.child(
-                                                            icon.with_size(Size::Large)
-                                                                .text_color(c(icon_color)),
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .child(if is_audio && !is_missing {
+                                                                    mini_waveform_glyph()
+                                                                        .into_any_element()
+                                                                } else {
+                                                                    icon.with_size(Size::Large)
+                                                                        .text_color(c(icon_color))
+                                                                        .into_any_element()
+                                                                })
+                                                                .when_some(ext_badge, |box_el, ext| {
+                                                                    box_el.child(
+                                                                        div()
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(2.0))
+                                                                            .bg(c(BG_ELEVATED))
+                                                                            .text_xs()
+                                                                            .text_color(c(
+                                                                                if is_missing {
+                                                                                    WARNING
+                                                                                } else {
+                                                                                    TEXT_MUTED
+                                                                                },
+                                                                            ))
+                                                                            .child(ext),
+                                                                    )
+                                                                }),
                                                         )
                                                     },
                                                 ),
@@ -1144,35 +1216,88 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                         .child(display_label),
                                                 )
                                                 .when(
-                                                    !dot_colors.is_empty() || dot_overflow > 0,
+                                                    !dot_items.is_empty() || dot_overflow > 0,
                                                     |footer| {
                                                         footer.child(
                                                             div()
                                                                 .flex()
                                                                 .items_center()
                                                                 .flex_shrink_0()
-                                                                .gap(px(2.0))
-                                                                .children(
-                                                                    dot_colors.into_iter().map(
-                                                                        |col| {
-                                                                            div()
-                                                                                .w(px(5.0))
-                                                                                .h(px(5.0))
-                                                                                .rounded(px(2.5))
-                                                                                .bg(col)
-                                                                        },
-                                                                    ),
-                                                                )
+                                                                .gap(px(1.0))
+                                                                .children(dot_items.into_iter().map(
+                                                                    |(tid, label, col)| {
+                                                                        let tip = format!(
+                                                                            "{label} — click to filter"
+                                                                        );
+                                                                        div()
+                                                                            .id(SharedString::from(
+                                                                                format!(
+                                                                                    "gdot-{idx}-{tid}"
+                                                                                ),
+                                                                            ))
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .w(px(9.0))
+                                                                            .h(px(14.0))
+                                                                            .rounded(px(2.0))
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(c(
+                                                                                    BG_ELEVATED_HOVER,
+                                                                                ))
+                                                                            })
+                                                                            .tooltip(text_tooltip(
+                                                                                tip,
+                                                                            ))
+                                                                            .child(
+                                                                                div()
+                                                                                    .w(px(6.0))
+                                                                                    .h(px(6.0))
+                                                                                    .rounded_full()
+                                                                                    .bg(col),
+                                                                            )
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      ev: &ClickEvent,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    let mods =
+                                                                                        ev.modifiers();
+                                                                                    this.set_tag_filter(
+                                                                                        tid,
+                                                                                        mods.shift,
+                                                                                        mods.alt,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                    },
+                                                                ))
                                                                 .when(
                                                                     dot_overflow > 0,
                                                                     |dots| {
+                                                                        let tip = dot_overflow_tip
+                                                                            .clone()
+                                                                            .unwrap_or_default();
                                                                         dots.child(
                                                                             div()
+                                                                                .id(SharedString::from(
+                                                                                    format!(
+                                                                                        "gdot-more-{idx}"
+                                                                                    ),
+                                                                                ))
                                                                                 .ml(px(1.0))
                                                                                 .text_xs()
                                                                                 .text_color(c(
                                                                                     TEXT_MUTED,
                                                                                 ))
+                                                                                .tooltip(
+                                                                                    text_tooltip(
+                                                                                        tip,
+                                                                                    ),
+                                                                                )
                                                                                 .child(format!(
                                                                                     "+{dot_overflow}"
                                                                                 )),
@@ -1190,7 +1315,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                 div()
                                     .flex()
                                     .w_full()
-                                    .h(px(GRID_ROW_H))
+                                    .h(px(row_h))
                                     .gap(px(GRID_GAP))
                                     .pb(px(GRID_GAP))
                                     .children(cards),
@@ -1203,6 +1328,20 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                 .track_scroll(&app.grid_scroll),
             )
         })
+}
+
+fn mini_waveform_glyph() -> impl IntoElement {
+    const HEIGHTS: [f32; 7] = [8.0, 16.0, 26.0, 20.0, 28.0, 14.0, 10.0];
+    div()
+        .flex()
+        .items_center()
+        .gap(px(2.5))
+        .h(px(30.0))
+        .children(
+            HEIGHTS
+                .into_iter()
+                .map(|h| div().w(px(3.0)).h(px(h)).rounded(px(1.5)).bg(c(TEXT_MUTED))),
+        )
 }
 
 fn action_btn(

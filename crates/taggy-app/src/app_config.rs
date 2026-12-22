@@ -116,6 +116,10 @@ fn default_sort_order() -> String {
     "name".to_string()
 }
 
+fn default_grid_cell_w() -> f32 {
+    crate::theme::GRID_CELL_W
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiPrefs {
     #[serde(default)]
@@ -142,6 +146,8 @@ pub struct UiPrefs {
     pub sort_order: String,
     #[serde(default)]
     pub auto_audition: bool,
+    #[serde(default = "default_grid_cell_w")]
+    pub grid_cell_w: f32,
 }
 
 impl Default for UiPrefs {
@@ -159,6 +165,7 @@ impl Default for UiPrefs {
             view_mode: default_view_mode(),
             sort_order: default_sort_order(),
             auto_audition: false,
+            grid_cell_w: default_grid_cell_w(),
         }
     }
 }
@@ -227,6 +234,7 @@ mod ui_prefs_tests {
             view_mode: "grid".to_string(),
             sort_order: "date".to_string(),
             auto_audition: true,
+            grid_cell_w: 208.0,
         };
 
         let encoded = toml::to_string_pretty(&prefs).unwrap();

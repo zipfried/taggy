@@ -31,6 +31,9 @@ pub const DRAWER_DEFAULT_W: f32 = 280.0;
 pub const DRAWER_MIN_W: f32 = 220.0;
 pub const DRAWER_MAX_W: f32 = 560.0;
 pub const GRID_CELL_W: f32 = 160.0;
+pub const GRID_CELL_MIN_W: f32 = 120.0;
+pub const GRID_CELL_MAX_W: f32 = 256.0;
+pub const GRID_ZOOM_STEP: f32 = 24.0;
 pub const GRID_GAP: f32 = 8.0;
 
 pub const TAG_PALETTE: &[u32] = &[

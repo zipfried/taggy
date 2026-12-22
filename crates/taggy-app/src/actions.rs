@@ -41,6 +41,9 @@ actions!(
         CloseModal,
         ModalTab,
         ModalTabPrev,
+        GridZoomIn,
+        GridZoomOut,
+        GridZoomReset,
     ]
 );
 
@@ -87,6 +90,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", RefreshReconcile, Some(GLOBAL_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", RefreshReconcile, Some(GLOBAL_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-=", GridZoomIn, Some(GLOBAL_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-=", GridZoomIn, Some(GLOBAL_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd--", GridZoomOut, Some(GLOBAL_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl--", GridZoomOut, Some(GLOBAL_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-0", GridZoomReset, Some(GLOBAL_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-0", GridZoomReset, Some(GLOBAL_CONTEXT)),
         // Workspace-pane shortcuts (never fire while search or modal input is focused).
         KeyBinding::new("up", MoveUp, Some(CONTEXT)),
         KeyBinding::new("k", MoveUp, Some(CONTEXT)),

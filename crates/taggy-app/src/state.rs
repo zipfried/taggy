@@ -31,7 +31,10 @@ use crate::preview::{
     load_preview_in_workspace, probe_image_dimensions,
 };
 use crate::state_index::{IndexStore, compute_fs_patches};
-use crate::theme::{DRAWER_MAX_W, DRAWER_MIN_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, tag_color_for};
+use crate::theme::{
+    DRAWER_MAX_W, DRAWER_MIN_W, GRID_CELL_MAX_W, GRID_CELL_MIN_W, GRID_CELL_W, SIDEBAR_MAX_W,
+    SIDEBAR_MIN_W, tag_color_for,
+};
 
 #[cfg(test)]
 pub use crate::state_modals::CommandId;
@@ -169,6 +172,7 @@ pub struct TaggyApp {
     pub sidebar_mode: SidebarMode,
     pub view_mode: ViewMode,
     pub main_pane_width: f32,
+    pub grid_cell_w: f32,
     pub grid_cols: usize,
     pub preview: PreviewState,
     pub modal: ModalKind,
@@ -356,6 +360,7 @@ impl TaggyApp {
             sidebar_mode,
             view_mode,
             main_pane_width: 800.0,
+            grid_cell_w: ui_prefs.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W),
             grid_cols: 5,
             preview,
             modal: ModalKind::None,
@@ -418,6 +423,7 @@ impl TaggyApp {
             SortOrder::ModifiedDesc => "date".to_string(),
         };
         self.ui_prefs.auto_audition = self.preview.auto_audition;
+        self.ui_prefs.grid_cell_w = self.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
         self.ui_prefs.save();
     }
 
@@ -458,6 +464,23 @@ impl TaggyApp {
             ViewMode::Grid => ViewMode::List,
         };
         self.set_view_mode(next, cx);
+    }
+
+    pub fn zoom_grid(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = (self.grid_cell_w + delta).clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
+        if (next - self.grid_cell_w).abs() > 0.5 {
+            self.grid_cell_w = next;
+            self.save_ui_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn reset_grid_zoom(&mut self, cx: &mut Context<Self>) {
+        if (self.grid_cell_w - GRID_CELL_W).abs() > 0.5 {
+            self.grid_cell_w = GRID_CELL_W;
+            self.save_ui_prefs();
+            cx.notify();
+        }
     }
 
     pub fn start_resize(&mut self, side: ResizeSide, start_x: f32) {

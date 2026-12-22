@@ -12,8 +12,8 @@ use crate::model::{ModalKind, ViewMode};
 use crate::state::TaggyApp;
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_BASE, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER,
-    BG_INFO_SUBTLE, BG_SELECTED, BG_SURFACE, BORDER, BORDER_STRONG, DANGER, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, TOPBAR_H, c,
+    BG_INFO_SUBTLE, BG_SELECTED, BG_SURFACE, BORDER, BORDER_STRONG, DANGER, GRID_CELL_MAX_W,
+    GRID_CELL_MIN_W, GRID_ZOOM_STEP, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TOPBAR_H, c,
 };
 use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
 
@@ -408,8 +408,12 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
 
     let sidebar_kbd = format!("{MOD}B");
     let view_kbd = format!("{MOD}1");
+    let zoom_out_kbd = format!("{MOD}-");
+    let zoom_in_kbd = format!("{MOD}=");
     let cmd_kbd = format!("{MOD}K");
     let reconcile_kbd = format!("{MOD}R");
+    let can_zoom_out = app.grid_cell_w > GRID_CELL_MIN_W + 0.5;
+    let can_zoom_in = app.grid_cell_w < GRID_CELL_MAX_W - 0.5;
 
     div()
         .id("topbar")
@@ -481,7 +485,82 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .items_center()
                 .gap_1()
                 .when(has_ws, |el| {
-                    el.child(
+                    el.when(view_mode == ViewMode::Grid, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .h(px(24.0))
+                                .p(px(2.0))
+                                .gap(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(c(BG_BASE))
+                                .border_1()
+                                .border_color(c(BORDER))
+                                .child(
+                                    div()
+                                        .id("btn-grid-zoom-out")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded(px(2.5))
+                                        .text_xs()
+                                        .text_color(c(if can_zoom_out {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            BORDER_STRONG
+                                        }))
+                                        .when(can_zoom_out, |s| {
+                                            s.cursor_pointer()
+                                                .hover(|h| {
+                                                    h.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY))
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.zoom_grid(-GRID_ZOOM_STEP, cx);
+                                                }))
+                                        })
+                                        .tooltip(text_tooltip_with_kbd(
+                                            "Smaller thumbnails",
+                                            zoom_out_kbd,
+                                        ))
+                                        .child("−"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-grid-zoom-in")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded(px(2.5))
+                                        .text_xs()
+                                        .text_color(c(if can_zoom_in {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            BORDER_STRONG
+                                        }))
+                                        .when(can_zoom_in, |s| {
+                                            s.cursor_pointer()
+                                                .hover(|h| {
+                                                    h.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY))
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.zoom_grid(GRID_ZOOM_STEP, cx);
+                                                }))
+                                        })
+                                        .tooltip(text_tooltip_with_kbd(
+                                            "Larger thumbnails",
+                                            zoom_in_kbd,
+                                        ))
+                                        .child("+"),
+                                ),
+                        )
+                    })
+                    .child(
                         div()
                             .id("btn-sort-order")
                             .flex()

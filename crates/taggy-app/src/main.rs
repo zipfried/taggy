@@ -54,9 +54,12 @@ impl Render for TaggyApp {
         };
         let main_w = (vp_w - sb_w - pv_w).max(0.0);
         self.main_pane_width = main_w;
-        let avail = (main_w - 16.0).max(theme::GRID_CELL_W);
-        self.grid_cols = (((avail + theme::GRID_GAP) / (theme::GRID_CELL_W + theme::GRID_GAP))
-            .floor() as usize)
+        let cell_w = self
+            .grid_cell_w
+            .clamp(theme::GRID_CELL_MIN_W, theme::GRID_CELL_MAX_W);
+        let avail = (main_w - 16.0).max(cell_w);
+        self.grid_cols = (((avail + theme::GRID_GAP) / (cell_w + theme::GRID_GAP)).floor()
+            as usize)
             .clamp(2, 10);
         let overlay = views::overlays::render_overlay(self, cx);
         let context_menu = views::overlays::render_context_menu(self, window.viewport_size(), cx);
@@ -103,6 +106,24 @@ impl Render for TaggyApp {
                     return;
                 }
                 this.toggle_view_mode(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::GridZoomIn, _, cx| {
+                if this.modal != ModalKind::None || this.view_mode != model::ViewMode::Grid {
+                    return;
+                }
+                this.zoom_grid(theme::GRID_ZOOM_STEP, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::GridZoomOut, _, cx| {
+                if this.modal != ModalKind::None || this.view_mode != model::ViewMode::Grid {
+                    return;
+                }
+                this.zoom_grid(-theme::GRID_ZOOM_STEP, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::GridZoomReset, _, cx| {
+                if this.modal != ModalKind::None || this.view_mode != model::ViewMode::Grid {
+                    return;
+                }
+                this.reset_grid_zoom(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::NewFolder, window, cx| {
                 if this.modal != ModalKind::None {
