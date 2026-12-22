@@ -393,6 +393,22 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Format Unix epoch milliseconds in the system's local timezone as `YYYY-MM-DD HH:MM`.
+pub fn format_mtime_local(mtime_ms: i64) -> String {
+    let Ok(ts) = jiff::Timestamp::from_millisecond(mtime_ms) else {
+        return "—".to_string();
+    };
+    let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        zoned.year(),
+        zoned.month(),
+        zoned.day(),
+        zoned.hour(),
+        zoned.minute()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

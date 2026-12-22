@@ -10,7 +10,9 @@ use gpui_kit::{
 };
 use taggy_core::{EntryKind, EntryStatus, SortOrder, path::join_rel_path};
 
-use crate::model::{ContextMenuTarget, DragEntries, ItemKey, ViewMode, format_bytes};
+use crate::model::{
+    ContextMenuTarget, DragEntries, ItemKey, ViewMode, format_bytes, format_mtime_local,
+};
 use crate::preview::PreviewKind;
 use crate::state::TaggyApp;
 use crate::theme::{
@@ -459,27 +461,6 @@ fn render_list_header(
         })
 }
 
-fn format_mtime_compact(mtime_ms: i64) -> String {
-    let secs = mtime_ms.div_euclid(1_000);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
-}
-
 fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let browse_mode = app.is_browse_mode(cx);
     let show_parent = app.active_dir.is_some() && browse_mode;
@@ -597,7 +578,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                     "—".to_string()
                                 } else {
                                     item.mtime_ms
-                                        .map(format_mtime_compact)
+                                        .map(format_mtime_local)
                                         .unwrap_or_else(|| "—".to_string())
                                 };
 

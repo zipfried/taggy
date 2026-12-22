@@ -16,6 +16,7 @@ async-channel = "2"
 directories = "6"
 gpui-kit = "1.0.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "hdr", "exr"] }
+jiff = "1.1"
 jxl-oxide = { version = "0.12", features = ["image", "moxcms"] }
 open = "5"
 rayon = "1"

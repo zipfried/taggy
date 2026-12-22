@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use taggy_core::{EntryKind, EntryStatus};
 
-use crate::model::{FlashSeverity, ModalKind, format_bytes};
+use crate::model::{FlashSeverity, ModalKind, format_bytes, format_mtime_local};
 use crate::preview::{PreviewData, PreviewKind, format_duration};
 use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{
@@ -133,7 +133,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
     } else {
         entry.size.map(format_bytes).unwrap_or_default()
     };
-    let modified_label = entry.mtime_ms.map(format_mtime_utc);
+    let modified_label = entry.mtime_ms.map(format_mtime_local);
     let is_loading = !is_missing
         && (preview_data.is_none() || preview_rel_path.as_deref() != Some(rel_path.as_str()));
 
@@ -911,27 +911,4 @@ fn file_type_label(rel_path: &str, kind: EntryKind) -> String {
         Some(e) => format!("{cat} · {e}"),
         None => cat.to_string(),
     }
-}
-
-/// Format Unix epoch milliseconds as `YYYY-MM-DD HH:MM UTC` without extra crates.
-fn format_mtime_utc(mtime_ms: i64) -> String {
-    let secs = mtime_ms.div_euclid(1_000);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-
-    // Howard Hinnant's civil_from_days algorithm
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
 }
