@@ -12,6 +12,7 @@ mod tests;
 mod theme;
 mod views;
 
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
     AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
@@ -326,6 +327,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
             actions::bind_keys(cx);
             let prefs = app_config::UiPrefs::load();
             let w = prefs.window_w.unwrap_or(1200.0).clamp(640.0, 4096.0);

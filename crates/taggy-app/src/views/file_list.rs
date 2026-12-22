@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
@@ -369,7 +370,7 @@ fn render_list_header(
         .w_full()
         .h(px(LIST_HEADER_H))
         .pl(px(10.0))
-        .pr_2()
+        .pr(px(14.0))
         .gap_2()
         .border_b_1()
         .border_color(c(BORDER))
@@ -486,11 +487,20 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
             let root_for_rows = ws_root.clone();
             let mono_for_rows = mono_font.clone();
             el.child(
-                uniform_list(
-                    "file-list",
-                    count,
-                    cx.processor(
-                        move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        uniform_list(
+                            "file-list",
+                            count,
+                            cx.processor(
+                                move |this: &mut TaggyApp,
+                                      range: std::ops::Range<usize>,
+                                      _,
+                                      cx| {
                             let mut rows = Vec::with_capacity(range.len());
                             let root_ref = root_for_rows.as_deref();
                             let offset = usize::from(show_parent);
@@ -593,7 +603,8 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                     .items_center()
                                     .w_full()
                                     .h(px(ROW_H))
-                                    .px_2()
+                                    .pl_2()
+                                    .pr(px(14.0))
                                     .gap_2()
                                     .border_l_2()
                                     .border_color(if is_focused {
@@ -802,9 +813,11 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                             rows
                         },
                     ),
-                )
-                .size_full()
-                .track_scroll(&app.list_scroll),
+                        )
+                        .size_full()
+                        .track_scroll(&app.list_scroll),
+                    )
+                    .vertical_scrollbar(&app.list_scroll),
             )
         })
 }
@@ -837,11 +850,24 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                 .child(render_no_items_state(browse_mode, cx))
         })
         .when(!is_empty, |el| {
-            el.px(px(GRID_GAP)).pt(px(GRID_GAP)).child(
-                uniform_list(
-                    "file-grid",
-                    row_count,
-                    cx.processor(move |this: &mut TaggyApp, range: std::ops::Range<usize>, _, cx| {
+            el.pl(px(GRID_GAP))
+                .pr(px(GRID_GAP + 6.0))
+                .pt(px(GRID_GAP))
+                .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        uniform_list(
+                            "file-grid",
+                            row_count,
+                            cx.processor(
+                                move |this: &mut TaggyApp,
+                                      range: std::ops::Range<usize>,
+                                      _,
+                                      cx| {
                         let start_slot = range.start * cols;
                         let end_slot = (range.end * cols).min(this.items.len() + offset);
                         let start_item = start_slot.saturating_sub(offset);
@@ -1323,9 +1349,11 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                         }
                         out_rows
                     }),
-                )
-                .size_full()
-                .track_scroll(&app.grid_scroll),
+                        )
+                        .size_full()
+                        .track_scroll(&app.grid_scroll),
+                    )
+                    .vertical_scrollbar(&app.grid_scroll),
             )
         })
 }

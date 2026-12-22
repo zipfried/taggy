@@ -54,6 +54,8 @@ impl TaggyApp {
         self.modal = kind;
         self.context_menu = None;
         self.modal_cursor = 0;
+        self.modal_scroll
+            .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
         let val = initial.to_string();
         self.modal_input.update(cx, |s, cx| {
             s.set_placeholder(placeholder, window, cx);

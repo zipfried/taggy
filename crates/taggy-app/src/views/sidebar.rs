@@ -10,6 +10,7 @@ use crate::theme::{
     tag_color_for,
 };
 use crate::views::components::{empty_state, text_tooltip, text_tooltip_with_kbd};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
     AnyElement, AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -258,36 +259,43 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                         )
                     } else {
                         el.child(
-                            div().flex_1().min_h_0().w_full().child(
-                                uniform_list(
-                                    "tag-tree",
-                                    tag_count,
-                                    cx.processor(
-                                        move |this: &mut TaggyApp,
-                                              range: std::ops::Range<usize>,
-                                              _,
-                                              cx| {
-                                            let mut out = Vec::with_capacity(range.len());
-                                            for idx in range {
-                                                let Some(row) = this.tag_rows.get(idx).cloned()
-                                                else {
-                                                    continue;
-                                                };
-                                                out.push(render_tag_row(
-                                                    row,
-                                                    idx,
-                                                    is_dragging_tag,
-                                                    this,
-                                                    cx,
-                                                ));
-                                            }
-                                            out
-                                        },
-                                    ),
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    uniform_list(
+                                        "tag-tree",
+                                        tag_count,
+                                        cx.processor(
+                                            move |this: &mut TaggyApp,
+                                                  range: std::ops::Range<usize>,
+                                                  _,
+                                                  cx| {
+                                                let mut out = Vec::with_capacity(range.len());
+                                                for idx in range {
+                                                    let Some(row) =
+                                                        this.tag_rows.get(idx).cloned()
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    out.push(render_tag_row(
+                                                        row,
+                                                        idx,
+                                                        is_dragging_tag,
+                                                        this,
+                                                        cx,
+                                                    ));
+                                                }
+                                                out
+                                            },
+                                        ),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&app.tag_scroll),
                                 )
-                                .size_full()
-                                .track_scroll(&app.tag_scroll),
-                            ),
+                                .vertical_scrollbar(&app.tag_scroll),
                         )
                     }
                     .child(
@@ -391,15 +399,20 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                         )
                     } else {
                         el.child(
-                            div().flex_1().min_h_0().w_full().child(
-                                uniform_list(
-                                    "dir-tree",
-                                    dir_count,
-                                    cx.processor(
-                                        |this: &mut TaggyApp,
-                                         range: std::ops::Range<usize>,
-                                         _,
-                                         cx| {
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    uniform_list(
+                                        "dir-tree",
+                                        dir_count,
+                                        cx.processor(
+                                            |this: &mut TaggyApp,
+                                             range: std::ops::Range<usize>,
+                                             _,
+                                             cx| {
                                             let mut rows = Vec::with_capacity(range.len());
                                             for idx in range {
                                                 let Some(row) = this.dir_rows.get(idx).cloned()
@@ -425,7 +438,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                         .w_full()
                                                         .h(px(ROW_H))
                                                         .pl(indent)
-                                                        .pr_2()
+                                                        .pr(px(14.0))
                                                         .gap_1()
                                                         .cursor_pointer()
                                                         .bg(if is_active {
@@ -543,10 +556,11 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                             rows
                                         },
                                     ),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&app.dir_scroll),
                                 )
-                                .size_full()
-                                .track_scroll(&app.dir_scroll),
-                            ),
+                                .vertical_scrollbar(&app.dir_scroll),
                         )
                     }
                     .child(
@@ -702,7 +716,7 @@ fn render_tag_row(
                 .w_full()
                 .h(px(ROW_H))
                 .pl(indent)
-                .pr_2()
+                .pr(px(14.0))
                 .gap(px(5.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(c(BG_HOVER)))
@@ -817,7 +831,7 @@ fn render_tag_row(
                 .w_full()
                 .h(px(ROW_H))
                 .pl(indent)
-                .pr_2()
+                .pr(px(14.0))
                 .gap_1()
                 .cursor_pointer()
                 .bg(c(row_bg))

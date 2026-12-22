@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
-    Hsla, PathPromptOptions, Pixels, SharedString, Subscription, UniformListScrollHandle, Window,
-    px,
+    Hsla, PathPromptOptions, Pixels, ScrollHandle, SharedString, Subscription,
+    UniformListScrollHandle, Window, px,
 };
 use rayon::prelude::*;
 use taggy_core::{
@@ -185,6 +185,8 @@ pub struct TaggyApp {
     pub grid_scroll: UniformListScrollHandle,
     pub tag_scroll: UniformListScrollHandle,
     pub dir_scroll: UniformListScrollHandle,
+    pub preview_scroll: ScrollHandle,
+    pub modal_scroll: ScrollHandle,
     pub status_flash: Option<StatusFlash>,
     flash_seq: u64,
     pub(crate) last_window_title: String,
@@ -373,6 +375,8 @@ impl TaggyApp {
             grid_scroll: UniformListScrollHandle::new(),
             tag_scroll: UniformListScrollHandle::new(),
             dir_scroll: UniformListScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+            modal_scroll: ScrollHandle::new(),
             status_flash: None,
             flash_seq: 0,
             last_window_title: "Taggy".to_string(),

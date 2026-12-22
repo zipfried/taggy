@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
@@ -199,203 +200,222 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
         // Preview content + metadata
         .child(
             div()
-                .id("preview-body")
-                .flex()
-                .flex_col()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .p_2()
-                .gap_2()
-                .overflow_y_scroll()
-                .when(is_loading, |body| {
-                    body.child(
-                        div()
-                            .w_full()
-                            .h(px(120.0))
-                            .rounded(px(3.0))
-                            .bg(c(BG_BASE))
-                            .border_1()
-                            .border_color(c(BORDER))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap_1()
-                            .child(
-                                Spinner::new()
-                                    .icon(IconName::LoaderCircle)
-                                    .with_size(Size::Medium)
-                                    .color(c(TEXT_MUTED)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c(TEXT_MUTED))
-                                    .child("Loading preview…"),
-                            ),
-                    )
-                })
-                .when(!is_loading, |body| {
-                    body.when_some(preview_data, |body, data| match data {
-                        PreviewData::Image { path, dimensions } => {
-                            let open_path = path.clone();
+                .w_full()
+                .child(
+                    div()
+                        .id("preview-body")
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .p_2()
+                        .pr(px(14.0))
+                        .gap_2()
+                        .overflow_y_scroll()
+                        .track_scroll(&app.preview_scroll)
+                        .when(is_loading, |body| {
                             body.child(
                                 div()
-                                    .id("btn-image-open")
                                     .w_full()
-                                    .max_h(px(260.0))
+                                    .h(px(120.0))
                                     .rounded(px(3.0))
                                     .bg(c(BG_BASE))
                                     .border_1()
                                     .border_color(c(BORDER))
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(c(ACCENT)))
-                                    .tooltip(text_tooltip("Open in default app"))
                                     .flex()
+                                    .flex_col()
                                     .items_center()
                                     .justify_center()
+                                    .gap_1()
                                     .child(
-                                        img(path)
+                                        Spinner::new()
+                                            .icon(IconName::LoaderCircle)
+                                            .with_size(Size::Medium)
+                                            .color(c(TEXT_MUTED)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c(TEXT_MUTED))
+                                            .child("Loading preview…"),
+                                    ),
+                            )
+                        })
+                        .when(!is_loading, |body| {
+                            body.when_some(preview_data, |body, data| match data {
+                                PreviewData::Image { path, dimensions } => {
+                                    let open_path = path.clone();
+                                    body.child(
+                                        div()
+                                            .id("btn-image-open")
                                             .w_full()
                                             .max_h(px(260.0))
-                                            .object_fit(ObjectFit::Contain),
+                                            .rounded(px(3.0))
+                                            .bg(c(BG_BASE))
+                                            .border_1()
+                                            .border_color(c(BORDER))
+                                            .overflow_hidden()
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(c(ACCENT)))
+                                            .tooltip(text_tooltip("Open in default app"))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                img(path)
+                                                    .w_full()
+                                                    .max_h(px(260.0))
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(err) = open::that(&open_path) {
+                                                    this.set_flash(
+                                                        FlashSeverity::Error,
+                                                        err.to_string(),
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) = open::that(&open_path) {
-                                            this.set_flash(
-                                                FlashSeverity::Error,
-                                                err.to_string(),
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                            .when_some(dimensions, |el, (w, h)| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c(TEXT_MUTED))
-                                        .child(format!("{w}×{h}")),
-                                )
-                            })
-                        }
-                        PreviewData::Video {
-                            path,
-                            poster,
-                            duration_secs,
-                            dimensions,
-                        } => {
-                            let open_path = path.clone();
-                            let has_poster = poster.is_some();
-                            let meta_text = match (duration_secs, dimensions) {
-                                (Some(d), Some((w, h))) => {
-                                    Some(format!("{} · {w}×{h}", format_duration(d)))
+                                    .when_some(
+                                        dimensions,
+                                        |el, (w, h)| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c(TEXT_MUTED))
+                                                    .child(format!("{w}×{h}")),
+                                            )
+                                        },
+                                    )
                                 }
-                                (Some(d), None) => Some(format_duration(d)),
-                                (None, Some((w, h))) => Some(format!("{w}×{h}")),
-                                (None, None) => None,
-                            };
-                            body.child(
-                                div()
-                                    .id("btn-video-open")
-                                    .relative()
-                                    .w_full()
-                                    .h(px(160.0))
-                                    .rounded(px(3.0))
-                                    .bg(c(BG_BASE))
-                                    .border_1()
-                                    .border_color(c(BORDER))
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(c(ACCENT)))
-                                    .tooltip(text_tooltip("Open in default app"))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when_some(poster, |el, p| {
-                                        el.child(img(p).size_full().object_fit(ObjectFit::Contain))
-                                    })
-                                    .when(!has_poster, |el| {
-                                        el.child(
-                                            Icon::new(IconName::Play)
-                                                .with_size(Size::Large)
-                                                .text_color(c(TEXT_MUTED)),
-                                        )
-                                    })
-                                    .when(has_poster, |el| {
+                                PreviewData::Video {
+                                    path,
+                                    poster,
+                                    duration_secs,
+                                    dimensions,
+                                } => {
+                                    let open_path = path.clone();
+                                    let has_poster = poster.is_some();
+                                    let meta_text = match (duration_secs, dimensions) {
+                                        (Some(d), Some((w, h))) => {
+                                            Some(format!("{} · {w}×{h}", format_duration(d)))
+                                        }
+                                        (Some(d), None) => Some(format_duration(d)),
+                                        (None, Some((w, h))) => Some(format!("{w}×{h}")),
+                                        (None, None) => None,
+                                    };
+                                    body.child(
+                                        div()
+                                            .id("btn-video-open")
+                                            .relative()
+                                            .w_full()
+                                            .h(px(160.0))
+                                            .rounded(px(3.0))
+                                            .bg(c(BG_BASE))
+                                            .border_1()
+                                            .border_color(c(BORDER))
+                                            .overflow_hidden()
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(c(ACCENT)))
+                                            .tooltip(text_tooltip("Open in default app"))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when_some(poster, |el, p| {
+                                                el.child(
+                                                    img(p)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Contain),
+                                                )
+                                            })
+                                            .when(!has_poster, |el| {
+                                                el.child(
+                                                    Icon::new(IconName::Play)
+                                                        .with_size(Size::Large)
+                                                        .text_color(c(TEXT_MUTED)),
+                                                )
+                                            })
+                                            .when(has_poster, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .right(px(6.0))
+                                                        .bottom(px(6.0))
+                                                        .w(px(22.0))
+                                                        .h(px(22.0))
+                                                        .rounded(px(11.0))
+                                                        .bg(rgba(OVERLAY_BADGE))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::new(IconName::Play)
+                                                                .with_size(Size::XSmall)
+                                                                .text_color(c(TEXT_PRIMARY)),
+                                                        ),
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(err) = open::that(&open_path) {
+                                                    this.set_flash(
+                                                        FlashSeverity::Error,
+                                                        err.to_string(),
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                    .when_some(
+                                        meta_text,
+                                        |el, m| {
+                                            el.child(
+                                                div().text_xs().text_color(c(TEXT_MUTED)).child(m),
+                                            )
+                                        },
+                                    )
+                                }
+                                PreviewData::Text { snippet, truncated } => body
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p_2()
+                                            .rounded(px(3.0))
+                                            .bg(c(BG_BASE))
+                                            .border_1()
+                                            .border_color(c(BORDER))
+                                            .font_family(mono_font.clone())
+                                            .text_xs()
+                                            .text_color(c(TEXT_SECONDARY))
+                                            .child(if truncated {
+                                                format!("{snippet}\n…")
+                                            } else {
+                                                snippet
+                                            }),
+                                    )
+                                    .when(truncated, |el| {
                                         el.child(
                                             div()
-                                                .absolute()
-                                                .right(px(6.0))
-                                                .bottom(px(6.0))
-                                                .w(px(22.0))
-                                                .h(px(22.0))
-                                                .rounded(px(11.0))
-                                                .bg(rgba(OVERLAY_BADGE))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    Icon::new(IconName::Play)
-                                                        .with_size(Size::XSmall)
-                                                        .text_color(c(TEXT_PRIMARY)),
-                                                ),
+                                                .text_xs()
+                                                .text_color(c(TEXT_MUTED))
+                                                .child("Preview truncated (first 16 KB)."),
                                         )
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Err(err) = open::that(&open_path) {
-                                            this.set_flash(
-                                                FlashSeverity::Error,
-                                                err.to_string(),
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                            .when_some(meta_text, |el, m| {
-                                el.child(div().text_xs().text_color(c(TEXT_MUTED)).child(m))
-                            })
-                        }
-                        PreviewData::Text { snippet, truncated } => body
-                            .child(
-                                div()
-                                    .w_full()
-                                    .p_2()
-                                    .rounded(px(3.0))
-                                    .bg(c(BG_BASE))
-                                    .border_1()
-                                    .border_color(c(BORDER))
-                                    .font_family(mono_font.clone())
-                                    .text_xs()
-                                    .text_color(c(TEXT_SECONDARY))
-                                    .child(if truncated {
-                                        format!("{snippet}\n…")
-                                    } else {
-                                        snippet
                                     }),
-                            )
-                            .when(truncated, |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c(TEXT_MUTED))
-                                        .child("Preview truncated (first 16 KB)."),
-                                )
-                            }),
-                        PreviewData::Audio {
-                            path,
-                            duration_secs,
-                            sample_rate,
-                            channels,
-                            peaks,
-                        } => {
-                            let play_path = path.clone();
-                            let duration_ms = (duration_secs * 1000.0).max(0.0) as u64;
-                            let duration_ms_opt = (duration_ms > 0).then_some(duration_ms);
-                            let bar_count = peaks.len().max(1);
-                            let seek_enabled = can_seek && duration_ms > 0;
-                            body.child(
+                                PreviewData::Audio {
+                                    path,
+                                    duration_secs,
+                                    sample_rate,
+                                    channels,
+                                    peaks,
+                                } => {
+                                    let play_path = path.clone();
+                                    let duration_ms = (duration_secs * 1000.0).max(0.0) as u64;
+                                    let duration_ms_opt = (duration_ms > 0).then_some(duration_ms);
+                                    let bar_count = peaks.len().max(1);
+                                    let seek_enabled = can_seek && duration_ms > 0;
+                                    body.child(
                                 div()
                                     .flex()
                                     .flex_col()
@@ -608,151 +628,153 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             ),
                                     ),
                             )
-                        }
-                        PreviewData::MetaOnly => {
-                            if !is_missing
-                                && entry.kind == EntryKind::File
-                                && matches!(
-                                    preview_kind,
-                                    PreviewKind::Image
-                                        | PreviewKind::Video
-                                        | PreviewKind::Audio
-                                        | PreviewKind::Text
-                                )
-                            {
-                                body.child(
-                                    div()
-                                        .w_full()
-                                        .py_3()
-                                        .px_2()
-                                        .rounded(px(3.0))
-                                        .bg(c(BG_BASE))
-                                        .border_1()
-                                        .border_color(c(BORDER))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(c(TEXT_MUTED))
-                                        .child("No inline preview available."),
-                                )
-                            } else {
-                                body
-                            }
-                        }
-                    })
-                })
-                .when(is_missing && eid.is_some(), |body| {
-                    let missing_id = eid.unwrap();
-                    body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
+                                }
+                                PreviewData::MetaOnly => {
+                                    if !is_missing
+                                        && entry.kind == EntryKind::File
+                                        && matches!(
+                                            preview_kind,
+                                            PreviewKind::Image
+                                                | PreviewKind::Video
+                                                | PreviewKind::Audio
+                                                | PreviewKind::Text
+                                        )
+                                    {
+                                        body.child(
+                                            div()
+                                                .w_full()
+                                                .py_3()
+                                                .px_2()
+                                                .rounded(px(3.0))
+                                                .bg(c(BG_BASE))
+                                                .border_1()
+                                                .border_color(c(BORDER))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(c(TEXT_MUTED))
+                                                .child("No inline preview available."),
+                                        )
+                                    } else {
+                                        body
+                                    }
+                                }
+                            })
+                        })
+                        .when(is_missing && eid.is_some(), |body| {
+                            let missing_id = eid.unwrap();
+                            body.child(
                                 div()
-                                    .id("btn-relink")
-                                    .px_2()
-                                    .h(px(22.0))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(3.0))
-                                    .cursor_pointer()
-                                    .bg(c(ACCENT_SUBTLE))
-                                    .border_1()
-                                    .border_color(c(ACCENT))
-                                    .text_xs()
-                                    .text_color(c(ACCENT))
-                                    .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
-                                    .child("Relink")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_modal(
-                                            ModalKind::RelinkEntry(missing_id),
-                                            &rel_for_relink,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("btn-relink")
+                                            .px_2()
+                                            .h(px(22.0))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(c(ACCENT_SUBTLE))
+                                            .border_1()
+                                            .border_color(c(ACCENT))
+                                            .text_xs()
+                                            .text_color(c(ACCENT))
+                                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+                                            .child("Relink")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_modal(
+                                                    ModalKind::RelinkEntry(missing_id),
+                                                    &rel_for_relink,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-purge")
+                                            .px_2()
+                                            .h(px(22.0))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(c(BG_ELEVATED))
+                                            .border_1()
+                                            .border_color(c(DANGER))
+                                            .text_xs()
+                                            .text_color(c(DANGER))
+                                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+                                            .child("Purge")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.request_purge_missing(missing_id, window, cx);
+                                            })),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .id("btn-purge")
-                                    .px_2()
-                                    .h(px(22.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(3.0))
-                                    .cursor_pointer()
-                                    .bg(c(BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(c(DANGER))
-                                    .text_xs()
-                                    .text_color(c(DANGER))
-                                    .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
-                                    .child("Purge")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.request_purge_missing(missing_id, window, cx);
-                                    })),
-                            ),
-                    )
-                })
-                // Universal quick actions
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .when(!is_missing, |el| {
-                            el.child(quick_action_btn(
-                                "pv-act-open",
-                                IconName::ExternalLink,
-                                "Open",
-                                "Open in default app",
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_selected_entry(cx);
-                                }),
-                            ))
-                            .child(quick_action_btn(
-                                "pv-act-reveal",
-                                IconName::FolderOpen,
-                                "Reveal",
-                                "Reveal in file manager",
-                                cx.listener(|this, _, _, cx| {
-                                    this.reveal_selected_in_file_manager(cx);
-                                }),
-                            ))
                         })
-                        .child(quick_action_btn(
-                            "pv-act-copy-path",
-                            IconName::Copy,
-                            "Copy Path",
-                            "Copy full path",
-                            cx.listener(|this, _, _, cx| {
-                                this.copy_plain_paths(cx);
-                            }),
-                        )),
+                        // Universal quick actions
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .when(!is_missing, |el| {
+                                    el.child(quick_action_btn(
+                                        "pv-act-open",
+                                        IconName::ExternalLink,
+                                        "Open",
+                                        "Open in default app",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_selected_entry(cx);
+                                        }),
+                                    ))
+                                    .child(quick_action_btn(
+                                        "pv-act-reveal",
+                                        IconName::FolderOpen,
+                                        "Reveal",
+                                        "Reveal in file manager",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.reveal_selected_in_file_manager(cx);
+                                        }),
+                                    ))
+                                })
+                                .child(quick_action_btn(
+                                    "pv-act-copy-path",
+                                    IconName::Copy,
+                                    "Copy Path",
+                                    "Copy full path",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.copy_plain_paths(cx);
+                                    }),
+                                )),
+                        )
+                        // Universal file metadata (Type and Size are already shown in header)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_2()
+                                .rounded(px(3.0))
+                                .bg(c(BG_BASE))
+                                .border_1()
+                                .border_color(c(BORDER))
+                                .when_some(modified_label, |el, m| {
+                                    el.child(meta_row("Modified", m, None))
+                                })
+                                .child(meta_row(
+                                    "Path",
+                                    rel_for_meta.clone(),
+                                    Some((mono_font, rel_for_meta)),
+                                )),
+                        ),
                 )
-                // Universal file metadata (Type and Size are already shown in header)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_2()
-                        .rounded(px(3.0))
-                        .bg(c(BG_BASE))
-                        .border_1()
-                        .border_color(c(BORDER))
-                        .when_some(modified_label, |el, m| {
-                            el.child(meta_row("Modified", m, None))
-                        })
-                        .child(meta_row(
-                            "Path",
-                            rel_for_meta.clone(),
-                            Some((mono_font, rel_for_meta)),
-                        )),
-                ),
+                .vertical_scrollbar(&app.preview_scroll),
         )
         // Explicit tags footer
         .child({
