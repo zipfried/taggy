@@ -853,12 +853,12 @@ pub struct CommandItem {
 pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::SwitchWorkspace,
-        label: "Switch Workspace…",
+        label: "Switch Recent Workspace…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenWorkspace,
-        label: "Open Workspace",
+        label: "Open Folder as Workspace…",
         shortcut: None,
     },
     CommandItem {
@@ -923,12 +923,12 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     },
     CommandItem {
         id: CommandId::RelinkMissing,
-        label: "Relink Missing",
+        label: "Relink Missing…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::PurgeMissing,
-        label: "Purge Missing",
+        label: "Purge Missing…",
         shortcut: None,
     },
     CommandItem {
@@ -947,12 +947,12 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
 pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::SwitchWorkspace,
-        label: "Switch Workspace…",
+        label: "Switch Recent Workspace…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenWorkspace,
-        label: "Open Workspace",
+        label: "Open Folder as Workspace…",
         shortcut: None,
     },
     CommandItem {
@@ -1017,12 +1017,12 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     },
     CommandItem {
         id: CommandId::RelinkMissing,
-        label: "Relink Missing",
+        label: "Relink Missing…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::PurgeMissing,
-        label: "Purge Missing",
+        label: "Purge Missing…",
         shortcut: None,
     },
     CommandItem {
