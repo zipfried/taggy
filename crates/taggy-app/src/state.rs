@@ -444,13 +444,20 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.save_ui_prefs();
+            cx.notify();
+        }
+    }
+
     pub fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
-        self.view_mode = match self.view_mode {
+        let next = match self.view_mode {
             ViewMode::List => ViewMode::Grid,
             ViewMode::Grid => ViewMode::List,
         };
-        self.save_ui_prefs();
-        cx.notify();
+        self.set_view_mode(next, cx);
     }
 
     pub fn start_resize(&mut self, side: ResizeSide, start_x: f32) {

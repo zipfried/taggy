@@ -10,7 +10,7 @@ use taggy_core::{EntryKind, EntryStatus, SortOrder, Term};
 use crate::model::{ModalKind, ViewMode};
 use crate::state::TaggyApp;
 use crate::theme::{
-    ACCENT, ACCENT_SUBTLE, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER,
+    ACCENT, ACCENT_SUBTLE, BG_BASE, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER,
     BG_INFO_SUBTLE, BG_SELECTED, BG_SURFACE, BORDER, BORDER_STRONG, DANGER, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY, TOPBAR_H, c,
 };
@@ -18,6 +18,7 @@ use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
 
 const SYNTAX_HINT: &str =
     "ext:  size:  date:  res:  orientation:  type:dir  untagged  status:missing";
+const SUBFOLDERS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M3 5a2 2 0 0 0 2 2h3"/><path d="M3 3v13a2 2 0 0 0 2 2h3"/></svg>"#;
 
 pub fn render_query_syntax_hint(app: &TaggyApp) -> impl IntoElement {
     QuerySyntaxHint {
@@ -186,25 +187,53 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     bc.child(
                         div()
                             .id("btn-bc-rec")
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
                             .px(px(3.0))
                             .ml(px(2.0))
+                            .h(px(14.0))
                             .rounded(px(2.0))
                             .cursor_pointer()
+                            .bg(if dir_recursive {
+                                c(ACCENT_SUBTLE)
+                            } else {
+                                c(BG_ELEVATED)
+                            })
                             .text_color(c(if dir_recursive { ACCENT } else { TEXT_MUTED }))
                             .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(ACCENT)))
                             .tooltip(text_tooltip(if dir_recursive {
-                                "Including subfolders (click for direct only)"
+                                "Including subfolders (click for direct folder only)"
                             } else {
                                 "Direct folder only (click to include subfolders)"
                             }))
-                            .child(if dir_recursive { "**" } else { "*" })
+                            .child(
+                                Icon::default()
+                                    .data(SUBFOLDERS_ICON_SVG)
+                                    .with_size(Size::Size(px(10.0))),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.dir_recursive = !this.dir_recursive;
                                 this.refresh_items(cx);
                                 cx.notify();
                             })),
                     )
                 })
+                .child(
+                    div()
+                        .id("btn-bc-clear")
+                        .px(px(2.0))
+                        .cursor_pointer()
+                        .text_color(c(TEXT_MUTED))
+                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                        .tooltip(text_tooltip("Return to workspace root"))
+                        .child("×")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_active_dir(None, cx);
+                        })),
+                )
                 .into_any_element(),
         );
     }
@@ -223,6 +252,14 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
             (ACCENT_SUBTLE, ACCENT, ACCENT)
         } else {
             (BG_SELECTED, BORDER_STRONG, TEXT_PRIMARY)
+        };
+        let dot_color = if chip.negated {
+            c(DANGER)
+        } else {
+            app.tag_colors
+                .get(&tid)
+                .copied()
+                .unwrap_or_else(|| c(ACCENT))
         };
         search_children.push(
             div()
@@ -243,6 +280,14 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .tooltip(text_tooltip(
                     "Click to cycle: include / exact (=) / exclude (-) / exclude exact (-=)",
                 ))
+                .child(
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(dot_color),
+                )
                 .child(format!("{prefix}{}", chip.full_path))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.cycle_tag_chip(tid, cx);
@@ -364,10 +409,6 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
     let view_kbd = format!("{MOD}1");
     let cmd_kbd = format!("{MOD}K");
     let reconcile_kbd = format!("{MOD}R");
-    let view_tooltip = match view_mode {
-        ViewMode::List => "Switch to Grid view",
-        ViewMode::Grid => "Switch to List view",
-    };
 
     div()
         .id("topbar")
@@ -459,28 +500,87 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     )
                     .child(
                         div()
-                            .id("btn-view-mode")
                             .flex()
                             .flex_shrink_0()
                             .items_center()
-                            .justify_center()
-                            .w(px(24.0))
                             .h(px(24.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .bg(c(BG_SURFACE))
-                            .text_color(c(TEXT_SECONDARY))
-                            .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
-                            .tooltip(text_tooltip_with_kbd(view_tooltip, view_kbd))
-                            .child(match view_mode {
-                                ViewMode::List => list_view_glyph().into_any_element(),
-                                ViewMode::Grid => Icon::new(IconName::LayoutDashboard)
-                                    .with_size(Size::XSmall)
-                                    .into_any_element(),
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_view_mode(cx);
-                            })),
+                            .p(px(2.0))
+                            .gap(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(c(BG_BASE))
+                            .border_1()
+                            .border_color(c(BORDER))
+                            .child(
+                                div()
+                                    .id("btn-view-list")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(18.0))
+                                    .rounded(px(2.5))
+                                    .cursor_pointer()
+                                    .bg(c(if view_mode == ViewMode::List {
+                                        BG_ELEVATED
+                                    } else {
+                                        BG_BASE
+                                    }))
+                                    .hover(|s| {
+                                        s.bg(c(if view_mode == ViewMode::List {
+                                            BG_ELEVATED_HOVER
+                                        } else {
+                                            BG_HOVER
+                                        }))
+                                    })
+                                    .tooltip(text_tooltip_with_kbd("List view", view_kbd.clone()))
+                                    .child(list_view_glyph(view_mode == ViewMode::List))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_view_mode(ViewMode::List, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-view-grid")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(20.0))
+                                    .h(px(18.0))
+                                    .rounded(px(2.5))
+                                    .cursor_pointer()
+                                    .bg(c(if view_mode == ViewMode::Grid {
+                                        BG_ELEVATED
+                                    } else {
+                                        BG_BASE
+                                    }))
+                                    .text_color(c(if view_mode == ViewMode::Grid {
+                                        ACCENT
+                                    } else {
+                                        TEXT_MUTED
+                                    }))
+                                    .hover(|s| {
+                                        s.bg(c(if view_mode == ViewMode::Grid {
+                                            BG_ELEVATED_HOVER
+                                        } else {
+                                            BG_HOVER
+                                        }))
+                                        .text_color(c(
+                                            if view_mode == ViewMode::Grid {
+                                                ACCENT
+                                            } else {
+                                                TEXT_PRIMARY
+                                            },
+                                        ))
+                                    })
+                                    .tooltip(text_tooltip_with_kbd("Grid view", view_kbd))
+                                    .child(
+                                        Icon::new(IconName::LayoutDashboard)
+                                            .with_size(Size::XSmall),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_view_mode(ViewMode::Grid, cx);
+                                    })),
+                            ),
                     )
                     .child(
                         icon_btn(
@@ -530,7 +630,8 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         )
 }
 
-fn list_view_glyph() -> impl IntoElement {
+fn list_view_glyph(active: bool) -> impl IntoElement {
+    let color = c(if active { ACCENT } else { TEXT_MUTED });
     div()
         .flex()
         .flex_col()
@@ -538,25 +639,13 @@ fn list_view_glyph() -> impl IntoElement {
         .gap(px(2.5))
         .w(px(12.0))
         .h(px(12.0))
-        .children((0..3).map(|_| {
+        .children((0..3).map(move |_| {
             div()
                 .flex()
                 .items_center()
                 .gap(px(2.0))
-                .child(
-                    div()
-                        .w(px(2.0))
-                        .h(px(1.5))
-                        .rounded(px(0.5))
-                        .bg(c(TEXT_SECONDARY)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(1.5))
-                        .rounded(px(0.5))
-                        .bg(c(TEXT_SECONDARY)),
-                )
+                .child(div().w(px(2.0)).h(px(1.5)).rounded(px(0.5)).bg(color))
+                .child(div().flex_1().h(px(1.5)).rounded(px(0.5)).bg(color))
         }))
 }
 
