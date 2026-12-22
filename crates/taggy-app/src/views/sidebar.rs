@@ -6,16 +6,17 @@ use crate::model::{
 use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{
     ACCENT, ACCENT_SUBTLE, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER, BG_SELECTED,
-    BG_SURFACE, BORDER, DANGER, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c,
-    tag_color_for,
+    BG_SURFACE, BORDER, DANGER, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_SUBTLE,
+    WARNING, c, tag_color_for,
 };
 use crate::views::components::{empty_state, text_tooltip, text_tooltip_with_kbd};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AnyElement, AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
-    px, uniform_list,
+    AnyElement, AppContext, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder, px, uniform_list,
 };
 use taggy_core::{EntryStatus, Term};
 
@@ -40,6 +41,8 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
     let tag_count = app.tag_rows.len();
     let dir_count = app.dir_rows.len();
     let has_ws = app.workspace.is_some();
+    let mono_font = cx.theme().mono_font_family.clone();
+    let mono_for_tags = mono_font.clone();
     let has_active_drag = cx.has_active_drag();
     if !has_active_drag {
         TAG_DRAG_ACTIVE.store(false, Ordering::Relaxed);
@@ -180,6 +183,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                     is_all_active,
                                     None,
                                     false,
+                                    mono_font.clone(),
                                     cx.listener(|this, _, _, cx| {
                                         this.filter_chips.clear();
                                         this.special_terms.clear();
@@ -194,6 +198,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                     is_untagged_active,
                                     None,
                                     false,
+                                    mono_font.clone(),
                                     cx.listener(|this, _, _, cx| {
                                         this.toggle_special_term(Term::Untagged, cx);
                                     }),
@@ -206,6 +211,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                         is_missing_active,
                                         (missing_count > 0).then(|| format!("{missing_count}")),
                                         true,
+                                        mono_font.clone(),
                                         cx.listener(|this, _, _, cx| {
                                             this.toggle_special_term(
                                                 Term::Status(EntryStatus::Missing),
@@ -284,6 +290,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                         row,
                                                         idx,
                                                         is_dragging_tag,
+                                                        &mono_for_tags,
                                                         this,
                                                         cx,
                                                     ));
@@ -433,6 +440,7 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                         .id(SharedString::from(format!(
                                                             "dir-row-{rel}"
                                                         )))
+                                                        .relative()
                                                         .flex()
                                                         .items_center()
                                                         .w_full()
@@ -448,6 +456,12 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
                                                         })
                                                         .when(!is_active, |el| {
                                                             el.hover(|s| s.bg(c(BG_HOVER)))
+                                                        })
+                                                        .when(visual_depth > 0, |el| {
+                                                            el.children(render_indent_guides(
+                                                                visual_depth,
+                                                                24.5,
+                                                            ))
                                                         })
                                                         .drag_over::<DragEntries>(|s, _, _, _| {
                                                             s.bg(c(BG_SELECTED))
@@ -680,10 +694,26 @@ fn render_drop_zones(
         .into_any_element()
 }
 
+fn render_indent_guides(count: usize, base_offset: f32) -> Vec<AnyElement> {
+    (0..count)
+        .map(|d| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(base_offset + (d as f32) * 12.0))
+                .w(px(1.0))
+                .bg(c(BORDER).opacity(0.65))
+                .into_any_element()
+        })
+        .collect()
+}
+
 fn render_tag_row(
     entry: SidebarTagRow,
     row_idx: usize,
     is_dragging_tag: bool,
+    mono_font: &SharedString,
     app: &TaggyApp,
     cx: &mut Context<TaggyApp>,
 ) -> AnyElement {
@@ -731,6 +761,9 @@ fn render_tag_row(
                     TAG_DRAG_ACTIVE.store(true, Ordering::Relaxed);
                     cx.new(|_| drag.clone())
                 })
+                .when(visual_depth > 0, |el| {
+                    el.children(render_indent_guides(visual_depth, 12.5))
+                })
                 .when(is_dragging_tag, |el| {
                     el.child(render_drop_zones(
                         "div-drop", divider_id, parent_id, false, cx,
@@ -758,10 +791,11 @@ fn render_tag_row(
                     el.child(
                         div()
                             .min_w_0()
-                            .text_xs()
-                            .text_color(c(TEXT_MUTED))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_SUBTLE))
                             .truncate()
-                            .child(name),
+                            .child(name.to_uppercase()),
                     )
                 })
                 .child(div().flex_1().h(px(1.0)).bg(c(BORDER)))
@@ -769,6 +803,7 @@ fn render_tag_row(
                     el.child(
                         div()
                             .flex_shrink_0()
+                            .font_family(mono_font.clone())
                             .text_xs()
                             .text_color(c(TEXT_MUTED))
                             .child(format!("{section_count}")),
@@ -851,6 +886,9 @@ fn render_tag_row(
                 .on_drop(cx.listener(move |this, drag: &DragEntries, _, cx| {
                     this.tag_dragged_items(&drag.items, tid, cx);
                 }))
+                .when(visual_depth > 0, |el| {
+                    el.children(render_indent_guides(visual_depth, 12.5))
+                })
                 .when(is_dragging_tag, |el| {
                     el.child(render_drop_zones("tag-drop", tid, row_parent, true, cx))
                 })
@@ -937,6 +975,7 @@ fn render_tag_row(
                                 } else {
                                     c(BG_ELEVATED)
                                 })
+                                .font_family(mono_font.clone())
                                 .text_xs()
                                 .text_color(c(if is_direct { ACCENT } else { TEXT_MUTED }))
                                 .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(ACCENT)))
@@ -954,6 +993,7 @@ fn render_tag_row(
                 .child(
                     div()
                         .flex_shrink_0()
+                        .font_family(mono_font.clone())
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
                         .child(format!("{}", row.counts.subtree)),
@@ -975,6 +1015,7 @@ fn smart_filter_row(
     active: bool,
     badge: Option<String>,
     warning: bool,
+    mono_font: SharedString,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     let icon_color = if warning {
@@ -1027,6 +1068,7 @@ fn smart_filter_row(
             el.child(
                 div()
                     .flex_shrink_0()
+                    .font_family(mono_font)
                     .text_xs()
                     .text_color(c(if warning { WARNING } else { TEXT_MUTED }))
                     .child(count),
