@@ -854,24 +854,27 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                 .child(render_no_items_state(browse_mode, cx))
         })
         .when(!is_empty, |el| {
-            el.pl(px(GRID_GAP))
-                .pr(px(GRID_GAP + 6.0))
-                .pt(px(GRID_GAP))
-                .child(
+            el.child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(
-                        uniform_list(
-                            "file-grid",
-                            row_count,
-                            cx.processor(
-                                move |this: &mut TaggyApp,
-                                      range: std::ops::Range<usize>,
-                                      _,
-                                      cx| {
+                        div()
+                            .size_full()
+                            .pl(px(GRID_GAP))
+                            .pr(px(GRID_GAP + 6.0))
+                            .pt(px(GRID_GAP))
+                            .child(
+                                uniform_list(
+                                    "file-grid",
+                                    row_count,
+                                    cx.processor(
+                                        move |this: &mut TaggyApp,
+                                              range: std::ops::Range<usize>,
+                                              _,
+                                              cx| {
                         let start_slot = range.start * cols;
                         let end_slot = (range.end * cols).min(this.items.len() + offset);
                         let start_item = start_slot.saturating_sub(offset);
@@ -1365,9 +1368,10 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                         }
                         out_rows
                     }),
-                        )
-                        .size_full()
-                        .track_scroll(&app.grid_scroll),
+                                )
+                                .size_full()
+                                .track_scroll(&app.grid_scroll),
+                            ),
                     )
                     .vertical_scrollbar(&app.grid_scroll),
             )
