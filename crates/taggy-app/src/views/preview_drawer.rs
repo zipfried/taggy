@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
@@ -153,8 +154,6 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
         })
         .collect();
 
-    let show_rel_in_header = name != rel_path;
-    let rel_for_header = rel_path.clone();
     let rel_for_relink = rel_path.clone();
     let rel_for_meta = rel_path.clone();
 
@@ -193,18 +192,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                         .gap_2()
                         .text_xs()
                         .text_color(c(TEXT_MUTED))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(if show_rel_in_header {
-                                    rel_for_header
-                                } else {
-                                    type_label.clone()
-                                }),
-                        )
-                        .child(div().flex_shrink_0().child(size_label.clone())),
+                        .child(div().flex_1().min_w_0().truncate().child(type_label))
+                        .child(div().flex_shrink_0().child(size_label)),
                 ),
         )
         // Preview content + metadata
@@ -233,9 +222,10 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                             .justify_center()
                             .gap_1()
                             .child(
-                                Icon::new(IconName::LoaderCircle)
+                                Spinner::new()
+                                    .icon(IconName::LoaderCircle)
                                     .with_size(Size::Medium)
-                                    .text_color(c(TEXT_MUTED)),
+                                    .color(c(TEXT_MUTED)),
                             )
                             .child(
                                 div()
@@ -436,19 +426,24 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                         / bar_count as f32)
                                                         * duration_ms as f32)
                                                         as u64;
+                                                    let bar_group =
+                                                        SharedString::from(format!("wf-grp-{i}"));
+                                                    let seek_tip = format!(
+                                                        "Seek to {}",
+                                                        format_duration(offset_ms as f32 / 1000.0)
+                                                    );
                                                     div()
                                                         .id(SharedString::from(format!(
                                                             "wf-bar-{i}"
                                                         )))
+                                                        .group(bar_group.clone())
                                                         .flex_1()
                                                         .h_full()
                                                         .flex()
                                                         .items_center()
                                                         .when(seek_enabled, |el| {
                                                             el.cursor_pointer()
-                                                                .tooltip(text_tooltip(
-                                                                    "Click to seek",
-                                                                ))
+                                                                .tooltip(text_tooltip(seek_tip))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
                                                                         this.seek_audio(
@@ -469,7 +464,19 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                                     ACCENT
                                                                 } else {
                                                                     TEXT_MUTED
-                                                                })),
+                                                                }))
+                                                                .when(seek_enabled, |bar| {
+                                                                    bar.group_hover(
+                                                                        bar_group,
+                                                                        |s| {
+                                                                            s.bg(c(if is_played {
+                                                                                TEXT_PRIMARY
+                                                                            } else {
+                                                                                ACCENT
+                                                                            }))
+                                                                        },
+                                                                    )
+                                                                }),
                                                         )
                                                 },
                                             )),
@@ -540,21 +547,32 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                     .truncate()
                                                     .text_xs()
                                                     .text_color(c(TEXT_MUTED))
-                                                    .child(format!(
-                                                        "{} · {}k · {}ch",
-                                                        format_duration(duration_secs),
-                                                        sample_rate / 1000,
-                                                        channels
-                                                    )),
+                                                    .child(if let Some(prog) = audio_progress {
+                                                        format!(
+                                                            "{} / {} · {}k · {}ch",
+                                                            format_duration(duration_secs * prog),
+                                                            format_duration(duration_secs),
+                                                            sample_rate / 1000,
+                                                            channels
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} · {}k · {}ch",
+                                                            format_duration(duration_secs),
+                                                            sample_rate / 1000,
+                                                            channels
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
                                                     .id("btn-auto-audition")
                                                     .flex_shrink_0()
-                                                    .px(px(5.0))
+                                                    .px(px(6.0))
                                                     .h(px(20.0))
                                                     .flex()
                                                     .items_center()
+                                                    .gap_1()
                                                     .rounded(px(3.0))
                                                     .cursor_pointer()
                                                     .text_xs()
@@ -572,7 +590,18 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                     .tooltip(text_tooltip(
                                                         "Auto-play audio when selected",
                                                     ))
-                                                    .child("auto")
+                                                    .child(
+                                                        div()
+                                                            .w(px(5.0))
+                                                            .h(px(5.0))
+                                                            .rounded_full()
+                                                            .bg(c(if auto_audition {
+                                                                ACCENT
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            })),
+                                                    )
+                                                    .child("Auto-play")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.toggle_auto_audition(cx);
                                                     })),
@@ -704,7 +733,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                             }),
                         )),
                 )
-                // Universal file metadata
+                // Universal file metadata (Type and Size are already shown in header)
                 .child(
                     div()
                         .flex()
@@ -715,8 +744,6 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                         .bg(c(BG_BASE))
                         .border_1()
                         .border_color(c(BORDER))
-                        .child(meta_row("Type", type_label, None))
-                        .child(meta_row("Size", size_label, None))
                         .when_some(modified_label, |el, m| {
                             el.child(meta_row("Modified", m, None))
                         })
@@ -728,61 +755,105 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                 ),
         )
         // Explicit tags footer
-        .child(
+        .child({
+            let has_tags = !explicit_tags.is_empty();
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
+                .flex_col()
+                .gap(px(6.0))
                 .p_2()
                 .border_t_1()
                 .border_color(c(BORDER))
-                .children(
-                    explicit_tags
-                        .into_iter()
-                        .filter_map(|(tid, full, color, has_parent)| {
-                            let tag_eid = eid?;
-                            Some(
-                                tag_pill(format!("pv-tag-{tid}"), full, color)
-                                    .has_parent(has_parent)
-                                    .max_w(tag_max_w)
-                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        let mods = ev.modifiers();
-                                        this.set_tag_filter(tid, mods.shift, mods.alt, cx);
-                                    }))
-                                    .on_promote(cx.listener(move |this, _, _, cx| {
-                                        this.promote_entry_tag(tag_eid, tid, cx);
-                                    }))
-                                    .on_remove(cx.listener(move |this, _, _, cx| {
-                                        this.untag_entry(tag_eid, tid, cx);
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Tags"))
+                        .when(has_tags, |el| {
+                            el.child(
+                                div()
+                                    .id("pv-add-tag")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .bg(c(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(c(BORDER))
+                                    .text_xs()
+                                    .text_color(c(TEXT_MUTED))
+                                    .hover(|s| {
+                                        s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY))
+                                    })
+                                    .tooltip(text_tooltip("Add tag (T)"))
+                                    .child("+")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_modal(ModalKind::QuickTag, "", window, cx);
                                     })),
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .id("pv-add-tag")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded(px(3.0))
-                        .cursor_pointer()
-                        .bg(c(BG_ELEVATED))
-                        .border_1()
-                        .border_color(c(BORDER))
-                        .text_xs()
-                        .text_color(c(TEXT_MUTED))
-                        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
-                        .tooltip(text_tooltip("Add tag"))
-                        .child("+")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_modal(ModalKind::QuickTag, "", window, cx);
-                        })),
-                ),
-        )
+                .when(has_tags, |el| {
+                    el.child(
+                        div().flex().flex_wrap().items_center().gap_1().children(
+                            explicit_tags.into_iter().filter_map(
+                                |(tid, full, color, has_parent)| {
+                                    let tag_eid = eid?;
+                                    Some(
+                                        tag_pill(format!("pv-tag-{tid}"), full, color)
+                                            .has_parent(has_parent)
+                                            .max_w(tag_max_w)
+                                            .on_click(cx.listener(
+                                                move |this, ev: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let mods = ev.modifiers();
+                                                    this.set_tag_filter(
+                                                        tid, mods.shift, mods.alt, cx,
+                                                    );
+                                                },
+                                            ))
+                                            .on_promote(cx.listener(move |this, _, _, cx| {
+                                                this.promote_entry_tag(tag_eid, tid, cx);
+                                            }))
+                                            .on_remove(cx.listener(move |this, _, _, cx| {
+                                                this.untag_entry(tag_eid, tid, cx);
+                                            })),
+                                    )
+                                },
+                            ),
+                        ),
+                    )
+                })
+                .when(!has_tags, |el| {
+                    el.child(
+                        div()
+                            .id("pv-add-tag")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .h(px(22.0))
+                            .px_2()
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .bg(c(BG_ELEVATED))
+                            .border_1()
+                            .border_color(c(BORDER))
+                            .text_xs()
+                            .text_color(c(TEXT_MUTED))
+                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
+                            .tooltip(text_tooltip("Add tag (T)"))
+                            .child("+ Add tag")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_modal(ModalKind::QuickTag, "", window, cx);
+                            })),
+                    )
+                })
+        })
 }
 
 fn render_close_button(cx: &mut Context<TaggyApp>) -> impl IntoElement {

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
@@ -1079,9 +1080,10 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                             .items_center()
                                                             .gap_1()
                                                             .child(
-                                                                Icon::new(IconName::LoaderCircle)
+                                                                Spinner::new()
+                                                                    .icon(IconName::LoaderCircle)
                                                                     .with_size(Size::Medium)
-                                                                    .text_color(c(TEXT_MUTED)),
+                                                                    .color(c(TEXT_MUTED)),
                                                             )
                                                             .child(
                                                                 div()

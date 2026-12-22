@@ -1,4 +1,5 @@
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
     AnyElement, App, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
@@ -680,6 +681,14 @@ fn icon_btn(
             s.bg(c(if active { BG_ELEVATED_HOVER } else { BG_HOVER }))
                 .text_color(c(if busy { ACCENT } else { TEXT_PRIMARY }))
         })
-        .child(Icon::new(icon).with_size(Size::XSmall))
+        .child(if busy {
+            Spinner::new()
+                .icon(icon)
+                .with_size(Size::XSmall)
+                .color(c(ACCENT))
+                .into_any_element()
+        } else {
+            Icon::new(icon).with_size(Size::XSmall).into_any_element()
+        })
         .on_click(on_click)
 }
