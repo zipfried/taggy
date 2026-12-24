@@ -517,7 +517,7 @@ impl TaggyApp {
             Ok(()) => {
                 self.filter_chips.retain(|c| c.tag_id != source_id);
                 self.refresh_all(cx);
-                self.set_flash(FlashSeverity::Info, format!("merged → {target_label}"), cx);
+                self.set_undoable_flash(FlashSeverity::Info, format!("merged → {target_label}"), cx);
             }
             Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
         }

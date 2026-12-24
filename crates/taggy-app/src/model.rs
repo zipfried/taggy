@@ -44,6 +44,7 @@ pub struct StatusFlash {
     pub message: String,
     pub severity: FlashSeverity,
     pub seq: u64,
+    pub can_undo: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

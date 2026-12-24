@@ -32,7 +32,11 @@ const NEW_FOLDER_KBD: &str = "⌘⇧N";
 #[cfg(not(target_os = "macos"))]
 const NEW_FOLDER_KBD: &str = "Ctrl+Shift+N";
 
-pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+pub fn render_sidebar(
+    app: &mut TaggyApp,
+    is_overlay: bool,
+    cx: &mut Context<TaggyApp>,
+) -> impl IntoElement {
     let p = palette(cx);
     let mode = app.sidebar_mode;
     let width = app.sidebar_width;
@@ -53,7 +57,15 @@ pub fn render_sidebar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl In
 
     div()
         .id("sidebar")
-        .relative()
+        .when(is_overlay, |s| {
+            s.occlude()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .shadow_lg()
+        })
+        .when(!is_overlay, |s| s.relative())
         .flex()
         .flex_col()
         .flex_shrink_0()

@@ -18,7 +18,11 @@ use crate::theme::{ThemePalette, palette, tag_color_for};
 
 use super::components::{empty_state, tag_pill, text_tooltip};
 
-pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+pub fn render_preview_drawer(
+    app: &mut TaggyApp,
+    is_overlay: bool,
+    cx: &mut Context<TaggyApp>,
+) -> impl IntoElement {
     let p = palette(cx);
     let entry = app.focused_item().cloned();
     let auto_audition = app.preview.auto_audition;
@@ -52,7 +56,15 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
 
     let drawer = div()
         .id("preview-drawer")
-        .relative()
+        .when(is_overlay, |s| {
+            s.occlude()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .shadow_lg()
+        })
+        .when(!is_overlay, |s| s.relative())
         .flex()
         .flex_col()
         .flex_shrink_0()

@@ -119,15 +119,17 @@ impl ThemePalette {
     }
 }
 
-pub const TOPBAR_H: f32 = 34.0;
-pub const STATUSBAR_H: f32 = 22.0;
+pub const TOPBAR_H: f32 = 38.0;
+pub const STATUSBAR_H: f32 = 26.0;
 pub const ROW_H: f32 = 28.0;
-pub const SIDEBAR_DEFAULT_W: f32 = 224.0;
-pub const SIDEBAR_MIN_W: f32 = 160.0;
-pub const SIDEBAR_MAX_W: f32 = 420.0;
-pub const DRAWER_DEFAULT_W: f32 = 280.0;
-pub const DRAWER_MIN_W: f32 = 220.0;
-pub const DRAWER_MAX_W: f32 = 560.0;
+pub const SIDEBAR_DEFAULT_W: f32 = 216.0;
+pub const SIDEBAR_MIN_W: f32 = 180.0;
+pub const SIDEBAR_MAX_W: f32 = 360.0;
+pub const DRAWER_DEFAULT_W: f32 = 296.0;
+pub const DRAWER_MIN_W: f32 = 240.0;
+pub const DRAWER_MAX_W: f32 = 520.0;
+pub const BREAKPOINT_THREE_PANE: f32 = 1040.0;
+pub const BREAKPOINT_TWO_PANE: f32 = 800.0;
 pub const GRID_CELL_W: f32 = 160.0;
 pub const GRID_CELL_MIN_W: f32 = 120.0;
 pub const GRID_CELL_MAX_W: f32 = 256.0;

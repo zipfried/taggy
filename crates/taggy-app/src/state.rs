@@ -172,6 +172,8 @@ pub struct TaggyApp {
     pub sidebar_mode: SidebarMode,
     pub view_mode: ViewMode,
     pub theme_pref: ThemePreference,
+    pub narrow_overlay_pane: Option<ResizeSide>,
+    pub settings_open: bool,
     pub main_pane_width: f32,
     pub grid_cell_w: f32,
     pub grid_cover: bool,
@@ -371,6 +373,8 @@ impl TaggyApp {
             sidebar_mode,
             view_mode,
             theme_pref: ui_prefs.theme,
+            narrow_overlay_pane: None,
+            settings_open: false,
             main_pane_width: 800.0,
             grid_cell_w: ui_prefs.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W),
             grid_cover: ui_prefs.grid_cover,
@@ -444,7 +448,6 @@ impl TaggyApp {
         self.ui_prefs.save();
     }
 
-    #[allow(dead_code)]
     pub fn set_theme_preference(
         &mut self,
         pref: ThemePreference,
@@ -459,6 +462,11 @@ impl TaggyApp {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        if self.sidebar_visible {
+            self.narrow_overlay_pane = Some(ResizeSide::Sidebar);
+        } else if self.narrow_overlay_pane == Some(ResizeSide::Sidebar) {
+            self.narrow_overlay_pane = self.preview.open.then_some(ResizeSide::Preview);
+        }
         self.save_ui_prefs();
         cx.notify();
     }
@@ -560,12 +568,32 @@ impl TaggyApp {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.set_flash_inner(severity, message, false, cx);
+    }
+
+    pub fn set_undoable_flash(
+        &mut self,
+        severity: FlashSeverity,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_flash_inner(severity, message, true, cx);
+    }
+
+    fn set_flash_inner(
+        &mut self,
+        severity: FlashSeverity,
+        message: impl Into<String>,
+        can_undo: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.flash_seq = self.flash_seq.wrapping_add(1);
         let seq = self.flash_seq;
         self.status_flash = Some(StatusFlash {
             message: message.into(),
             severity,
             seq,
+            can_undo,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1790,6 +1818,11 @@ impl TaggyApp {
 
     pub fn toggle_preview_drawer(&mut self, cx: &mut Context<Self>) {
         self.preview.open = !self.preview.open;
+        if self.preview.open {
+            self.narrow_overlay_pane = Some(ResizeSide::Preview);
+        } else if self.narrow_overlay_pane == Some(ResizeSide::Preview) {
+            self.narrow_overlay_pane = self.sidebar_visible.then_some(ResizeSide::Sidebar);
+        }
         self.save_ui_prefs();
         if self.preview.open {
             self.refresh_preview(cx);
@@ -2534,7 +2567,7 @@ impl TaggyApp {
             };
             self.set_flash(FlashSeverity::Error, msg, cx);
         } else if !applied_tags.is_empty() {
-            self.set_flash(
+            self.set_undoable_flash(
                 FlashSeverity::Info,
                 format!("+{}", applied_tags.join(", ")),
                 cx,
@@ -2800,7 +2833,7 @@ impl TaggyApp {
         match ws.purge_missing(entry_id) {
             Ok(()) => {
                 self.refresh_all(cx);
-                self.set_flash(FlashSeverity::Info, "purged missing entry", cx);
+                self.set_undoable_flash(FlashSeverity::Info, "purged missing entry", cx);
             }
             Err(err) => {
                 self.set_flash(FlashSeverity::Error, err.to_string(), cx);

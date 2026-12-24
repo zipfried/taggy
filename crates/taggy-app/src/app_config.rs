@@ -264,10 +264,10 @@ mod ui_prefs_tests {
         let decoded: UiPrefs = toml::from_str("").unwrap();
         assert_eq!(decoded, UiPrefs::default());
         assert!(decoded.sidebar_visible);
-        assert_eq!(decoded.sidebar_width, 224.0);
+        assert_eq!(decoded.sidebar_width, 216.0);
         assert_eq!(decoded.sidebar_mode, "tags");
         assert!(!decoded.preview_open);
-        assert_eq!(decoded.preview_width, 280.0);
+        assert_eq!(decoded.preview_width, 296.0);
         assert_eq!(decoded.view_mode, "list");
         assert_eq!(decoded.sort_order, "name");
         assert!(!decoded.auto_audition);

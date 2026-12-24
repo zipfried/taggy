@@ -12,13 +12,14 @@ mod tests;
 mod theme;
 mod views;
 
+use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    ParentElement, Render, Styled, TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    bounds, div, point, prelude::FluentBuilder, px, size,
+    ParentElement, Render, Styled, TaskExt, Window, WindowBounds, WindowOptions, bounds, div,
+    point, prelude::FluentBuilder, px, size,
 };
 use model::ModalKind;
-use state::TaggyApp;
+use state::{ResizeSide, TaggyApp};
 
 impl Render for TaggyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -37,21 +38,48 @@ impl Render for TaggyApp {
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
         let has_ws = self.workspace.is_some();
-        let show_sidebar = has_ws && self.sidebar_visible;
-        let show_preview = has_ws && self.preview.open;
-        let show_statusbar = has_ws || self.status_flash.is_some();
+        let show_statusbar = has_ws;
         let vp_w: f32 = window.viewport_size().width.into();
-        let sb_w: f32 = if show_sidebar {
+
+        // Responsive 3-pane breakpoints:
+        // - W >= 1040: standard 3-pane side-by-side
+        // - 800 <= W < 1040: if both open, Inspector overlays on the right
+        // - W < 800: Sidebar and Inspector are mutually exclusive overlays
+        let (show_sidebar, sidebar_overlay, show_preview, preview_overlay) = if !has_ws {
+            (false, false, false, false)
+        } else if vp_w >= theme::BREAKPOINT_THREE_PANE {
+            (self.sidebar_visible, false, self.preview.open, false)
+        } else if vp_w >= theme::BREAKPOINT_TWO_PANE {
+            let sb = self.sidebar_visible;
+            let pv = self.preview.open;
+            let pv_overlay = sb && pv;
+            (sb, false, pv, pv_overlay)
+        } else {
+            match (self.sidebar_visible, self.preview.open) {
+                (true, true) => {
+                    if self.narrow_overlay_pane == Some(ResizeSide::Preview) {
+                        (false, true, true, true)
+                    } else {
+                        (true, true, false, true)
+                    }
+                }
+                (true, false) => (true, true, false, false),
+                (false, true) => (false, false, true, true),
+                (false, false) => (false, false, false, false),
+            }
+        };
+
+        let sb_docked_w: f32 = if show_sidebar && !sidebar_overlay {
             self.sidebar_width.into()
         } else {
             0.0
         };
-        let pv_w: f32 = if show_preview {
+        let pv_docked_w: f32 = if show_preview && !preview_overlay {
             self.preview_width.into()
         } else {
             0.0
         };
-        let main_w = (vp_w - sb_w - pv_w).max(0.0);
+        let main_w = (vp_w - sb_docked_w - pv_docked_w).max(0.0);
         self.main_pane_width = main_w;
         let cell_w = self
             .grid_cell_w
@@ -60,6 +88,8 @@ impl Render for TaggyApp {
         self.grid_cols = (((avail + theme::GRID_GAP) / (cell_w + theme::GRID_GAP)).floor()
             as usize)
             .clamp(2, 10);
+        let toast = views::statusbar::render_toast(self, cx);
+        let settings_popover = views::statusbar::render_settings_popover(self, cx);
         let overlay = views::overlays::render_overlay(self, cx);
         let context_menu = views::overlays::render_context_menu(self, window.viewport_size(), cx);
         let p = theme::palette(cx);
@@ -265,21 +295,42 @@ impl Render for TaggyApp {
                     .on_action(cx.listener(|this, _: &actions::Redo, _, cx| {
                         this.redo_action(cx);
                     }))
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(show_sidebar, |el| {
-                        el.child(views::sidebar::render_sidebar(self, cx))
+                    .when(show_sidebar && !sidebar_overlay, |el| {
+                        el.child(views::sidebar::render_sidebar(self, false, cx))
                     })
-                    .child(views::file_list::render_main_pane(self, cx))
-                    .when(show_preview, |el| {
-                        el.child(views::preview_drawer::render_preview_drawer(self, cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(views::file_list::render_main_pane(self, cx))
+                            .when_some(toast, |el, t| el.child(t)),
+                    )
+                    .when(show_preview && !preview_overlay, |el| {
+                        el.child(views::preview_drawer::render_preview_drawer(
+                            self, false, cx,
+                        ))
+                    })
+                    .when(show_sidebar && sidebar_overlay, |el| {
+                        el.child(views::sidebar::render_sidebar(self, true, cx))
+                    })
+                    .when(show_preview && preview_overlay, |el| {
+                        el.child(views::preview_drawer::render_preview_drawer(
+                            self, true, cx,
+                        ))
                     }),
             )
             .when(show_statusbar, |el| {
                 el.child(views::statusbar::render_statusbar(self, cx))
             })
+            .when_some(settings_popover, |el, sp| el.child(sp))
             .when(has_ws, |el| {
                 el.child(views::topbar::render_query_syntax_hint(self))
             })
@@ -337,13 +388,9 @@ fn main() {
                     point(px(x), px(y)),
                     size(px(w), px(h)),
                 ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Taggy".into()),
-                    ..Default::default()
-                }),
                 app_id: Some("dev.taggy.Taggy".to_string()),
                 window_min_size: Some(size(px(640.0), px(420.0))),
-                ..Default::default()
+                ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 theme::apply_theme_preference(prefs.theme, Some(window), cx);
