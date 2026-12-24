@@ -805,6 +805,7 @@ fn render_tag_row(
                 })
                 .child(
                     div()
+                        .flex()
                         .flex_shrink_0()
                         .items_center()
                         .justify_center()
@@ -812,10 +813,8 @@ fn render_tag_row(
                         .h(px(14.0))
                         .text_color(p.text_muted)
                         // Persistent caret when collapsed; hover-reveal when expanded
-                        .when(collapsed, |el| el.flex())
                         .when(!collapsed, |el| {
-                            el.hidden()
-                                .group_hover(div_group, |s| s.flex().items_center().justify_center())
+                            el.invisible().group_hover(div_group, |s| s.visible())
                         })
                         .child(
                             Icon::new(if collapsed {

@@ -2281,3 +2281,88 @@ fn filter_change_refreshes_preview_for_subfolder_image(cx: &mut TestAppContext) 
         );
     });
 }
+
+#[gpui_kit::test]
+fn hovering_tag_pill_and_expanded_divider_does_not_panic_prepaint(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        AppContext as _, Context, IntoElement, Modifiers, ParentElement, Render, Styled,
+        VisualTestContext, Window, div, point, px, rgb,
+    };
+
+    struct PillHarness;
+    impl Render for PillHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .items_start()
+                .justify_start()
+                .w(px(200.0))
+                .h(px(100.0))
+                .child(
+                    crate::views::components::tag_pill("test-pill", "sample", rgb(0x4a90e2).into())
+                        .on_remove(|_, _, _| {}),
+                )
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+
+    // 1. Standalone TagPill with on_remove: hover on, hover frame, hover off, hover on again.
+    let pill_window = cx.add_window(|window, cx| {
+        let view = cx.new(|_| PillHarness);
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut pill_vcx = VisualTestContext::from_window(pill_window.into(), cx);
+    pill_vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    for pos in [
+        point(px(12.0), px(10.0)),
+        point(px(180.0), px(80.0)),
+        point(px(12.0), px(10.0)),
+    ] {
+        pill_vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        pill_vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        pill_vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    // 2. Real TaggyApp sidebar with an expanded divider: sweep pointer over the tag tree area.
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("sample.png"), b"img").unwrap();
+    let app_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let app_cell_init = app_cell.clone();
+    let dir_path = dir.path().to_path_buf();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| TaggyApp::new(Some(dir_path.clone()), window, cx));
+        *app_cell_init.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let app = app_cell.borrow().clone().unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            let ws = app.workspace.as_mut().unwrap();
+            ws.create_divider(None, "Section").unwrap();
+            ws.ensure_tag_path("alpha").unwrap();
+            app.refresh_all(cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    // Sweep over the sidebar tag list rows to trigger group_hover on the expanded divider caret.
+    for y in (100..360).step_by(12) {
+        vcx.simulate_mouse_move(point(px(48.0), px(y as f32)), None, Modifiers::default());
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+    }
+}

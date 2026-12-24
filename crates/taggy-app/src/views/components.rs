@@ -119,7 +119,6 @@ impl RenderOnce for TagPill {
             .group(group_name.clone())
             .flex()
             .items_center()
-            .gap_1()
             .h(height)
             .px(px_pad)
             .min_w_0()
@@ -135,40 +134,51 @@ impl RenderOnce for TagPill {
             })
             .child(
                 div()
-                    .w(dot_size)
-                    .h(dot_size)
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(display_color),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(dot_size)
+                            .h(dot_size)
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(display_color),
+                    )
+                    .child(div().min_w_0().truncate().child(self.label))
+                    .when_some(self.count_label, |el, count| {
+                        el.child(div().flex_shrink_0().text_color(p.text_muted).child(count))
+                    })
+                    .when(show_promote, |el| {
+                        let on_promote = self.on_promote.expect("checked above");
+                        el.child(
+                            div()
+                                .id(promote_id)
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_color(p.text_muted)
+                                .hover(move |s| s.text_color(p.accent))
+                                .tooltip(text_tooltip("Promote to parent tag"))
+                                .child("↑")
+                                .on_click(move |ev, window, cx| {
+                                    cx.stop_propagation();
+                                    on_promote(ev, window, cx);
+                                }),
+                        )
+                    }),
             )
-            .child(div().min_w_0().truncate().child(self.label))
-            .when_some(self.count_label, |el, count| {
-                el.child(div().flex_shrink_0().text_color(p.text_muted).child(count))
-            })
-            .when(show_promote, |el| {
-                let on_promote = self.on_promote.expect("checked above");
-                el.child(
-                    div()
-                        .id(promote_id)
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .text_color(p.text_muted)
-                        .hover(move |s| s.text_color(p.accent))
-                        .tooltip(text_tooltip("Promote to parent tag"))
-                        .child("↑")
-                        .on_click(move |ev, window, cx| {
-                            cx.stop_propagation();
-                            on_promote(ev, window, cx);
-                        }),
-                )
-            })
             .when(has_remove, |el| {
                 let on_remove = self.on_remove.expect("checked above");
                 el.child(
                     div()
                         .id(remove_id)
-                        .hidden()
-                        .group_hover(group_name, |s| s.flex().items_center())
+                        .flex()
+                        .items_center()
+                        .w(px(0.0))
+                        .overflow_hidden()
+                        .opacity(0.0)
+                        .group_hover(group_name, |s| s.w_auto().ml_1().opacity(1.0))
                         .flex_shrink_0()
                         .cursor_pointer()
                         .text_color(p.text_muted)
