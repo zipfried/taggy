@@ -81,16 +81,11 @@ pub fn render_preview_drawer(
 
     let Some(entry) = app.focused_item().cloned() else {
         return drawer.child(
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(
-                    Icon::new(IconName::Eye)
-                        .with_size(Size::Large)
-                        .text_color(p.text_muted.opacity(0.4)),
-                ),
+            div().flex().flex_1().items_center().justify_center().child(
+                Icon::new(IconName::Eye)
+                    .with_size(Size::Large)
+                    .text_color(p.text_muted.opacity(0.4)),
+            ),
         );
     };
 
@@ -1061,12 +1056,7 @@ fn render_multi_select_inspector(
                                 .child(format!("{total} items")),
                         )
                         .when_some(size_summary, |el, s| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_muted)
-                                    .child(s),
-                            )
+                            el.child(div().text_size(px(11.5)).text_color(p.text_muted).child(s))
                         }),
                 )
                 .child(header_icon_btn(
@@ -1096,175 +1086,189 @@ fn render_multi_select_inspector(
                         .gap_3()
                         .overflow_y_scroll()
                         .track_scroll(&app.preview_scroll)
-                // Mini thumbnail strip (up to 4 items)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .children(strip_thumbs.into_iter().map(|(thumb, is_dir)| {
-                            let has_thumb = thumb.is_some();
-                            div()
-                                .flex_1()
-                                .h(px(48.0))
-                                .rounded(px(4.0))
-                                .bg(p.canvas)
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .overflow_hidden()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when_some(thumb, |el, path| {
-                                    el.child(img(path).size_full().object_fit(ObjectFit::Cover))
-                                })
-                                .when(!has_thumb, |el| {
-                                    el.child(
-                                        Icon::new(if is_dir {
-                                            IconName::Folder
-                                        } else {
-                                            IconName::File
-                                        })
-                                        .with_size(Size::Small)
-                                        .text_color(p.text_muted),
-                                    )
-                                })
-                        })),
-                )
-                // Common Tags
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(p.border_hairline)
+                        // Mini thumbnail strip (up to 4 items)
+                        .child(div().flex().items_center().gap_1().children(
+                            strip_thumbs.into_iter().map(|(thumb, is_dir)| {
+                                let has_thumb = thumb.is_some();
+                                div()
+                                    .flex_1()
+                                    .h(px(48.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.canvas)
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when_some(thumb, |el, path| {
+                                        el.child(img(path).size_full().object_fit(ObjectFit::Cover))
+                                    })
+                                    .when(!has_thumb, |el| {
+                                        el.child(
+                                            Icon::new(if is_dir {
+                                                IconName::Folder
+                                            } else {
+                                                IconName::File
+                                            })
+                                            .with_size(Size::Small)
+                                            .text_color(p.text_muted),
+                                        )
+                                    })
+                            }),
+                        ))
+                        // Common Tags
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .justify_between()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(p.border_hairline)
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_muted)
-                                        .child("Common Tags"),
-                                )
-                                .child(
-                                    div()
-                                        .id("pv-batch-add-tag")
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .text_color(p.text_muted)
-                                        .hover(move |s| {
-                                            s.bg(p.control_hover).text_color(p.accent)
-                                        })
-                                        .tooltip(text_tooltip("Tag all selected (T)"))
-                                        .child(Icon::new(IconName::Plus).with_size(Size::XSmall))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_modal(ModalKind::QuickTag, "", window, cx);
-                                        })),
-                                ),
-                        )
-                        .when(!common_tags.is_empty(), |el| {
-                            el.child(
-                                div().flex().flex_wrap().items_center().gap_1().children(
-                                    common_tags.into_iter().map(
-                                        |(tid, full, color, has_parent)| {
-                                            tag_pill(
-                                                format!("pv-common-{tid}"),
-                                                full,
-                                                color,
-                                            )
-                                            .has_parent(has_parent)
-                                            .max_w(tag_max_w)
-                                            .on_promote(cx.listener(move |this, _, _, cx| {
-                                                this.promote_selected_entries_tag(tid, cx);
-                                            }))
-                                            .on_remove(cx.listener(move |this, _, _, cx| {
-                                                this.untag_selected_entries(tid, cx);
-                                            }))
-                                        },
-                                    ),
-                                ),
-                            )
-                        }),
-                )
-                // Partial Tags (dashed border k/n, click applies to all selected)
-                .when(!partial_tags.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(p.border_hairline)
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_muted)
-                                    .child("Partial Tags"),
-                            )
-                            .child(
-                                div().flex().flex_wrap().items_center().gap_1().children(
-                                    partial_tags.into_iter().map(
-                                        |(tid, full, color, count, tot)| {
-                                            let display_col = p.tag_display_color(color);
+                                        .justify_between()
+                                        .child(
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "pv-partial-{tid}"
-                                                )))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_muted)
+                                                .child("Common Tags"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("pv-batch-add-tag")
                                                 .flex()
                                                 .items_center()
-                                                .gap_1()
-                                                .h(px(21.0))
-                                                .px(px(7.0))
-                                                .max_w(tag_max_w)
+                                                .justify_center()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
                                                 .rounded(px(4.0))
-                                                .border_1()
-                                                .border_dashed()
-                                                .border_color(p.border_control)
-                                                .bg(p.control)
                                                 .cursor_pointer()
-                                                .text_size(px(11.5))
-                                                .text_color(p.text_primary)
-                                                .hover(move |s| s.border_color(p.accent))
-                                                .tooltip(text_tooltip(
-                                                    "Click to apply to all selected items",
-                                                ))
+                                                .text_color(p.text_muted)
+                                                .hover(move |s| {
+                                                    s.bg(p.control_hover).text_color(p.accent)
+                                                })
+                                                .tooltip(text_tooltip("Tag all selected (T)"))
                                                 .child(
-                                                    div()
-                                                        .w(px(6.0))
-                                                        .h(px(6.0))
-                                                        .rounded_full()
-                                                        .flex_shrink_0()
-                                                        .bg(display_col),
+                                                    Icon::new(IconName::Plus)
+                                                        .with_size(Size::XSmall),
                                                 )
-                                                .child(div().min_w_0().truncate().child(full))
-                                                .child(
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_modal(
+                                                        ModalKind::QuickTag,
+                                                        "",
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                                .when(!common_tags.is_empty(), |el| {
+                                    el.child(
+                                        div().flex().flex_wrap().items_center().gap_1().children(
+                                            common_tags.into_iter().map(
+                                                |(tid, full, color, has_parent)| {
+                                                    tag_pill(
+                                                        format!("pv-common-{tid}"),
+                                                        full,
+                                                        color,
+                                                    )
+                                                    .has_parent(has_parent)
+                                                    .max_w(tag_max_w)
+                                                    .on_promote(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.promote_selected_entries_tag(
+                                                                tid, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .on_remove(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.untag_selected_entries(tid, cx);
+                                                        },
+                                                    ))
+                                                },
+                                            ),
+                                        ),
+                                    )
+                                }),
+                        )
+                        // Partial Tags (dashed border k/n, click applies to all selected)
+                        .when(!partial_tags.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(p.border_hairline)
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_muted)
+                                            .child("Partial Tags"),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().items_center().gap_1().children(
+                                            partial_tags.into_iter().map(
+                                                |(tid, full, color, count, tot)| {
+                                                    let display_col = p.tag_display_color(color);
                                                     div()
-                                                        .flex_shrink_0()
-                                                        .text_color(p.text_muted)
-                                                        .child(format!("{count}/{tot}")),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.apply_tag_to_selected(tid, cx);
-                                                }))
-                                        },
+                                                        .id(SharedString::from(format!(
+                                                            "pv-partial-{tid}"
+                                                        )))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .h(px(21.0))
+                                                        .px(px(7.0))
+                                                        .max_w(tag_max_w)
+                                                        .rounded(px(4.0))
+                                                        .border_1()
+                                                        .border_dashed()
+                                                        .border_color(p.border_control)
+                                                        .bg(p.control)
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_primary)
+                                                        .hover(move |s| s.border_color(p.accent))
+                                                        .tooltip(text_tooltip(
+                                                            "Click to apply to all selected items",
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded_full()
+                                                                .flex_shrink_0()
+                                                                .bg(display_col),
+                                                        )
+                                                        .child(
+                                                            div().min_w_0().truncate().child(full),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_color(p.text_muted)
+                                                                .child(format!("{count}/{tot}")),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.apply_tag_to_selected(tid, cx);
+                                                            },
+                                                        ))
+                                                },
+                                            ),
+                                        ),
                                     ),
-                                ),
-                            ),
-                    )
-                }),
+                            )
+                        }),
                 )
                 .vertical_scrollbar(&app.preview_scroll),
         )

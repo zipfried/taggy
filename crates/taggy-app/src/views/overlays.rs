@@ -213,8 +213,7 @@ pub fn render_overlay(
                         QuickTagCandidate::Existing { path, recent } => {
                             let meta = path_to_meta.get(&path).copied();
                             let color = meta.map(|(_, col)| p.tag_display_color(col));
-                            let applied =
-                                meta.is_some_and(|(tid, _)| applied_all.contains(&tid));
+                            let applied = meta.is_some_and(|(tid, _)| applied_all.contains(&tid));
                             (path, false, recent, color, applied)
                         }
                         QuickTagCandidate::CreateNew(s) => {
@@ -250,11 +249,7 @@ pub fn render_overlay(
                             .bg(if is_cur { p.selected } else { p.overlay })
                             .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
                             .text_size(px(12.5))
-                            .text_color(if is_create {
-                                p.accent
-                            } else {
-                                p.text_primary
-                            })
+                            .text_color(if is_create { p.accent } else { p.text_primary })
                             .child(
                                 div()
                                     .flex()
@@ -332,9 +327,9 @@ pub fn render_overlay(
                                             .cloned()
                                             .unwrap_or_else(|| tag.name.clone());
                                         let color =
-                                            app.tag_colors.get(&tid).copied().unwrap_or_else(|| {
-                                                tag_color_for(tag.color.as_deref(), idx)
-                                            });
+                                            app.tag_colors.get(&tid).copied().unwrap_or_else(
+                                                || tag_color_for(tag.color.as_deref(), idx),
+                                            );
                                         let e_promote = entity.clone();
                                         let e_remove = entity.clone();
                                         let mut pill = tag_pill(
@@ -547,7 +542,9 @@ pub fn render_overlay(
                                         .pr(px(10.0))
                                         .cursor_pointer()
                                         .bg(if is_cur { p.selected } else { p.overlay })
-                                        .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
+                                        .when(!is_cur, |el| {
+                                            el.hover(move |s| s.bg(p.control_hover))
+                                        })
                                         .child(
                                             Icon::new(IconName::Folder)
                                                 .with_size(Size::XSmall)
@@ -617,7 +614,9 @@ pub fn render_overlay(
                                         .hover(move |s| {
                                             s.bg(p.control_hover).border_color(p.accent)
                                         })
-                                        .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
+                                        .child(
+                                            Icon::new(IconName::FolderOpen).with_size(Size::XSmall),
+                                        )
                                         .child("Open Folder…")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.close_modal(window, cx);
@@ -663,42 +662,46 @@ pub fn render_overlay(
                             .when(cands.is_empty(), |el| {
                                 el.child(empty_list_row("No matches", p))
                             })
-                            .children(cands.into_iter().enumerate().map(|(i, (target_id, path))| {
-                                let is_cur = i == cursor;
-                                let dot_color = p.tag_display_color(
-                                    app.tag_colors
-                                        .get(&target_id)
-                                        .copied()
-                                        .unwrap_or_else(|| tag_color_for(None, i)),
-                                );
-                                div()
-                                    .id(SharedString::from(format!("merge-item-{i}")))
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .h(px(26.0))
-                                    .pl_2()
-                                    .pr(px(10.0))
-                                    .cursor_pointer()
-                                    .bg(if is_cur { p.selected } else { p.overlay })
-                                    .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
-                                    .text_size(px(12.5))
-                                    .text_color(p.text_primary)
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .flex_shrink_0()
-                                            .bg(dot_color),
-                                    )
-                                    .child(div().min_w_0().truncate().child(path))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.merge_tag(source_id, target_id, cx);
-                                        this.close_modal(window, cx);
-                                    }))
-                            })),
+                            .children(cands.into_iter().enumerate().map(
+                                |(i, (target_id, path))| {
+                                    let is_cur = i == cursor;
+                                    let dot_color = p.tag_display_color(
+                                        app.tag_colors
+                                            .get(&target_id)
+                                            .copied()
+                                            .unwrap_or_else(|| tag_color_for(None, i)),
+                                    );
+                                    div()
+                                        .id(SharedString::from(format!("merge-item-{i}")))
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .h(px(26.0))
+                                        .pl_2()
+                                        .pr(px(10.0))
+                                        .cursor_pointer()
+                                        .bg(if is_cur { p.selected } else { p.overlay })
+                                        .when(!is_cur, |el| {
+                                            el.hover(move |s| s.bg(p.control_hover))
+                                        })
+                                        .text_size(px(12.5))
+                                        .text_color(p.text_primary)
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(dot_color),
+                                        )
+                                        .child(div().min_w_0().truncate().child(path))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.merge_tag(source_id, target_id, cx);
+                                            this.close_modal(window, cx);
+                                        }))
+                                },
+                            )),
                     )
                     .vertical_scrollbar(&app.modal_scroll)
                     .into_any_element(),
@@ -747,7 +750,12 @@ pub fn render_overlay(
                 .flex_col()
                 .gap_3()
                 .p_3()
-                .child(div().text_size(px(12.5)).text_color(p.text_secondary).child(detail))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(p.text_secondary)
+                        .child(detail),
+                )
                 .child(
                     div()
                         .flex()
@@ -995,8 +1003,14 @@ pub fn render_active_popover(
                 (false, true, "Exclude", "-"),
                 (true, true, "Exclude direct", "-="),
             ];
-            let (left, _) =
-                clamped_popover_pos(anchor, 260.0, crate::theme::TOPBAR_H + 4.0, 210.0, 128.0, viewport);
+            let (left, _) = clamped_popover_pos(
+                anchor,
+                260.0,
+                crate::theme::TOPBAR_H + 4.0,
+                210.0,
+                128.0,
+                viewport,
+            );
             div()
                 .id("tag-chip-popover")
                 .occlude()
@@ -1053,8 +1067,7 @@ pub fn render_active_popover(
                 .and_then(|t| t.color.as_deref())
                 .map(|s| s.trim().trim_start_matches('#').to_lowercase())
                 .unwrap_or_default();
-            let (left, top) =
-                clamped_popover_pos(anchor, 16.0, 140.0, 224.0, 118.0, viewport);
+            let (left, top) = clamped_popover_pos(anchor, 16.0, 140.0, 224.0, 118.0, viewport);
             div()
                 .id("tag-color-popover")
                 .occlude()
@@ -1073,42 +1086,38 @@ pub fn render_active_popover(
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(TAG_PALETTE.iter().enumerate().map(|(i, &hex)| {
-                            let hex_bare = format!("{hex:06x}");
-                            let hex_str = format!("#{hex_bare}");
-                            let is_sel = current_norm == hex_bare;
-                            div()
-                                .id(SharedString::from(format!("pop-swatch-{i}")))
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .bg(c(hex))
-                                .border_2()
-                                .border_color(if is_sel {
-                                    p.text_primary
-                                } else {
-                                    p.border_hairline
-                                })
-                                .hover(move |s| s.border_color(p.text_secondary))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.recolor_tag(tid, Some(hex_str.clone()), cx);
-                                    this.set_undoable_flash(
-                                        FlashSeverity::Info,
-                                        "Updated tag color",
-                                        cx,
-                                    );
-                                    this.active_popover = ActivePopover::None;
-                                    this.focus_handle.focus(window, cx);
-                                    cx.notify();
-                                }))
-                        })),
-                )
+                .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                    TAG_PALETTE.iter().enumerate().map(|(i, &hex)| {
+                        let hex_bare = format!("{hex:06x}");
+                        let hex_str = format!("#{hex_bare}");
+                        let is_sel = current_norm == hex_bare;
+                        div()
+                            .id(SharedString::from(format!("pop-swatch-{i}")))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(c(hex))
+                            .border_2()
+                            .border_color(if is_sel {
+                                p.text_primary
+                            } else {
+                                p.border_hairline
+                            })
+                            .hover(move |s| s.border_color(p.text_secondary))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.recolor_tag(tid, Some(hex_str.clone()), cx);
+                                this.set_undoable_flash(
+                                    FlashSeverity::Info,
+                                    "Updated tag color",
+                                    cx,
+                                );
+                                this.active_popover = ActivePopover::None;
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            }))
+                    }),
+                ))
                 .child(
                     div()
                         .flex()
@@ -1159,8 +1168,14 @@ pub fn render_active_popover(
         ActivePopover::WorkspaceMenu => {
             let recents = app.recent.recent.clone();
             let current_root = app.workspace.as_ref().map(|w| w.root().to_path_buf());
-            let (left, _) =
-                clamped_popover_pos(anchor, 44.0, crate::theme::TOPBAR_H + 2.0, 270.0, 280.0, viewport);
+            let (left, _) = clamped_popover_pos(
+                anchor,
+                44.0,
+                crate::theme::TOPBAR_H + 2.0,
+                270.0,
+                280.0,
+                viewport,
+            );
             div()
                 .id("workspace-menu-popover")
                 .occlude()
@@ -1209,11 +1224,7 @@ pub fn render_active_popover(
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(if exists {
-                                    p.text_primary
-                                } else {
-                                    p.text_muted
-                                })
+                                .text_color(if exists { p.text_primary } else { p.text_muted })
                                 .when(!exists, |s| s.line_through())
                                 .child(name),
                         )
@@ -1387,19 +1398,12 @@ pub fn render_context_menu(
                             );
                         }),
                     ))
-                    .child(menu_item(
-                        "cm-tag-color",
-                        "Recolor",
-                        None,
-                        false,
-                        p,
-                        {
-                            let color_anchor = menu.pos;
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_color_popover(tid, Some(color_anchor), window, cx);
-                            })
-                        },
-                    ))
+                    .child(menu_item("cm-tag-color", "Recolor", None, false, p, {
+                        let color_anchor = menu.pos;
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_color_popover(tid, Some(color_anchor), window, cx);
+                        })
+                    }))
                     .child(menu_item(
                         "cm-tag-merge",
                         "Merge…",
@@ -1825,7 +1829,13 @@ fn menu_item(
         .cursor_pointer()
         .text_size(px(12.5))
         .text_color(if danger { p.danger } else { p.text_primary })
-        .hover(move |s| s.bg(if danger { p.danger_subtle } else { p.control_hover }))
+        .hover(move |s| {
+            s.bg(if danger {
+                p.danger_subtle
+            } else {
+                p.control_hover
+            })
+        })
         .child(div().min_w_0().truncate().child(label))
         .when_some(shortcut, |el, (sc, mono)| {
             el.child(shortcut_text(&sc, mono, p))

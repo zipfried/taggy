@@ -178,36 +178,37 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         // Disambiguated #tag vs "text" rows
         .when(!tag_suggestions.is_empty(), |el| {
             el.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .py_1()
-                    .children(tag_suggestions.into_iter().enumerate().map(|(i, (path, col))| {
-                        let insert_tok = format!("#{path}");
-                        div()
-                            .id(SharedString::from(format!("sc-tag-{i}")))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .h(px(26.0))
-                            .px_2()
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(p.text_primary)
-                            .hover(move |s| s.bg(p.control_hover))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(col),
-                            )
-                            .child(div().min_w_0().truncate().child(insert_tok.clone()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.replace_trailing_search_token(&insert_tok, window, cx);
-                            }))
-                    })),
+                div().flex().flex_col().py_1().children(
+                    tag_suggestions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (path, col))| {
+                            let insert_tok = format!("#{path}");
+                            div()
+                                .id(SharedString::from(format!("sc-tag-{i}")))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .h(px(26.0))
+                                .px_2()
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .text_color(p.text_primary)
+                                .hover(move |s| s.bg(p.control_hover))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(col),
+                                )
+                                .child(div().min_w_0().truncate().child(insert_tok.clone()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.replace_trailing_search_token(&insert_tok, window, cx);
+                                }))
+                        }),
+                ),
             )
         })
         .when(!last_token.is_empty(), |el| {

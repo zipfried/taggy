@@ -119,12 +119,7 @@ pub fn render_lightbox(
                                 .items_center()
                                 .justify_center()
                                 .p_6()
-                                .child(
-                                    img(path)
-                                        .w(px(w))
-                                        .h(px(h))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
+                                .child(img(path).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain)),
                         )
                         .into_any_element()
                 }
@@ -388,33 +383,47 @@ pub fn render_lightbox(
                                         .bg(rgba_f(0, 0, 0, 0.35))
                                         .border_1()
                                         .border_color(chrome_border)
-                                        .children([
-                                            (LightboxZoom::Fit, "Fit"),
-                                            (LightboxZoom::Pct100, "100%"),
-                                            (LightboxZoom::Pct150, "150%"),
-                                        ].into_iter().map(|(z, label)| {
-                                            let active = zoom == z;
-                                            div()
-                                                .id(SharedString::from(format!("lb-zoom-{label}")))
-                                                .px_2()
-                                                .h(px(22.0))
-                                                .flex()
-                                                .items_center()
-                                                .rounded(px(3.0))
-                                                .cursor_pointer()
-                                                .text_size(px(11.5))
-                                                .bg(if active {
-                                                    rgba_f(255, 255, 255, 0.16)
-                                                } else {
-                                                    rgba_f(0, 0, 0, 0.0)
-                                                })
-                                                .text_color(if active { fg_light } else { fg_muted })
-                                                .hover(move |s| s.text_color(fg_light))
-                                                .child(label)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_lightbox_zoom(z, cx);
-                                                }))
-                                        })),
+                                        .children(
+                                            [
+                                                (LightboxZoom::Fit, "Fit"),
+                                                (LightboxZoom::Pct100, "100%"),
+                                                (LightboxZoom::Pct150, "150%"),
+                                            ]
+                                            .into_iter()
+                                            .map(
+                                                |(z, label)| {
+                                                    let active = zoom == z;
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "lb-zoom-{label}"
+                                                        )))
+                                                        .px_2()
+                                                        .h(px(22.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .rounded(px(3.0))
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.5))
+                                                        .bg(if active {
+                                                            rgba_f(255, 255, 255, 0.16)
+                                                        } else {
+                                                            rgba_f(0, 0, 0, 0.0)
+                                                        })
+                                                        .text_color(if active {
+                                                            fg_light
+                                                        } else {
+                                                            fg_muted
+                                                        })
+                                                        .hover(move |s| s.text_color(fg_light))
+                                                        .child(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_lightbox_zoom(z, cx);
+                                                            },
+                                                        ))
+                                                },
+                                            ),
+                                        ),
                                 )
                             })
                             .child(
@@ -432,7 +441,9 @@ pub fn render_lightbox(
                                         s.bg(rgba_f(255, 255, 255, 0.1)).text_color(fg_light)
                                     })
                                     .tooltip(text_tooltip("Open in default app"))
-                                    .child(Icon::new(IconName::ExternalLink).with_size(Size::XSmall))
+                                    .child(
+                                        Icon::new(IconName::ExternalLink).with_size(Size::XSmall),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(path) = &open_header_abs
                                             && let Err(err) = open::that(path)
@@ -498,8 +509,12 @@ pub fn render_lightbox(
                                         .border_1()
                                         .border_color(chrome_border)
                                         .text_color(fg_light)
-                                        .hover(move |s| s.border_color(p.accent).text_color(p.accent))
-                                        .child(Icon::new(IconName::ChevronLeft).with_size(Size::Small)),
+                                        .hover(move |s| {
+                                            s.border_color(p.accent).text_color(p.accent)
+                                        })
+                                        .child(
+                                            Icon::new(IconName::ChevronLeft).with_size(Size::Small),
+                                        ),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_lightbox(-1, cx);
@@ -529,8 +544,13 @@ pub fn render_lightbox(
                                         .border_1()
                                         .border_color(chrome_border)
                                         .text_color(fg_light)
-                                        .hover(move |s| s.border_color(p.accent).text_color(p.accent))
-                                        .child(Icon::new(IconName::ChevronRight).with_size(Size::Small)),
+                                        .hover(move |s| {
+                                            s.border_color(p.accent).text_color(p.accent)
+                                        })
+                                        .child(
+                                            Icon::new(IconName::ChevronRight)
+                                                .with_size(Size::Small),
+                                        ),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_lightbox(1, cx);
@@ -588,7 +608,9 @@ pub fn render_lightbox(
                                             .text_color(fg_light)
                                             .hover(move |s| s.text_color(p.accent))
                                             .tooltip(text_tooltip("Tag (T)"))
-                                            .child(Icon::new(IconName::Plus).with_size(Size::XSmall))
+                                            .child(
+                                                Icon::new(IconName::Plus).with_size(Size::XSmall),
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_modal(
                                                     ModalKind::QuickTag,

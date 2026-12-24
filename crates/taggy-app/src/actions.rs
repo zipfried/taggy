@@ -154,22 +154,50 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f2", RenameSelected, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         KeyBinding::new("delete", TrashSelected, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-backspace", TrashSelected, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new(
+            "cmd-backspace",
+            TrashSelected,
+            Some(WORKSPACE_NON_INPUT_CONTEXT),
+        ),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-a", SelectAll, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-a", SelectAll, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-c", CopySelectedPaths, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new(
+            "cmd-c",
+            CopySelectedPaths,
+            Some(WORKSPACE_NON_INPUT_CONTEXT),
+        ),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-c", CopySelectedPaths, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new(
+            "ctrl-c",
+            CopySelectedPaths,
+            Some(WORKSPACE_NON_INPUT_CONTEXT),
+        ),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-c", CopyPlainPaths, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new(
+            "cmd-shift-c",
+            CopyPlainPaths,
+            Some(WORKSPACE_NON_INPUT_CONTEXT),
+        ),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-c", CopyPlainPaths, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new(
+            "ctrl-shift-c",
+            CopyPlainPaths,
+            Some(WORKSPACE_NON_INPUT_CONTEXT),
+        ),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-alt-r", RevealInFileManager, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new(
+            "cmd-alt-r",
+            RevealInFileManager,
+            Some(WORKSPACE_NON_INPUT_CONTEXT),
+        ),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-alt-r", RevealInFileManager, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new(
+            "ctrl-alt-r",
+            RevealInFileManager,
+            Some(WORKSPACE_NON_INPUT_CONTEXT),
+        ),
     ]);
 }

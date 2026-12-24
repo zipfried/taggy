@@ -283,7 +283,12 @@ impl RenderOnce for EmptyState {
                     .child(self.title),
             )
             .when_some(self.subtitle, |el, sub| {
-                el.child(div().text_size(px(11.5)).text_color(p.text_muted).child(sub))
+                el.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .child(sub),
+                )
             })
             .when_some(self.action, |el, (id, label, on_click)| {
                 el.child(

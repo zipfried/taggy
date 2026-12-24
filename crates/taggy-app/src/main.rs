@@ -190,12 +190,14 @@ impl Render for TaggyApp {
                 }
                 this.set_view_mode(model::ViewMode::Grid, cx);
             }))
-            .on_action(cx.listener(|this, _: &actions::ToggleSettings, window, cx| {
-                if this.modal != ModalKind::None {
-                    return;
-                }
-                this.toggle_settings(window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &actions::ToggleSettings, window, cx| {
+                    if this.modal != ModalKind::None {
+                        return;
+                    }
+                    this.toggle_settings(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &actions::Undo, _, cx| {
                 if this.modal != ModalKind::None || this.inline_edit.is_some() {
                     return;
@@ -445,9 +447,7 @@ impl Render for TaggyApp {
                         el.child(views::sidebar::render_sidebar(self, true, cx))
                     })
                     .when(show_preview && preview_overlay, |el| {
-                        el.child(views::preview_drawer::render_preview_drawer(
-                            self, true, cx,
-                        ))
+                        el.child(views::preview_drawer::render_preview_drawer(self, true, cx))
                     }),
             )
             .when(show_statusbar, |el| {

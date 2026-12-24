@@ -34,7 +34,12 @@ impl TaggyApp {
     }
 
     pub fn open_workspace_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_modal(ModalKind::Launcher(LauncherMode::Workspaces), "", window, cx);
+        self.open_modal(
+            ModalKind::Launcher(LauncherMode::Workspaces),
+            "",
+            window,
+            cx,
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -462,7 +467,11 @@ impl TaggyApp {
             Ok(()) => {
                 self.filter_chips.retain(|c| c.tag_id != source_id);
                 self.refresh_all(cx);
-                self.set_undoable_flash(FlashSeverity::Info, format!("merged → {target_label}"), cx);
+                self.set_undoable_flash(
+                    FlashSeverity::Info,
+                    format!("merged → {target_label}"),
+                    cx,
+                );
             }
             Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
         }

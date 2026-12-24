@@ -1008,20 +1008,17 @@ fn render_tag_row(
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.control_hover))
                         .tooltip(text_tooltip("Change color"))
-                        .child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded(px(3.0))
-                                .bg(dot_color),
-                        )
-                        .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_color_popover(tid, Some(ev.position()), window, cx);
-                        })),
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(dot_color))
+                        .on_click(cx.listener(
+                            move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_color_popover(tid, Some(ev.position()), window, cx);
+                            },
+                        )),
                 )
                 .child(
-                    if matches!(app.inline_edit, Some(InlineEditState::RenameTag(id)) if id == tid) {
+                    if matches!(app.inline_edit, Some(InlineEditState::RenameTag(id)) if id == tid)
+                    {
                         div()
                             .flex_1()
                             .min_w_0()
@@ -1132,8 +1129,7 @@ fn smart_filter_row(
         .bg(if active { p.selected } else { p.chrome })
         .when(!active, |s| s.hover(move |s| s.bg(p.control_hover)))
         .child(
-            icon
-                .with_size(Size::XSmall)
+            icon.with_size(Size::XSmall)
                 .flex_shrink_0()
                 .text_color(icon_color),
         )

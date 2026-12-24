@@ -451,7 +451,10 @@ fn new_tag_modal_enter_does_not_open_selected_folder(cx: &mut TestAppContext) {
     vcx.read(|cx| {
         let app = app.read(cx);
         assert_eq!(app.inline_edit, None);
-        assert_eq!(app.active_dir, None, "Enter in inline edit must not open folder");
+        assert_eq!(
+            app.active_dir, None,
+            "Enter in inline edit must not open folder"
+        );
         assert!(app.tags.iter().any(|t| t.name == "kick"));
     });
 }
@@ -1430,11 +1433,7 @@ fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
         app.stop_audio(cx);
 
         // Folder: Space navigates into folder.
-        let sub_idx = app
-            .items
-            .iter()
-            .position(|i| i.rel_path == "sub")
-            .unwrap();
+        let sub_idx = app.items.iter().position(|i| i.rel_path == "sub").unwrap();
         app.select_row(sub_idx, false, false, cx);
         app.handle_space_key(cx);
         assert_eq!(app.active_dir.as_deref(), Some("sub"));

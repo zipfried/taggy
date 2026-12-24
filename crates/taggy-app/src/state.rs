@@ -824,7 +824,12 @@ impl TaggyApp {
         cx.notify();
     }
 
-    pub fn append_search_token(&mut self, token: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn append_search_token(
+        &mut self,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cur = self.search_input.read(cx).value().to_string();
         let next = if cur.is_empty() || cur.ends_with(' ') {
             format!("{cur}{token}")
@@ -3136,8 +3141,8 @@ impl TaggyApp {
             let mut present_meta: Vec<(EntryKind, &str)> = Vec::new();
             let mut missing_targets: Vec<(EntryId, EntryKind, &str)> = Vec::new();
             for (eid, rel, kind) in &targets {
-                let is_missing = eid
-                    .is_some_and(|id| ws.state().entry_status(id) == Some(EntryStatus::Missing));
+                let is_missing =
+                    eid.is_some_and(|id| ws.state().entry_status(id) == Some(EntryStatus::Missing));
                 if is_missing && let Some(id) = *eid {
                     missing_targets.push((id, *kind, rel.as_str()));
                 } else {

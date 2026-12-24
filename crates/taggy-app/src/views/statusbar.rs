@@ -34,12 +34,11 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
     let is_grid = app.view_mode == ViewMode::Grid;
     let sort_order = app.sort_order;
     let grid_cover = app.grid_cover;
-    let cell_w = app
-        .grid_cell_w
-        .clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
+    let cell_w = app.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
     let can_zoom_out = cell_w > GRID_CELL_MIN_W + 0.5;
     let can_zoom_in = cell_w < GRID_CELL_MAX_W - 0.5;
-    let zoom_frac = ((cell_w - GRID_CELL_MIN_W) / (GRID_CELL_MAX_W - GRID_CELL_MIN_W)).clamp(0.0, 1.0);
+    let zoom_frac =
+        ((cell_w - GRID_CELL_MIN_W) / (GRID_CELL_MAX_W - GRID_CELL_MIN_W)).clamp(0.0, 1.0);
     let settings_open = app.settings_open;
 
     let count_label = if truncated {
@@ -299,7 +298,11 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                 })
                 .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                 .tooltip(text_tooltip("Settings"))
-                .child(Icon::default().data(SETTINGS_ICON_SVG).with_size(Size::XSmall))
+                .child(
+                    Icon::default()
+                        .data(SETTINGS_ICON_SVG)
+                        .with_size(Size::XSmall),
+                )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_settings(window, cx);
                 })),
@@ -308,10 +311,7 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
 
 /// Floating bottom-center toast anchored inside the main canvas above the statusbar.
 /// Renders an `Undo` action strictly when `flash.can_undo` is true.
-pub fn render_toast(
-    app: &TaggyApp,
-    cx: &mut Context<TaggyApp>,
-) -> Option<gpui_kit::AnyElement> {
+pub fn render_toast(app: &TaggyApp, cx: &mut Context<TaggyApp>) -> Option<gpui_kit::AnyElement> {
     let flash = app.status_flash.clone()?;
     let p = palette(cx);
     let (dot_color, border_color) = match flash.severity {
@@ -479,38 +479,43 @@ pub fn render_settings_popover(
                                             (ThemePreference::Light, "Light"),
                                         ]
                                         .into_iter()
-                                        .map(|(pref, label)| {
-                                            let active = theme_pref == pref;
-                                            div()
-                                                .id(SharedString::from(format!("theme-{label}")))
-                                                .flex_1()
-                                                .h(px(22.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(px(3.0))
-                                                .cursor_pointer()
-                                                .text_size(px(11.5))
-                                                .bg(if active { p.control } else { p.canvas })
-                                                .text_color(if active {
-                                                    p.text_primary
-                                                } else {
-                                                    p.text_muted
-                                                })
-                                                .hover(move |s| {
-                                                    s.bg(p.control_hover).text_color(p.text_primary)
-                                                })
-                                                .child(label)
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.set_theme_preference(
-                                                            pref,
-                                                            Some(window),
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                        }),
+                                        .map(
+                                            |(pref, label)| {
+                                                let active = theme_pref == pref;
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "theme-{label}"
+                                                    )))
+                                                    .flex_1()
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(3.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .bg(if active { p.control } else { p.canvas })
+                                                    .text_color(if active {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .hover(move |s| {
+                                                        s.bg(p.control_hover)
+                                                            .text_color(p.text_primary)
+                                                    })
+                                                    .child(label)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.set_theme_preference(
+                                                                pref,
+                                                                Some(window),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            },
+                                        ),
                                     ),
                             ),
                     )
@@ -582,52 +587,46 @@ pub fn render_settings_popover(
                                         .child("Eager hash limit"),
                                 )
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .children(
-                                            [(16_u64, "16M"), (64, "64M"), (256, "256M"), (1024, "1G")]
-                                                .into_iter()
-                                                .map(|(mb, label)| {
-                                                    let active = hash_mb == mb;
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "hash-limit-{mb}"
-                                                        )))
-                                                        .flex_1()
-                                                        .h(px(22.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded(px(3.0))
-                                                        .cursor_pointer()
-                                                        .text_size(px(11.0))
-                                                        .bg(if active {
-                                                            p.accent_subtle
-                                                        } else {
-                                                            p.control
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if active {
-                                                            p.accent
-                                                        } else {
-                                                            p.border_hairline
-                                                        })
-                                                        .text_color(if active {
-                                                            p.accent
-                                                        } else {
-                                                            p.text_secondary
-                                                        })
-                                                        .child(label)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.eager_hash_mb = mb;
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                }),
-                                        ),
+                                    div().flex().items_center().gap_1().children(
+                                        [(16_u64, "16M"), (64, "64M"), (256, "256M"), (1024, "1G")]
+                                            .into_iter()
+                                            .map(|(mb, label)| {
+                                                let active = hash_mb == mb;
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "hash-limit-{mb}"
+                                                    )))
+                                                    .flex_1()
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(3.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .bg(if active {
+                                                        p.accent_subtle
+                                                    } else {
+                                                        p.control
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        p.accent
+                                                    } else {
+                                                        p.border_hairline
+                                                    })
+                                                    .text_color(if active {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_secondary
+                                                    })
+                                                    .child(label)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.eager_hash_mb = mb;
+                                                        cx.notify();
+                                                    }))
+                                            }),
+                                    ),
                                 )
                                 .child(
                                     div()
