@@ -17,11 +17,7 @@ use crate::model::{
 };
 use crate::preview::PreviewKind;
 use crate::state::TaggyApp;
-use crate::theme::{
-    ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER, BG_SELECTED,
-    BG_SURFACE, BORDER, GRID_GAP, OVERLAY_BADGE, ROW_H, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    TEXT_SUBTLE, WARNING, c, tag_color_for,
-};
+use crate::theme::{GRID_GAP, ROW_H, ThemePalette, palette, tag_color_for};
 
 use super::components::{empty_state, tag_pill, text_tooltip};
 
@@ -97,6 +93,7 @@ fn render_empty_or_uninitialized(
     app: &mut TaggyApp,
     cx: &mut Context<TaggyApp>,
 ) -> impl IntoElement {
+    let p = palette(cx);
     let uninit = app.uninitialized_dir.clone();
     let recent = app.recent.recent.clone();
 
@@ -108,7 +105,7 @@ fn render_empty_or_uninitialized(
         .items_center()
         .justify_center()
         .gap_3()
-        .bg(c(BG_BASE))
+        .bg(p.canvas)
         .child(
             div()
                 .flex()
@@ -120,18 +117,18 @@ fn render_empty_or_uninitialized(
                         .flex()
                         .items_baseline()
                         .gap_2()
-                        .child(div().text_lg().text_color(c(TEXT_PRIMARY)).child("Taggy"))
+                        .child(div().text_lg().text_color(p.text_primary).child("Taggy"))
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(c(TEXT_MUTED))
+                                .text_color(p.text_muted)
                                 .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(c(TEXT_MUTED))
+                        .text_color(p.text_muted)
                         .child("Stores metadata in .taggy/ — never moves or modifies your files."),
                 ),
         )
@@ -142,11 +139,11 @@ fn render_empty_or_uninitialized(
                     .px_3()
                     .py_1()
                     .rounded(px(4.0))
-                    .bg(c(BG_SURFACE))
+                    .bg(p.chrome)
                     .border_1()
-                    .border_color(c(BORDER))
+                    .border_color(p.border_hairline)
                     .text_xs()
-                    .text_color(c(TEXT_SECONDARY))
+                    .text_color(p.text_secondary)
                     .child(label),
             )
             .child(
@@ -158,6 +155,7 @@ fn render_empty_or_uninitialized(
                         "btn-init-ws",
                         "Init .taggy",
                         true,
+                        p,
                         cx.listener(|this, _, _, cx| {
                             this.init_current_dir(cx);
                         }),
@@ -166,6 +164,7 @@ fn render_empty_or_uninitialized(
                         "btn-open-other",
                         "Open…",
                         false,
+                        p,
                         cx.listener(|this, _, _, cx| {
                             this.prompt_open_workspace(cx);
                         }),
@@ -177,6 +176,7 @@ fn render_empty_or_uninitialized(
                 "btn-open-ws",
                 "Open…",
                 true,
+                p,
                 cx.listener(|this, _, _, cx| {
                     this.prompt_open_workspace(cx);
                 }),
@@ -189,31 +189,31 @@ fn render_empty_or_uninitialized(
                         .w(px(380.0))
                         .mt_1()
                         .border_1()
-                        .border_color(c(BORDER))
-                        .rounded(px(4.0))
-                        .bg(c(BG_SURFACE))
+                        .border_color(p.border_hairline)
+                        .rounded(px(6.0))
+                        .bg(p.chrome)
                         .overflow_hidden()
-                        .children(recent.into_iter().enumerate().map(|(i, p)| {
-                            let exists = p.is_dir();
-                            let name = p
+                        .children(recent.into_iter().enumerate().map(|(i, path)| {
+                            let exists = path.is_dir();
+                            let name = path
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| p.display().to_string());
-                            let path_str = p.display().to_string();
-                            let open_path = p.clone();
-                            let remove_path = p.clone();
+                                .unwrap_or_else(|| path.display().to_string());
+                            let path_str = path.display().to_string();
+                            let open_path = path.clone();
+                            let remove_path = path.clone();
                             let recent_group = SharedString::from(format!("recent-row-{i}"));
                             div()
                                 .id(SharedString::from(format!("recent-{i}")))
                                 .group(recent_group.clone())
                                 .flex()
                                 .items_center()
-                                .h(px(30.0))
+                                .h(px(32.0))
                                 .px_2()
                                 .gap_2()
                                 .cursor_pointer()
-                                .when(i > 0, |s| s.border_t_1().border_color(c(BORDER)))
-                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .when(i > 0, |s| s.border_t_1().border_color(p.border_hairline))
+                                .hover(move |s| s.bg(p.control_hover))
                                 .child(
                                     Icon::new(if exists {
                                         IconName::Folder
@@ -222,21 +222,21 @@ fn render_empty_or_uninitialized(
                                     })
                                     .with_size(Size::XSmall)
                                     .flex_shrink_0()
-                                    .text_color(c(if exists { TEXT_MUTED } else { WARNING })),
+                                    .text_color(if exists { p.text_muted } else { p.warning }),
                                 )
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(c(if exists { TEXT_PRIMARY } else { WARNING }))
+                                        .text_size(px(13.0))
+                                        .text_color(if exists { p.text_primary } else { p.warning })
                                         .child(name),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
-                                        .text_color(c(TEXT_MUTED))
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
                                         .truncate()
                                         .child(path_str),
                                 )
@@ -246,9 +246,9 @@ fn render_empty_or_uninitialized(
                                             .flex_shrink_0()
                                             .px(px(4.0))
                                             .rounded(px(2.0))
-                                            .bg(c(BG_ELEVATED))
-                                            .text_xs()
-                                            .text_color(c(WARNING))
+                                            .bg(p.warning_subtle)
+                                            .text_size(px(11.0))
+                                            .text_color(p.warning)
                                             .child("missing"),
                                     )
                                 })
@@ -263,11 +263,11 @@ fn render_empty_or_uninitialized(
                                         .h(px(20.0))
                                         .rounded(px(3.0))
                                         .cursor_pointer()
-                                        .text_color(c(TEXT_MUTED))
+                                        .text_color(p.text_muted)
                                         .opacity(0.0)
                                         .group_hover(recent_group, |s| s.opacity(1.0))
-                                        .hover(|s| {
-                                            s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY))
+                                        .hover(move |s| {
+                                            s.bg(p.control_hover).text_color(p.text_primary)
                                         })
                                         .tooltip(text_tooltip("Remove from recent"))
                                         .child("×")
@@ -313,7 +313,7 @@ fn render_no_items_state(browse_mode: bool, cx: &mut Context<TaggyApp>) -> impl 
         })
 }
 
-fn render_parent_list_row(cx: &mut Context<TaggyApp>) -> impl IntoElement {
+fn render_parent_list_row(p: ThemePalette, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     div()
         .id("row-parent")
         .flex()
@@ -325,14 +325,14 @@ fn render_parent_list_row(cx: &mut Context<TaggyApp>) -> impl IntoElement {
         .border_l_2()
         .border_color(rgba(0x00000000))
         .cursor_pointer()
-        .hover(|s| s.bg(c(BG_HOVER)))
+        .hover(move |s| s.bg(p.control_hover))
         .child(
             Icon::new(IconName::FolderOpen)
                 .with_size(Size::XSmall)
                 .flex_shrink_0()
-                .text_color(c(TEXT_MUTED)),
+                .text_color(p.text_muted),
         )
-        .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(".."))
+        .child(div().text_size(px(13.0)).text_color(p.text_secondary).child(".."))
         .on_click(cx.listener(|this, _, _, cx| {
             this.go_parent_dir(cx);
         }))
@@ -341,6 +341,7 @@ fn render_parent_list_row(cx: &mut Context<TaggyApp>) -> impl IntoElement {
 fn render_list_header(
     sort_order: SortOrder,
     cols: ListColumns,
+    p: ThemePalette,
     cx: &mut Context<TaggyApp>,
 ) -> impl IntoElement {
     let name_ind = match sort_order {
@@ -370,12 +371,12 @@ fn render_list_header(
         .w_full()
         .h(px(LIST_HEADER_H))
         .pl(px(10.0))
-        .pr(px(14.0))
+        .pr(px(10.0))
         .gap_2()
         .border_b_1()
-        .border_color(c(BORDER))
-        .bg(c(BG_SURFACE))
-        .text_size(px(11.0))
+        .border_color(p.border_hairline)
+        .bg(p.chrome)
+        .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .child(
             div()
@@ -383,12 +384,12 @@ fn render_list_header(
                 .flex_1()
                 .min_w(px(100.0))
                 .cursor_pointer()
-                .text_color(c(if name_active {
-                    TEXT_SECONDARY
+                .text_color(if name_active {
+                    p.text_secondary
                 } else {
-                    TEXT_SUBTLE
-                }))
-                .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                    p.text_muted
+                })
+                .hover(move |s| s.text_color(p.text_primary))
                 .child(format!("Name{name_ind}"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let next = match this.sort_order {
@@ -403,7 +404,7 @@ fn render_list_header(
                 div()
                     .w(px(cols.tags_width))
                     .flex_shrink_0()
-                    .text_color(c(TEXT_SUBTLE))
+                    .text_color(p.text_muted)
                     .child("Tags"),
             )
         })
@@ -416,12 +417,12 @@ fn render_list_header(
                     .flex()
                     .justify_end()
                     .cursor_pointer()
-                    .text_color(c(if size_active {
-                        TEXT_SECONDARY
+                    .text_color(if size_active {
+                        p.text_secondary
                     } else {
-                        TEXT_SUBTLE
-                    }))
-                    .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                        p.text_muted
+                    })
+                    .hover(move |s| s.text_color(p.text_primary))
                     .child(format!("Size{size_ind}"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next = if this.sort_order == SortOrder::SizeDesc {
@@ -442,12 +443,12 @@ fn render_list_header(
                     .flex()
                     .justify_end()
                     .cursor_pointer()
-                    .text_color(c(if date_active {
-                        TEXT_SECONDARY
+                    .text_color(if date_active {
+                        p.text_secondary
                     } else {
-                        TEXT_SUBTLE
-                    }))
-                    .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                        p.text_muted
+                    })
+                    .hover(move |s| s.text_color(p.text_primary))
                     .child(format!("Modified{date_ind}"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next = if this.sort_order == SortOrder::ModifiedDesc {
@@ -462,6 +463,7 @@ fn render_list_header(
 }
 
 fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+    let p = palette(cx);
     let browse_mode = app.is_browse_mode(cx);
     let show_parent = app.active_dir.is_some() && browse_mode;
     let is_empty = app.items.is_empty();
@@ -478,10 +480,10 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
         .flex_1()
         .min_w_0()
         .h_full()
-        .bg(c(BG_BASE))
-        .child(render_list_header(sort_order, cols, cx))
+        .bg(p.canvas)
+        .child(render_list_header(sort_order, cols, p, cx))
         .when(is_empty, |el| {
-            el.when(show_parent, |e| e.child(render_parent_list_row(cx)))
+            el.when(show_parent, |e| e.child(render_parent_list_row(p, cx)))
                 .child(render_no_items_state(browse_mode, cx))
         })
         .when(!is_empty, |el| {
@@ -508,7 +510,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
 
                             for raw_idx in range {
                                 if show_parent && raw_idx == 0 {
-                                    rows.push(render_parent_list_row(cx).into_any_element());
+                                    rows.push(render_parent_list_row(p, cx).into_any_element());
                                     continue;
                                 }
 
@@ -524,7 +526,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                 let kind = item.kind;
                                 let eid_opt = item.entry_id;
 
-                                let (icon, icon_color) = entry_icon(&rel, kind, is_missing);
+                                let (icon, icon_color) = entry_icon(&rel, kind, is_missing, p);
 
                                 let drag_items = if is_selected && !this.selected_keys.is_empty() {
                                     this.selected_or_focused_targets()
@@ -605,21 +607,23 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                     .w_full()
                                     .h(px(ROW_H))
                                     .pl_2()
-                                    .pr(px(14.0))
+                                    .pr(px(10.0))
                                     .gap_2()
                                     .border_l_2()
                                     .border_color(if is_focused {
-                                        c(ACCENT)
+                                        p.accent
                                     } else {
                                         rgba(0x00000000).into()
                                     })
                                     .cursor_pointer()
-                                    .bg(if is_selected {
-                                        c(BG_SELECTED)
-                                    } else {
-                                        c(BG_BASE)
+                                    .bg(if is_selected { p.selected } else { p.canvas })
+                                    .hover(move |s| {
+                                        if is_selected {
+                                            s
+                                        } else {
+                                            s.bg(p.control_hover)
+                                        }
                                     })
-                                    .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -673,18 +677,18 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                     .child(
                                         icon.with_size(Size::XSmall)
                                             .flex_shrink_0()
-                                            .text_color(c(icon_color)),
+                                            .text_color(icon_color),
                                     )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w(px(100.0))
-                                            .text_xs()
-                                            .text_color(c(if is_missing {
-                                                WARNING
+                                            .text_size(px(13.0))
+                                            .text_color(if is_missing {
+                                                p.warning
                                             } else {
-                                                TEXT_PRIMARY
-                                            }))
+                                                p.text_primary
+                                            })
                                             .truncate()
                                             .child(display_name),
                                     )
@@ -760,16 +764,16 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                                             ),
                                                                         ))
                                                                         .flex_shrink_0()
-                                                                        .h(px(16.0))
-                                                                        .px(px(4.0))
+                                                                        .h(px(18.0))
+                                                                        .px(px(5.0))
                                                                         .flex()
                                                                         .items_center()
-                                                                        .rounded(px(3.0))
-                                                                        .bg(c(BG_ELEVATED))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(p.control)
                                                                         .border_1()
-                                                                        .border_color(c(BORDER))
-                                                                        .text_xs()
-                                                                        .text_color(c(TEXT_MUTED))
+                                                                        .border_color(p.border_hairline)
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(p.text_muted)
                                                                         .tooltip(text_tooltip(tip))
                                                                         .child(format!(
                                                                             "+{overflow_count}"
@@ -788,12 +792,12 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                 .flex()
                                                 .justify_end()
                                                 .font_family(mono_for_rows.clone())
-                                                .text_xs()
-                                                .text_color(c(if is_missing {
-                                                    WARNING
+                                                .text_size(px(11.5))
+                                                .text_color(if is_missing {
+                                                    p.warning
                                                 } else {
-                                                    TEXT_MUTED
-                                                }))
+                                                    p.text_muted
+                                                })
                                                 .child(size_text),
                                         )
                                     })
@@ -805,8 +809,8 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                 .flex()
                                                 .justify_end()
                                                 .font_family(mono_for_rows.clone())
-                                                .text_xs()
-                                                .text_color(c(TEXT_MUTED))
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_muted)
                                                 .child(mtime_text),
                                         )
                                     });
@@ -827,6 +831,7 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
 /// Virtualized thumbnail grid powered by `uniform_list` chunked into rows of `grid_cols`.
 /// Only visible cards are rendered and only visible images trigger thumbnail generation.
 fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+    let p = palette(cx);
     let cols = app.grid_cols.max(1);
     let thumb_h = (app.grid_cell_w * 0.68).round().max(80.0);
     let card_h = thumb_h + GRID_FOOTER_H;
@@ -848,9 +853,9 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
         .flex_1()
         .min_w_0()
         .h_full()
-        .bg(c(BG_BASE))
+        .bg(p.canvas)
         .when(is_empty, |el| {
-            el.when(show_parent, |e| e.child(render_parent_list_row(cx)))
+            el.when(show_parent, |e| e.child(render_parent_list_row(p, cx)))
                 .child(render_no_items_state(browse_mode, cx))
         })
         .when(!is_empty, |el| {
@@ -864,7 +869,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                         div()
                             .size_full()
                             .pl(px(GRID_GAP))
-                            .pr(px(GRID_GAP + 6.0))
+                            .pr(px(GRID_GAP))
                             .pt(px(GRID_GAP))
                             .child(
                                 uniform_list(
@@ -899,12 +904,12 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                             .min_w_0()
                                             .h(px(card_h))
                                             .rounded(px(4.0))
-                                            .bg(c(BG_SURFACE))
+                                            .bg(p.chrome)
                                             .border_1()
-                                            .border_color(c(BORDER))
+                                            .border_color(p.border_hairline)
                                             .overflow_hidden()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(c(BG_HOVER)))
+                                            .hover(move |s| s.bg(p.control_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.go_parent_dir(cx);
                                             }))
@@ -912,14 +917,14 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                 div()
                                                     .w_full()
                                                     .h(px(thumb_h))
-                                                    .bg(c(BG_BASE))
+                                                    .bg(p.canvas)
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .child(
                                                         Icon::new(IconName::FolderOpen)
                                                             .with_size(Size::Large)
-                                                            .text_color(c(TEXT_MUTED)),
+                                                            .text_color(p.text_muted),
                                                     ),
                                             )
                                             .child(
@@ -928,8 +933,8 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                     .items_center()
                                                     .flex_1()
                                                     .px(px(6.0))
-                                                    .text_xs()
-                                                    .text_color(c(TEXT_SECONDARY))
+                                                    .text_size(px(12.5))
+                                                    .text_color(p.text_secondary)
                                                     .child(".."),
                                             )
                                             .into_any_element(),
@@ -969,7 +974,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                     PreviewKind::classify(&rel, item.kind == EntryKind::Dir);
                                 let is_video = preview_kind == PreviewKind::Video;
                                 let is_audio = preview_kind == PreviewKind::Audio;
-                                let (icon, icon_color) = entry_icon(&rel, item.kind, is_missing);
+                                let (icon, icon_color) = entry_icon(&rel, item.kind, is_missing, p);
 
                                 let ordered_tags = this.tags_in_library_order(&item.explicit_tags);
                                 let dot_items: Vec<_> = ordered_tags
@@ -982,11 +987,12 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                             .get(&tid)
                                             .cloned()
                                             .unwrap_or_default();
-                                        let col = this
-                                            .tag_colors
-                                            .get(&tid)
-                                            .copied()
-                                            .unwrap_or_else(|| tag_color_for(None, ti));
+                                        let col = p.tag_display_color(
+                                            this.tag_colors
+                                                .get(&tid)
+                                                .copied()
+                                                .unwrap_or_else(|| tag_color_for(None, ti)),
+                                        );
                                         (tid, label, col)
                                     })
                                     .collect();
@@ -1031,12 +1037,22 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                         .min_w_0()
                                         .h(px(card_h))
                                         .rounded(px(4.0))
-                                        .bg(c(if is_selected { BG_SELECTED } else { BG_SURFACE }))
+                                        .bg(if is_selected { p.selected } else { p.chrome })
                                         .border_1()
-                                        .border_color(c(if is_focused { ACCENT } else { BORDER }))
+                                        .border_color(if is_focused {
+                                            p.accent
+                                        } else {
+                                            p.border_hairline
+                                        })
                                         .overflow_hidden()
                                         .cursor_pointer()
-                                        .hover(|s| if is_selected { s } else { s.bg(c(BG_HOVER)) })
+                                        .hover(move |s| {
+                                            if is_selected {
+                                                s
+                                            } else {
+                                                s.bg(p.control_hover)
+                                            }
+                                        })
                                         .on_mouse_down(
                                             MouseButton::Right,
                                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1099,14 +1115,14 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                 .relative()
                                                 .w_full()
                                                 .h(px(thumb_h))
-                                                .bg(c(if is_pending { BG_SURFACE } else { BG_BASE }))
+                                                .bg(if is_pending { p.chrome } else { p.canvas })
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .overflow_hidden()
-                                                .when_some(thumb, |el, p| {
+                                                .when_some(thumb, |el, path| {
                                                     el.child(
-                                                        img(p).size_full().object_fit(
+                                                        img(path).size_full().object_fit(
                                                             if grid_cover {
                                                                 ObjectFit::Cover
                                                             } else {
@@ -1125,11 +1141,11 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                 .px(px(4.0))
                                                                 .py(px(1.0))
                                                                 .rounded(px(2.0))
-                                                                .bg(rgba(OVERLAY_BADGE))
+                                                                .bg(p.overlay_badge)
                                                                 .font_family(mono_font.clone())
                                                                 .text_size(px(10.0))
                                                                 .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(c(TEXT_SECONDARY))
+                                                                .text_color(gpui_kit::rgb(0xe6e9ef))
                                                                 .child(ext),
                                                         )
                                                     })
@@ -1143,14 +1159,14 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                             .w(px(18.0))
                                                             .h(px(18.0))
                                                             .rounded(px(9.0))
-                                                            .bg(rgba(OVERLAY_BADGE))
+                                                            .bg(p.overlay_badge)
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
                                                             .child(
                                                                 Icon::new(IconName::Play)
                                                                     .with_size(Size::XSmall)
-                                                                    .text_color(c(TEXT_PRIMARY)),
+                                                                    .text_color(gpui_kit::rgb(0xffffff)),
                                                             ),
                                                     )
                                                 })
@@ -1165,12 +1181,12 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                 Spinner::new()
                                                                     .icon(IconName::LoaderCircle)
                                                                     .with_size(Size::Medium)
-                                                                    .color(c(TEXT_MUTED)),
+                                                                    .color(p.text_muted),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
-                                                                    .text_color(c(TEXT_MUTED))
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(p.text_muted)
                                                                     .child("Loading…"),
                                                             ),
                                                     )
@@ -1185,12 +1201,12 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                             .child(
                                                                 icon.clone()
                                                                     .with_size(Size::Medium)
-                                                                    .text_color(c(TEXT_MUTED)),
+                                                                    .text_color(p.text_muted),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
-                                                                    .text_color(c(TEXT_MUTED))
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(p.text_muted)
                                                                     .child("No preview"),
                                                             ),
                                                     )
@@ -1205,11 +1221,11 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                 .items_center()
                                                                 .gap_1()
                                                                 .child(if is_audio && !is_missing {
-                                                                    mini_waveform_glyph()
+                                                                    mini_waveform_glyph(p)
                                                                         .into_any_element()
                                                                 } else {
                                                                     icon.with_size(Size::Large)
-                                                                        .text_color(c(icon_color))
+                                                                        .text_color(icon_color)
                                                                         .into_any_element()
                                                                 })
                                                                 .when_some(ext_badge, |box_el, ext| {
@@ -1218,7 +1234,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                             .px(px(5.0))
                                                                             .py(px(1.0))
                                                                             .rounded(px(2.0))
-                                                                            .bg(c(BG_ELEVATED))
+                                                                            .bg(p.control)
                                                                             .font_family(
                                                                                 mono_font.clone(),
                                                                             )
@@ -1226,13 +1242,13 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                             .font_weight(
                                                                                 FontWeight::MEDIUM,
                                                                             )
-                                                                            .text_color(c(
+                                                                            .text_color(
                                                                                 if is_missing {
-                                                                                    WARNING
+                                                                                    p.warning
                                                                                 } else {
-                                                                                    TEXT_MUTED
+                                                                                    p.text_muted
                                                                                 },
-                                                                            ))
+                                                                            )
                                                                             .child(ext),
                                                                     )
                                                                 }),
@@ -1251,12 +1267,12 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .text_xs()
-                                                        .text_color(c(if is_missing {
-                                                            WARNING
+                                                        .text_size(px(12.5))
+                                                        .text_color(if is_missing {
+                                                            p.warning
                                                         } else {
-                                                            TEXT_PRIMARY
-                                                        }))
+                                                            p.text_primary
+                                                        })
                                                         .truncate()
                                                         .child(display_label),
                                                 )
@@ -1287,10 +1303,8 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                             .h(px(14.0))
                                                                             .rounded(px(2.0))
                                                                             .cursor_pointer()
-                                                                            .hover(|s| {
-                                                                                s.bg(c(
-                                                                                    BG_ELEVATED_HOVER,
-                                                                                ))
+                                                                            .hover(move |s| {
+                                                                                s.bg(p.control_hover)
                                                                             })
                                                                             .tooltip(text_tooltip(
                                                                                 tip,
@@ -1334,10 +1348,10 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                                     ),
                                                                                 ))
                                                                                 .ml(px(1.0))
-                                                                                .text_xs()
-                                                                                .text_color(c(
-                                                                                    TEXT_MUTED,
-                                                                                ))
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(
+                                                                                    p.text_muted,
+                                                                                )
                                                                                 .tooltip(
                                                                                     text_tooltip(
                                                                                         tip,
@@ -1378,7 +1392,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
         })
 }
 
-fn mini_waveform_glyph() -> impl IntoElement {
+fn mini_waveform_glyph(p: ThemePalette) -> impl IntoElement {
     const HEIGHTS: [f32; 7] = [8.0, 16.0, 26.0, 20.0, 28.0, 14.0, 10.0];
     div()
         .flex()
@@ -1388,7 +1402,7 @@ fn mini_waveform_glyph() -> impl IntoElement {
         .children(
             HEIGHTS
                 .into_iter()
-                .map(|h| div().w(px(3.0)).h(px(h)).rounded(px(1.5)).bg(c(TEXT_MUTED))),
+                .map(move |h| div().w(px(3.0)).h(px(h)).rounded(px(1.5)).bg(p.text_muted)),
         )
 }
 
@@ -1396,6 +1410,7 @@ fn action_btn(
     id: &'static str,
     label: &'static str,
     primary: bool,
+    p: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -1404,37 +1419,39 @@ fn action_btn(
         .h(px(26.0))
         .flex()
         .items_center()
-        .rounded(px(3.0))
+        .rounded(px(4.0))
         .cursor_pointer()
-        .text_xs()
-        .bg(c(if primary { ACCENT_SUBTLE } else { BG_ELEVATED }))
+        .text_size(px(12.5))
+        .bg(if primary { p.accent_subtle } else { p.control })
         .border_1()
-        .border_color(c(if primary { ACCENT } else { BORDER }))
-        .text_color(c(if primary { ACCENT } else { TEXT_PRIMARY }))
-        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+        .border_color(if primary { p.accent } else { p.border_control })
+        .text_color(if primary { p.accent } else { p.text_primary })
+        .hover(move |s| s.bg(p.control_hover))
         .child(label)
         .on_click(on_click)
 }
 
 const IMAGE_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>"#;
+const WAVEFORM_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>"#;
+const FILE_CODE_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m10 13-2 2 2 2"/><path d="m14 17 2-2-2-2"/></svg>"#;
 
-fn entry_icon(rel: &str, kind: EntryKind, is_missing: bool) -> (Icon, u32) {
+fn entry_icon(rel: &str, kind: EntryKind, is_missing: bool, p: ThemePalette) -> (Icon, gpui_kit::Hsla) {
     if is_missing {
-        return (Icon::new(IconName::TriangleAlert), WARNING);
+        return (Icon::new(IconName::TriangleAlert), p.warning);
     }
     match PreviewKind::classify(rel, kind == EntryKind::Dir) {
-        PreviewKind::Dir => (Icon::new(IconName::Folder), ACCENT),
-        PreviewKind::Image => (Icon::default().data(IMAGE_ICON_SVG), TEXT_MUTED),
-        PreviewKind::Video => (Icon::new(IconName::Play), TEXT_MUTED),
-        PreviewKind::Audio => (Icon::new(IconName::Mic), TEXT_MUTED),
+        PreviewKind::Dir => (Icon::new(IconName::Folder), p.accent),
+        PreviewKind::Image => (Icon::default().data(IMAGE_ICON_SVG), p.text_muted),
+        PreviewKind::Video => (Icon::new(IconName::Play), p.text_muted),
+        PreviewKind::Audio => (Icon::default().data(WAVEFORM_ICON_SVG), p.text_muted),
         PreviewKind::Text => {
             if is_code_like(rel) {
-                (Icon::new(IconName::SquareTerminal), TEXT_MUTED)
+                (Icon::default().data(FILE_CODE_ICON_SVG), p.text_muted)
             } else {
-                (Icon::new(IconName::FileText), TEXT_MUTED)
+                (Icon::new(IconName::FileText), p.text_muted)
             }
         }
-        PreviewKind::Other => (Icon::new(IconName::File), TEXT_MUTED),
+        PreviewKind::Other => (Icon::new(IconName::File), p.text_muted),
     }
 }
 

@@ -120,6 +120,15 @@ fn default_grid_cell_w() -> f32 {
     crate::theme::GRID_CELL_W
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiPrefs {
     #[serde(default)]
@@ -150,6 +159,8 @@ pub struct UiPrefs {
     pub grid_cell_w: f32,
     #[serde(default)]
     pub grid_cover: bool,
+    #[serde(default)]
+    pub theme: ThemePreference,
 }
 
 impl Default for UiPrefs {
@@ -169,6 +180,7 @@ impl Default for UiPrefs {
             auto_audition: false,
             grid_cell_w: default_grid_cell_w(),
             grid_cover: false,
+            theme: ThemePreference::default(),
         }
     }
 }
@@ -239,6 +251,7 @@ mod ui_prefs_tests {
             auto_audition: true,
             grid_cell_w: 208.0,
             grid_cover: true,
+            theme: ThemePreference::Light,
         };
 
         let encoded = toml::to_string_pretty(&prefs).unwrap();
@@ -259,6 +272,7 @@ mod ui_prefs_tests {
         assert_eq!(decoded.sort_order, "name");
         assert!(!decoded.auto_audition);
         assert!(!decoded.grid_cover);
+        assert_eq!(decoded.theme, ThemePreference::System);
         assert_eq!(decoded.window_x, None);
     }
 

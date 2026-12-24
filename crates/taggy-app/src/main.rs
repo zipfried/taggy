@@ -12,8 +12,6 @@ mod tests;
 mod theme;
 mod views;
 
-use gpui_kit::component::scroll::ScrollbarMode;
-use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
     AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
     ParentElement, Render, Styled, TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions,
@@ -64,6 +62,7 @@ impl Render for TaggyApp {
             .clamp(2, 10);
         let overlay = views::overlays::render_overlay(self, cx);
         let context_menu = views::overlays::render_context_menu(self, window.viewport_size(), cx);
+        let p = theme::palette(cx);
 
         div()
             .id("root")
@@ -172,8 +171,8 @@ impl Render for TaggyApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::c(theme::BG_BASE))
-            .text_color(theme::c(theme::TEXT_PRIMARY))
+            .bg(p.canvas)
+            .text_color(p.text_primary)
             .child(views::topbar::render_topbar(self, cx))
             .child(
                 div()
@@ -326,11 +325,9 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
-            theme::apply_gpui_theme(cx);
-            actions::bind_keys(cx);
             let prefs = app_config::UiPrefs::load();
+            theme::apply_theme_preference(prefs.theme, None, cx);
+            actions::bind_keys(cx);
             let w = prefs.window_w.unwrap_or(1200.0).clamp(640.0, 4096.0);
             let h = prefs.window_h.unwrap_or(760.0).clamp(420.0, 2160.0);
             let x = prefs.window_x.unwrap_or(120.0).clamp(-200.0, 4096.0);
@@ -349,6 +346,7 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
+                theme::apply_theme_preference(prefs.theme, Some(window), cx);
                 let p = initial_path.clone();
                 cx.new(|cx| TaggyApp::new(p, window, cx))
             })

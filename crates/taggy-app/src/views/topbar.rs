@@ -11,9 +11,7 @@ use taggy_core::{EntryKind, EntryStatus, SortOrder, Term};
 use crate::model::{ModalKind, ViewMode};
 use crate::state::TaggyApp;
 use crate::theme::{
-    ACCENT, ACCENT_SUBTLE, BG_BASE, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER,
-    BG_INFO_SUBTLE, BG_SELECTED, BG_SURFACE, BORDER, BORDER_STRONG, DANGER, GRID_CELL_MAX_W,
-    GRID_CELL_MIN_W, GRID_ZOOM_STEP, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TOPBAR_H, c,
+    GRID_CELL_MAX_W, GRID_CELL_MIN_W, GRID_ZOOM_STEP, TOPBAR_H, ThemePalette, palette,
 };
 use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
 
@@ -22,6 +20,7 @@ const SYNTAX_HINT: &str =
 const SUBFOLDERS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z"/><path d="M3 5a2 2 0 0 0 2 2h3"/><path d="M3 3v13a2 2 0 0 0 2 2h3"/></svg>"#;
 const FIT_CONTAIN_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="7" y="7" width="10" height="10" rx="1" fill="currentColor" fill-opacity="0.25"/></svg>"#;
 const FILL_COVER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2" fill="currentColor" fill-opacity="0.25"/><path d="M8 4v16M16 4v16" stroke-dasharray="2 2"/></svg>"#;
+const COMMAND_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></svg>"#;
 
 pub fn render_query_syntax_hint(app: &TaggyApp) -> impl IntoElement {
     QuerySyntaxHint {
@@ -36,6 +35,7 @@ struct QuerySyntaxHint {
 
 impl RenderOnce for QuerySyntaxHint {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = palette(cx);
         let state = self.input.read(cx);
         let focused = state.focus_handle(cx).is_focused(window);
         let val = state.value();
@@ -59,12 +59,12 @@ impl RenderOnce for QuerySyntaxHint {
             .px_3()
             .flex()
             .items_center()
-            .bg(c(BG_ELEVATED))
+            .bg(p.overlay)
             .border_b_1()
-            .border_color(c(BORDER_STRONG))
+            .border_color(p.border_control)
             .shadow_sm()
-            .text_xs()
-            .text_color(c(TEXT_MUTED))
+            .text_size(px(11.5))
+            .text_color(p.text_muted)
             .truncate()
             .child(SYNTAX_HINT)
             .into_any_element()
@@ -84,6 +84,7 @@ struct SearchBarFrame {
 
 impl RenderOnce for SearchBarFrame {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = palette(cx);
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         div()
             .id("search-bar")
@@ -94,16 +95,17 @@ impl RenderOnce for SearchBarFrame {
             .h(px(24.0))
             .px_2()
             .gap_1()
-            .rounded(px(3.0))
-            .bg(c(BG_ELEVATED))
+            .rounded(px(4.0))
+            .bg(p.control)
             .border_1()
-            .border_color(c(if focused { ACCENT } else { BORDER }))
+            .border_color(if focused { p.accent } else { p.border_hairline })
             .overflow_hidden()
             .children(self.children)
     }
 }
 
 pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+    let p = palette(cx);
     let ws_name = app.workspace_name();
     let has_ws = app.workspace.is_some();
     let view_mode = app.view_mode;
@@ -131,7 +133,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
     search_children.push(
         Icon::new(IconName::Search)
             .with_size(Size::XSmall)
-            .text_color(c(TEXT_MUTED))
+            .text_color(p.text_muted)
             .into_any_element(),
     );
 
@@ -156,9 +158,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .px(px(5.0))
                 .h(px(18.0))
                 .rounded(px(3.0))
-                .bg(c(BG_INFO_SUBTLE))
-                .text_xs()
-                .text_color(c(TEXT_SECONDARY))
+                .bg(p.info_subtle)
+                .text_size(px(11.5))
+                .text_color(p.text_secondary)
                 .children(segs.into_iter().enumerate().map(|(i, (seg, full))| {
                     let is_last = i == last_idx;
                     div()
@@ -168,14 +170,14 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         .child(
                             div()
                                 .id(SharedString::from(format!("bc-{i}")))
-                                .text_color(c(if is_last {
-                                    TEXT_PRIMARY
+                                .text_color(if is_last {
+                                    p.text_primary
                                 } else {
-                                    TEXT_SECONDARY
-                                }))
+                                    p.text_secondary
+                                })
                                 .when(!is_last, |el| {
                                     el.cursor_pointer()
-                                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                                        .hover(move |s| s.text_color(p.text_primary))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_active_dir(Some(full.clone()), cx);
                                         }))
@@ -183,7 +185,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 .child(seg),
                         )
                         .when(!is_last, |el| {
-                            el.child(div().text_color(c(TEXT_MUTED)).child("/"))
+                            el.child(div().text_color(p.text_muted).child("/"))
                         })
                 }))
                 .when(is_filtering, |bc| {
@@ -199,12 +201,16 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                             .rounded(px(2.0))
                             .cursor_pointer()
                             .bg(if dir_recursive {
-                                c(ACCENT_SUBTLE)
+                                p.accent_subtle
                             } else {
-                                c(BG_ELEVATED)
+                                p.control
                             })
-                            .text_color(c(if dir_recursive { ACCENT } else { TEXT_MUTED }))
-                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(ACCENT)))
+                            .text_color(if dir_recursive {
+                                p.accent
+                            } else {
+                                p.text_muted
+                            })
+                            .hover(move |s| s.bg(p.control_hover).text_color(p.accent))
                             .tooltip(text_tooltip(if dir_recursive {
                                 "Including subfolders (click for direct folder only)"
                             } else {
@@ -228,8 +234,8 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         .id("btn-bc-clear")
                         .px(px(2.0))
                         .cursor_pointer()
-                        .text_color(c(TEXT_MUTED))
-                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                        .text_color(p.text_muted)
+                        .hover(move |s| s.text_color(p.text_primary))
                         .tooltip(text_tooltip("Return to workspace root"))
                         .child("×")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -250,19 +256,16 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
             (true, true) => "-=",
         };
         let (bg, border, fg) = if chip.negated {
-            (BG_DANGER_SUBTLE, DANGER, DANGER)
+            (p.danger_subtle, p.danger, p.danger)
         } else if chip.direct_only {
-            (ACCENT_SUBTLE, ACCENT, ACCENT)
+            (p.accent_subtle, p.accent, p.accent)
         } else {
-            (BG_SELECTED, BORDER_STRONG, TEXT_PRIMARY)
+            (p.selected, p.border_control, p.text_primary)
         };
         let dot_color = if chip.negated {
-            c(DANGER)
+            p.danger
         } else {
-            app.tag_colors
-                .get(&tid)
-                .copied()
-                .unwrap_or_else(|| c(ACCENT))
+            p.tag_display_color(app.tag_colors.get(&tid).copied().unwrap_or(p.accent))
         };
         search_children.push(
             div()
@@ -274,19 +277,19 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .px(px(5.0))
                 .h(px(18.0))
                 .rounded(px(3.0))
-                .bg(c(bg))
+                .bg(bg)
                 .border_1()
-                .border_color(c(border))
-                .text_xs()
-                .text_color(c(fg))
+                .border_color(border)
+                .text_size(px(11.5))
+                .text_color(fg)
                 .cursor_pointer()
                 .tooltip(text_tooltip(
                     "Click to cycle: include / exact (=) / exclude (-) / exclude exact (-=)",
                 ))
                 .child(
                     div()
-                        .w(px(5.0))
-                        .h(px(5.0))
+                        .w(px(6.0))
+                        .h(px(6.0))
                         .rounded_full()
                         .flex_shrink_0()
                         .bg(dot_color),
@@ -299,8 +302,8 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     div()
                         .id(SharedString::from(format!("chip-x-{tid}")))
                         .px(px(1.0))
-                        .text_color(c(TEXT_MUTED))
-                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                        .text_color(p.text_muted)
+                        .hover(move |s| s.text_color(p.text_primary))
                         .tooltip(text_tooltip("Remove tag filter"))
                         .child("×")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -336,11 +339,11 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .px(px(5.0))
                 .h(px(18.0))
                 .rounded(px(3.0))
-                .bg(c(BG_INFO_SUBTLE))
+                .bg(p.info_subtle)
                 .border_1()
-                .border_color(c(BORDER_STRONG))
-                .text_xs()
-                .text_color(c(ACCENT))
+                .border_color(p.border_control)
+                .text_size(px(11.5))
+                .text_color(p.accent)
                 .cursor_pointer()
                 .tooltip(text_tooltip("Remove filter"))
                 .child(label)
@@ -351,8 +354,8 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     div()
                         .id(SharedString::from(format!("schip-x-{i}")))
                         .px(px(1.0))
-                        .text_color(c(TEXT_MUTED))
-                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                        .text_color(p.text_muted)
+                        .hover(move |s| s.text_color(p.text_primary))
                         .tooltip(text_tooltip("Remove filter"))
                         .child("×")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -374,7 +377,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     .cleanable(false)
                     .small()
                     .px(px(2.0))
-                    .text_xs(),
+                    .text_size(px(12.5)),
             )
             .into_any_element(),
     );
@@ -392,8 +395,8 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .rounded(px(3.0))
                 .cursor_pointer()
                 .text_xs()
-                .text_color(c(TEXT_MUTED))
-                .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
+                .text_color(p.text_muted)
+                .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                 .tooltip(text_tooltip("Clear all filters"))
                 .child("×")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -427,9 +430,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         .w_full()
         .px_2()
         .gap_2()
-        .bg(c(BG_SURFACE))
+        .bg(p.chrome)
         .border_b_1()
-        .border_color(c(BORDER))
+        .border_color(p.border_hairline)
         // Sidebar toggle
         .when(has_ws, |el| {
             el.child(
@@ -438,6 +441,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     IconName::PanelLeft,
                     sidebar_visible,
                     false,
+                    p,
                     cx.listener(|this, _, _, cx| {
                         this.toggle_sidebar(cx);
                     }),
@@ -457,11 +461,11 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .h(px(22.0))
                 .max_w(px(180.0))
                 .min_w_0()
-                .rounded(px(3.0))
+                .rounded(px(4.0))
                 .cursor_pointer()
-                .text_xs()
-                .text_color(c(if has_ws { TEXT_PRIMARY } else { TEXT_MUTED }))
-                .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                .text_size(px(12.5))
+                .text_color(if has_ws { p.text_primary } else { p.text_muted })
+                .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                 .tooltip(text_tooltip(if has_ws {
                     "Switch workspace"
                 } else {
@@ -498,9 +502,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 .p(px(2.0))
                                 .gap(px(1.0))
                                 .rounded(px(4.0))
-                                .bg(c(BG_BASE))
+                                .bg(p.canvas)
                                 .border_1()
-                                .border_color(c(BORDER))
+                                .border_color(p.border_hairline)
                                 .child(
                                     div()
                                         .id("btn-grid-zoom-out")
@@ -511,15 +515,15 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                         .h(px(18.0))
                                         .rounded(px(2.5))
                                         .text_xs()
-                                        .text_color(c(if can_zoom_out {
-                                            TEXT_SECONDARY
+                                        .text_color(if can_zoom_out {
+                                            p.text_secondary
                                         } else {
-                                            BORDER_STRONG
-                                        }))
+                                            p.border_control
+                                        })
                                         .when(can_zoom_out, |s| {
                                             s.cursor_pointer()
-                                                .hover(|h| {
-                                                    h.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY))
+                                                .hover(move |h| {
+                                                    h.bg(p.control_hover).text_color(p.text_primary)
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.zoom_grid(-GRID_ZOOM_STEP, cx);
@@ -541,15 +545,15 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                         .h(px(18.0))
                                         .rounded(px(2.5))
                                         .text_xs()
-                                        .text_color(c(if can_zoom_in {
-                                            TEXT_SECONDARY
+                                        .text_color(if can_zoom_in {
+                                            p.text_secondary
                                         } else {
-                                            BORDER_STRONG
-                                        }))
+                                            p.border_control
+                                        })
                                         .when(can_zoom_in, |s| {
                                             s.cursor_pointer()
-                                                .hover(|h| {
-                                                    h.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY))
+                                                .hover(move |h| {
+                                                    h.bg(p.control_hover).text_color(p.text_primary)
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.zoom_grid(GRID_ZOOM_STEP, cx);
@@ -571,21 +575,16 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 .justify_center()
                                 .w(px(24.0))
                                 .h(px(24.0))
-                                .rounded(px(3.0))
+                                .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(if grid_cover {
-                                    c(BG_ELEVATED)
+                                .bg(if grid_cover { p.control } else { p.chrome })
+                                .text_color(if grid_cover {
+                                    p.accent
                                 } else {
-                                    c(BG_SURFACE)
+                                    p.text_secondary
                                 })
-                                .text_color(c(if grid_cover { ACCENT } else { TEXT_SECONDARY }))
                                 .hover(move |s| {
-                                    s.bg(c(if grid_cover {
-                                        BG_ELEVATED_HOVER
-                                    } else {
-                                        BG_HOVER
-                                    }))
-                                    .text_color(c(TEXT_PRIMARY))
+                                    s.bg(p.control_hover).text_color(p.text_primary)
                                 })
                                 .tooltip(text_tooltip(if grid_cover {
                                     "Fit thumbnails (Contain)"
@@ -613,11 +612,11 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                             .items_center()
                             .px(px(6.0))
                             .h(px(24.0))
-                            .rounded(px(3.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(c(TEXT_SECONDARY))
-                            .hover(|s| s.bg(c(BG_HOVER)).text_color(c(TEXT_PRIMARY)))
+                            .text_size(px(11.5))
+                            .text_color(p.text_secondary)
+                            .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                             .tooltip(text_tooltip("Cycle sort order (A-Z / Z-A / Size / Date)"))
                             .child(sort_label)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -633,9 +632,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                             .p(px(2.0))
                             .gap(px(1.0))
                             .rounded(px(4.0))
-                            .bg(c(BG_BASE))
+                            .bg(p.canvas)
                             .border_1()
-                            .border_color(c(BORDER))
+                            .border_color(p.border_hairline)
                             .child(
                                 div()
                                     .id("btn-view-list")
@@ -646,20 +645,14 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                     .h(px(18.0))
                                     .rounded(px(2.5))
                                     .cursor_pointer()
-                                    .bg(c(if view_mode == ViewMode::List {
-                                        BG_ELEVATED
+                                    .bg(if view_mode == ViewMode::List {
+                                        p.control
                                     } else {
-                                        BG_BASE
-                                    }))
-                                    .hover(|s| {
-                                        s.bg(c(if view_mode == ViewMode::List {
-                                            BG_ELEVATED_HOVER
-                                        } else {
-                                            BG_HOVER
-                                        }))
+                                        p.canvas
                                     })
+                                    .hover(move |s| s.bg(p.control_hover))
                                     .tooltip(text_tooltip_with_kbd("List view", view_kbd.clone()))
-                                    .child(list_view_glyph(view_mode == ViewMode::List))
+                                    .child(list_view_glyph(view_mode == ViewMode::List, p))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_view_mode(ViewMode::List, cx);
                                     })),
@@ -674,34 +667,28 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                     .h(px(18.0))
                                     .rounded(px(2.5))
                                     .cursor_pointer()
-                                    .bg(c(if view_mode == ViewMode::Grid {
-                                        BG_ELEVATED
+                                    .bg(if view_mode == ViewMode::Grid {
+                                        p.control
                                     } else {
-                                        BG_BASE
-                                    }))
-                                    .text_color(c(if view_mode == ViewMode::Grid {
-                                        ACCENT
+                                        p.canvas
+                                    })
+                                    .text_color(if view_mode == ViewMode::Grid {
+                                        p.accent
                                     } else {
-                                        TEXT_MUTED
-                                    }))
-                                    .hover(|s| {
-                                        s.bg(c(if view_mode == ViewMode::Grid {
-                                            BG_ELEVATED_HOVER
-                                        } else {
-                                            BG_HOVER
-                                        }))
-                                        .text_color(c(
+                                        p.text_muted
+                                    })
+                                    .hover(move |s| {
+                                        s.bg(p.control_hover).text_color(
                                             if view_mode == ViewMode::Grid {
-                                                ACCENT
+                                                p.accent
                                             } else {
-                                                TEXT_PRIMARY
+                                                p.text_primary
                                             },
-                                        ))
+                                        )
                                     })
                                     .tooltip(text_tooltip_with_kbd("Grid view", view_kbd))
                                     .child(
-                                        Icon::new(IconName::LayoutDashboard)
-                                            .with_size(Size::XSmall),
+                                        Icon::new(IconName::LayoutDashboard).with_size(Size::XSmall),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_view_mode(ViewMode::Grid, cx);
@@ -711,14 +698,15 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     .child(
                         icon_btn(
                             "btn-preview",
-                            IconName::Eye,
+                            IconName::PanelRight,
                             preview_open,
                             false,
+                            p,
                             cx.listener(|this, _, _, cx| {
                                 this.toggle_preview_drawer(cx);
                             }),
                         )
-                        .tooltip(text_tooltip_with_kbd("Toggle preview drawer", "Space")),
+                        .tooltip(text_tooltip_with_kbd("Toggle inspector", "Space")),
                     )
                     .child(
                         icon_btn(
@@ -730,6 +718,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                             },
                             scanning,
                             scanning,
+                            p,
                             cx.listener(|this, _, _, cx| {
                                 this.reconcile_now(cx);
                             }),
@@ -742,11 +731,12 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     )
                 })
                 .child(
-                    icon_btn(
+                    icon_btn_el(
                         "btn-cmd",
-                        IconName::SquareTerminal,
+                        Icon::default().data(COMMAND_ICON_SVG),
                         false,
                         false,
+                        p,
                         cx.listener(|this, _, window, cx| {
                             this.open_modal(ModalKind::CommandPalette, "", window, cx);
                         }),
@@ -756,8 +746,8 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         )
 }
 
-fn list_view_glyph(active: bool) -> impl IntoElement {
-    let color = c(if active { ACCENT } else { TEXT_MUTED });
+fn list_view_glyph(active: bool, p: ThemePalette) -> impl IntoElement {
+    let color = if active { p.accent } else { p.text_muted };
     div()
         .flex()
         .flex_col()
@@ -780,6 +770,18 @@ fn icon_btn(
     icon: IconName,
     active: bool,
     busy: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    icon_btn_el(id, Icon::new(icon), active, busy, p, on_click)
+}
+
+fn icon_btn_el(
+    id: &'static str,
+    icon: Icon,
+    active: bool,
+    busy: bool,
+    p: ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
@@ -790,30 +792,26 @@ fn icon_btn(
         .justify_center()
         .w(px(24.0))
         .h(px(24.0))
-        .rounded(px(3.0))
+        .rounded(px(4.0))
         .cursor_pointer()
-        .bg(if active {
-            c(BG_ELEVATED)
+        .bg(if active { p.control } else { p.chrome })
+        .text_color(if active || busy {
+            p.accent
         } else {
-            c(BG_SURFACE)
+            p.text_secondary
         })
-        .text_color(c(if active || busy {
-            ACCENT
-        } else {
-            TEXT_SECONDARY
-        }))
         .hover(move |s| {
-            s.bg(c(if active { BG_ELEVATED_HOVER } else { BG_HOVER }))
-                .text_color(c(if busy { ACCENT } else { TEXT_PRIMARY }))
+            s.bg(p.control_hover)
+                .text_color(if busy { p.accent } else { p.text_primary })
         })
         .child(if busy {
             Spinner::new()
-                .icon(icon)
+                .icon(IconName::LoaderCircle)
                 .with_size(Size::XSmall)
-                .color(c(ACCENT))
+                .color(p.accent)
                 .into_any_element()
         } else {
-            Icon::new(icon).with_size(Size::XSmall).into_any_element()
+            icon.with_size(Size::XSmall).into_any_element()
         })
         .on_click(on_click)
 }

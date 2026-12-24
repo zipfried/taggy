@@ -7,21 +7,19 @@ use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
     ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
-    img, prelude::FluentBuilder, px, rgba,
+    img, prelude::FluentBuilder, px, rgb,
 };
 use taggy_core::{EntryKind, EntryStatus};
 
 use crate::model::{FlashSeverity, ModalKind, format_bytes, format_mtime_local};
 use crate::preview::{PreviewData, PreviewKind, format_duration};
 use crate::state::{ResizeSide, TaggyApp};
-use crate::theme::{
-    ACCENT, ACCENT_SUBTLE, BG_BASE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_SURFACE, BORDER, DANGER,
-    OVERLAY_BADGE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, c, tag_color_for,
-};
+use crate::theme::{ThemePalette, palette, tag_color_for};
 
 use super::components::{empty_state, tag_pill, text_tooltip};
 
 pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
+    let p = palette(cx);
     let entry = app.focused_item().cloned();
     let auto_audition = app.preview.auto_audition;
     let preview_data = app.preview.data.clone();
@@ -60,9 +58,9 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
         .flex_shrink_0()
         .w(drawer_width)
         .h_full()
-        .bg(c(BG_SURFACE))
+        .bg(p.chrome)
         .border_l_1()
-        .border_color(c(BORDER))
+        .border_color(p.border_hairline)
         .overflow_hidden()
         .child(
             div()
@@ -73,8 +71,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                 .left_0()
                 .w(px(4.0))
                 .cursor_col_resize()
-                .when(is_resizing, |s| s.bg(c(ACCENT)))
-                .hover(|s| s.bg(c(ACCENT)))
+                .when(is_resizing, |s| s.bg(p.accent))
+                .hover(move |s| s.bg(p.accent))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -96,18 +94,18 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                     .py_2()
                     .gap_2()
                     .border_b_1()
-                    .border_color(c(BORDER))
+                    .border_color(p.border_hairline)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
+                            .text_size(px(14.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(TEXT_SECONDARY))
+                            .text_color(p.text_secondary)
                             .truncate()
                             .child("Preview"),
                     )
-                    .child(render_close_button(cx)),
+                    .child(render_close_button(p, cx)),
             )
             .child(
                 div()
@@ -169,7 +167,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                 .py_2()
                 .gap_1()
                 .border_b_1()
-                .border_color(c(BORDER))
+                .border_color(p.border_hairline)
                 .child(
                     div()
                         .flex()
@@ -179,13 +177,13 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_sm()
+                                .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(if is_missing { WARNING } else { TEXT_PRIMARY }))
+                                .text_color(if is_missing { p.warning } else { p.text_primary })
                                 .truncate()
                                 .child(name),
                         )
-                        .child(render_close_button(cx)),
+                        .child(render_close_button(p, cx)),
                 )
                 .child(
                     div()
@@ -193,8 +191,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .text_xs()
-                        .text_color(c(TEXT_MUTED))
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
                         .child(div().flex_1().min_w_0().truncate().child(type_label))
                         .child(div().flex_shrink_0().child(size_label)),
                 ),
@@ -213,7 +211,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                         .flex()
                         .flex_col()
                         .p_2()
-                        .pr(px(14.0))
+                        .pr(px(10.0))
                         .gap_2()
                         .overflow_y_scroll()
                         .track_scroll(&app.preview_scroll)
@@ -222,10 +220,10 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                 div()
                                     .w_full()
                                     .h(px(120.0))
-                                    .rounded(px(3.0))
-                                    .bg(c(BG_BASE))
+                                    .rounded(px(4.0))
+                                    .bg(p.canvas)
                                     .border_1()
-                                    .border_color(c(BORDER))
+                                    .border_color(p.border_hairline)
                                     .flex()
                                     .flex_col()
                                     .items_center()
@@ -235,12 +233,12 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                         Spinner::new()
                                             .icon(IconName::LoaderCircle)
                                             .with_size(Size::Medium)
-                                            .color(c(TEXT_MUTED)),
+                                            .color(p.text_muted),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(c(TEXT_MUTED))
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
                                             .child("Loading preview…"),
                                     ),
                             )
@@ -254,13 +252,13 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .id("btn-image-open")
                                             .w_full()
                                             .max_h(px(260.0))
-                                            .rounded(px(3.0))
-                                            .bg(c(BG_BASE))
+                                            .rounded(px(4.0))
+                                            .bg(p.canvas)
                                             .border_1()
-                                            .border_color(c(BORDER))
+                                            .border_color(p.border_hairline)
                                             .overflow_hidden()
                                             .cursor_pointer()
-                                            .hover(|s| s.border_color(c(ACCENT)))
+                                            .hover(move |s| s.border_color(p.accent))
                                             .tooltip(text_tooltip("Open in default app"))
                                             .flex()
                                             .items_center()
@@ -286,8 +284,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                         |el, (w, h)| {
                                             el.child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(c(TEXT_MUTED))
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_muted)
                                                     .child(format!("{w}×{h}")),
                                             )
                                         },
@@ -315,20 +313,20 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .relative()
                                             .w_full()
                                             .h(px(160.0))
-                                            .rounded(px(3.0))
-                                            .bg(c(BG_BASE))
+                                            .rounded(px(4.0))
+                                            .bg(p.canvas)
                                             .border_1()
-                                            .border_color(c(BORDER))
+                                            .border_color(p.border_hairline)
                                             .overflow_hidden()
                                             .cursor_pointer()
-                                            .hover(|s| s.border_color(c(ACCENT)))
+                                            .hover(move |s| s.border_color(p.accent))
                                             .tooltip(text_tooltip("Open in default app"))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .when_some(poster, |el, p| {
+                                            .when_some(poster, |el, poster_path| {
                                                 el.child(
-                                                    img(p)
+                                                    img(poster_path)
                                                         .size_full()
                                                         .object_fit(ObjectFit::Contain),
                                                 )
@@ -337,7 +335,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                 el.child(
                                                     Icon::new(IconName::Play)
                                                         .with_size(Size::Large)
-                                                        .text_color(c(TEXT_MUTED)),
+                                                        .text_color(p.text_muted),
                                                 )
                                             })
                                             .when(has_poster, |el| {
@@ -349,14 +347,14 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                         .w(px(22.0))
                                                         .h(px(22.0))
                                                         .rounded(px(11.0))
-                                                        .bg(rgba(OVERLAY_BADGE))
+                                                        .bg(p.overlay_badge)
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
                                                         .child(
                                                             Icon::new(IconName::Play)
                                                                 .with_size(Size::XSmall)
-                                                                .text_color(c(TEXT_PRIMARY)),
+                                                                .text_color(rgb(0xffffff)),
                                                         ),
                                                 )
                                             })
@@ -374,7 +372,10 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                         meta_text,
                                         |el, m| {
                                             el.child(
-                                                div().text_xs().text_color(c(TEXT_MUTED)).child(m),
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_muted)
+                                                    .child(m),
                                             )
                                         },
                                     )
@@ -384,13 +385,13 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                         div()
                                             .w_full()
                                             .p_2()
-                                            .rounded(px(3.0))
-                                            .bg(c(BG_BASE))
+                                            .rounded(px(4.0))
+                                            .bg(p.canvas)
                                             .border_1()
-                                            .border_color(c(BORDER))
+                                            .border_color(p.border_hairline)
                                             .font_family(mono_font.clone())
-                                            .text_xs()
-                                            .text_color(c(TEXT_SECONDARY))
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_secondary)
                                             .child(if truncated {
                                                 format!("{snippet}\n…")
                                             } else {
@@ -400,8 +401,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                     .when(truncated, |el| {
                                         el.child(
                                             div()
-                                                .text_xs()
-                                                .text_color(c(TEXT_MUTED))
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_muted)
                                                 .child("Preview truncated (first 16 KB)."),
                                         )
                                     }),
@@ -423,10 +424,10 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                     .flex_col()
                                     .gap_2()
                                     .p_2()
-                                    .rounded(px(3.0))
-                                    .bg(c(BG_BASE))
+                                    .rounded(px(4.0))
+                                    .bg(p.canvas)
                                     .border_1()
-                                    .border_color(c(BORDER))
+                                    .border_color(p.border_hairline)
                                     // 48-bar Ableton-style waveform with progress and click-to-seek
                                     .child(
                                         div()
@@ -436,8 +437,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .h(px(56.0))
                                             .gap(px(1.5))
                                             .children(peaks.into_iter().enumerate().map(
-                                                |(i, p)| {
-                                                    let h = (p * 52.0).max(3.0);
+                                                |(i, peak)| {
+                                                    let h = (peak * 52.0).max(3.0);
                                                     let frac = i as f32 / bar_count as f32;
                                                     let is_played = is_audio_playing
                                                         && audio_progress
@@ -482,20 +483,20 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                                 .w_full()
                                                                 .h(px(h))
                                                                 .rounded(px(1.0))
-                                                                .bg(c(if is_played {
-                                                                    ACCENT
+                                                                .bg(if is_played {
+                                                                    p.accent
                                                                 } else {
-                                                                    TEXT_MUTED
-                                                                }))
+                                                                    p.text_muted
+                                                                })
                                                                 .when(seek_enabled, |bar| {
                                                                     bar.group_hover(
                                                                         bar_group,
-                                                                        |s| {
-                                                                            s.bg(c(if is_played {
-                                                                                TEXT_PRIMARY
+                                                                        move |s| {
+                                                                            s.bg(if is_played {
+                                                                                p.text_primary
                                                                             } else {
-                                                                                ACCENT
-                                                                            }))
+                                                                                p.accent
+                                                                            })
                                                                         },
                                                                     )
                                                                 }),
@@ -518,19 +519,19 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                     .flex_shrink_0()
                                                     .w(px(24.0))
                                                     .h(px(24.0))
-                                                    .rounded(px(3.0))
+                                                    .rounded(px(4.0))
                                                     .cursor_pointer()
-                                                    .bg(c(if is_audio_playing {
-                                                        ACCENT_SUBTLE
+                                                    .bg(if is_audio_playing {
+                                                        p.accent_subtle
                                                     } else {
-                                                        BG_ELEVATED
-                                                    }))
-                                                    .text_color(c(if is_audio_playing {
-                                                        ACCENT
+                                                        p.control
+                                                    })
+                                                    .text_color(if is_audio_playing {
+                                                        p.accent
                                                     } else {
-                                                        TEXT_PRIMARY
-                                                    }))
-                                                    .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+                                                        p.text_primary
+                                                    })
+                                                    .hover(move |s| s.bg(p.control_hover))
                                                     .tooltip(text_tooltip(if is_audio_playing {
                                                         "Pause"
                                                     } else {
@@ -567,8 +568,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_xs()
-                                                    .text_color(c(TEXT_MUTED))
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_muted)
                                                     .child(if let Some(prog) = audio_progress {
                                                         format!(
                                                             "{} / {} · {}k · {}ch",
@@ -595,20 +596,20 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                     .flex()
                                                     .items_center()
                                                     .gap_1()
-                                                    .rounded(px(3.0))
+                                                    .rounded(px(4.0))
                                                     .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(c(if auto_audition {
-                                                        ACCENT_SUBTLE
+                                                    .text_size(px(11.0))
+                                                    .bg(if auto_audition {
+                                                        p.accent_subtle
                                                     } else {
-                                                        BG_ELEVATED
-                                                    }))
-                                                    .text_color(c(if auto_audition {
-                                                        ACCENT
+                                                        p.control
+                                                    })
+                                                    .text_color(if auto_audition {
+                                                        p.accent
                                                     } else {
-                                                        TEXT_MUTED
-                                                    }))
-                                                    .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+                                                        p.text_muted
+                                                    })
+                                                    .hover(move |s| s.bg(p.control_hover))
                                                     .tooltip(text_tooltip(
                                                         "Auto-play audio when selected",
                                                     ))
@@ -617,11 +618,11 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                             .w(px(5.0))
                                                             .h(px(5.0))
                                                             .rounded_full()
-                                                            .bg(c(if auto_audition {
-                                                                ACCENT
+                                                            .bg(if auto_audition {
+                                                                p.accent
                                                             } else {
-                                                                TEXT_MUTED
-                                                            })),
+                                                                p.text_muted
+                                                            }),
                                                     )
                                                     .child("Auto-play")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -647,15 +648,15 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                                 .w_full()
                                                 .py_3()
                                                 .px_2()
-                                                .rounded(px(3.0))
-                                                .bg(c(BG_BASE))
+                                                .rounded(px(4.0))
+                                                .bg(p.canvas)
                                                 .border_1()
-                                                .border_color(c(BORDER))
+                                                .border_color(p.border_hairline)
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_xs()
-                                                .text_color(c(TEXT_MUTED))
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_muted)
                                                 .child("No inline preview available."),
                                         )
                                     } else {
@@ -678,14 +679,14 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .h(px(22.0))
                                             .flex()
                                             .items_center()
-                                            .rounded(px(3.0))
+                                            .rounded(px(4.0))
                                             .cursor_pointer()
-                                            .bg(c(ACCENT_SUBTLE))
+                                            .bg(p.accent_subtle)
                                             .border_1()
-                                            .border_color(c(ACCENT))
-                                            .text_xs()
-                                            .text_color(c(ACCENT))
-                                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+                                            .border_color(p.accent)
+                                            .text_size(px(12.0))
+                                            .text_color(p.accent)
+                                            .hover(move |s| s.bg(p.control_hover))
                                             .child("Relink")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_modal(
@@ -703,14 +704,14 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                             .h(px(22.0))
                                             .flex()
                                             .items_center()
-                                            .rounded(px(3.0))
+                                            .rounded(px(4.0))
                                             .cursor_pointer()
-                                            .bg(c(BG_ELEVATED))
+                                            .bg(p.control)
                                             .border_1()
-                                            .border_color(c(DANGER))
-                                            .text_xs()
-                                            .text_color(c(DANGER))
-                                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+                                            .border_color(p.danger)
+                                            .text_size(px(12.0))
+                                            .text_color(p.danger)
+                                            .hover(move |s| s.bg(p.danger_subtle))
                                             .child("Purge")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.request_purge_missing(missing_id, window, cx);
@@ -731,6 +732,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                         IconName::ExternalLink,
                                         "Open",
                                         "Open in default app",
+                                        p,
                                         cx.listener(|this, _, _, cx| {
                                             this.open_selected_entry(cx);
                                         }),
@@ -739,7 +741,8 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                         "pv-act-reveal",
                                         IconName::FolderOpen,
                                         "Reveal",
-                                        "Reveal in file manager",
+                                        "Reveal in File Manager",
+                                        p,
                                         cx.listener(|this, _, _, cx| {
                                             this.reveal_selected_in_file_manager(cx);
                                         }),
@@ -750,6 +753,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                     IconName::Copy,
                                     "Copy Path",
                                     "Copy full path",
+                                    p,
                                     cx.listener(|this, _, _, cx| {
                                         this.copy_plain_paths(cx);
                                     }),
@@ -762,17 +766,18 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                 .flex_col()
                                 .gap_1()
                                 .p_2()
-                                .rounded(px(3.0))
-                                .bg(c(BG_BASE))
+                                .rounded(px(4.0))
+                                .bg(p.canvas)
                                 .border_1()
-                                .border_color(c(BORDER))
+                                .border_color(p.border_hairline)
                                 .when_some(modified_label, |el, m| {
-                                    el.child(meta_row("Modified", m, None))
+                                    el.child(meta_row("Modified", m, None, p))
                                 })
                                 .child(meta_row(
                                     "Path",
                                     rel_for_meta.clone(),
                                     Some((mono_font, rel_for_meta)),
+                                    p,
                                 )),
                         ),
                 )
@@ -787,13 +792,13 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                 .gap(px(6.0))
                 .p_2()
                 .border_t_1()
-                .border_color(c(BORDER))
+                .border_color(p.border_hairline)
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_xs().text_color(c(TEXT_MUTED)).child("Tags"))
+                        .child(div().text_size(px(11.5)).text_color(p.text_muted).child("Tags"))
                         .when(has_tags, |el| {
                             el.child(
                                 div()
@@ -803,15 +808,15 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                                     .justify_center()
                                     .w(px(18.0))
                                     .h(px(18.0))
-                                    .rounded(px(3.0))
+                                    .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .bg(c(BG_ELEVATED))
+                                    .bg(p.control)
                                     .border_1()
-                                    .border_color(c(BORDER))
+                                    .border_color(p.border_hairline)
                                     .text_xs()
-                                    .text_color(c(TEXT_MUTED))
-                                    .hover(|s| {
-                                        s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY))
+                                    .text_color(p.text_muted)
+                                    .hover(move |s| {
+                                        s.bg(p.control_hover).text_color(p.text_primary)
                                     })
                                     .tooltip(text_tooltip("Add tag (T)"))
                                     .child("+")
@@ -860,16 +865,16 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
                             .items_center()
                             .justify_center()
                             .gap_1()
-                            .h(px(22.0))
+                            .h(px(24.0))
                             .px_2()
-                            .rounded(px(3.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
-                            .bg(c(BG_ELEVATED))
+                            .bg(p.control)
                             .border_1()
-                            .border_color(c(BORDER))
-                            .text_xs()
-                            .text_color(c(TEXT_MUTED))
-                            .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
+                            .border_color(p.border_hairline)
+                            .text_size(px(12.0))
+                            .text_color(p.text_muted)
+                            .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                             .tooltip(text_tooltip("Add tag (T)"))
                             .child("+ Add tag")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -880,7 +885,7 @@ pub fn render_preview_drawer(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> 
         })
 }
 
-fn render_close_button(cx: &mut Context<TaggyApp>) -> impl IntoElement {
+fn render_close_button(p: ThemePalette, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     div()
         .id("btn-preview-close")
         .flex()
@@ -889,10 +894,10 @@ fn render_close_button(cx: &mut Context<TaggyApp>) -> impl IntoElement {
         .flex_shrink_0()
         .w(px(20.0))
         .h(px(20.0))
-        .rounded(px(3.0))
+        .rounded(px(4.0))
         .cursor_pointer()
-        .text_color(c(TEXT_MUTED))
-        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
+        .text_color(p.text_muted)
+        .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
         .tooltip(text_tooltip("Close preview"))
         .child(Icon::new(IconName::Close).with_size(Size::XSmall))
         .on_click(cx.listener(|this, _, _, cx| {
@@ -905,6 +910,7 @@ fn quick_action_btn(
     icon: IconName,
     label: &'static str,
     tip: &'static str,
+    p: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -912,16 +918,16 @@ fn quick_action_btn(
         .flex()
         .items_center()
         .gap_1()
-        .h(px(22.0))
-        .px(px(6.0))
-        .rounded(px(3.0))
+        .h(px(24.0))
+        .px(px(7.0))
+        .rounded(px(4.0))
         .cursor_pointer()
-        .bg(c(BG_ELEVATED))
+        .bg(p.control)
         .border_1()
-        .border_color(c(BORDER))
-        .text_xs()
-        .text_color(c(TEXT_SECONDARY))
-        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
+        .border_color(p.border_hairline)
+        .text_size(px(12.0))
+        .text_color(p.text_secondary)
+        .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
         .tooltip(text_tooltip(tip))
         .child(Icon::new(icon).with_size(Size::XSmall))
         .child(label)
@@ -932,6 +938,7 @@ fn meta_row(
     label: &'static str,
     value: String,
     mono_tooltip: Option<(SharedString, String)>,
+    p: ThemePalette,
 ) -> impl IntoElement {
     let tip = mono_tooltip.as_ref().map(|(_, t)| t.clone());
     let mono = mono_tooltip.map(|(f, _)| f);
@@ -941,13 +948,13 @@ fn meta_row(
         .flex()
         .items_center()
         .gap_2()
-        .text_xs()
+        .text_size(px(11.5))
         .child(
             div()
                 .min_w(px(64.0))
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_color(c(TEXT_MUTED))
+                .text_color(p.text_muted)
                 .child(label),
         )
         .child(
@@ -955,7 +962,7 @@ fn meta_row(
                 .id(val_id)
                 .flex_1()
                 .min_w_0()
-                .text_color(c(TEXT_SECONDARY))
+                .text_color(p.text_secondary)
                 .truncate()
                 .when_some(mono, |el, font| el.font_family(font))
                 .when_some(tip, |el, t| el.tooltip(text_tooltip(t)))

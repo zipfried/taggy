@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px};
 use taggy_core::{EntryId, EntryKind, TagCounts, TagId, TagRecord};
 
-use crate::theme::{ACCENT, BORDER, TEXT_PRIMARY, c};
+use crate::theme::palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarMode {
@@ -137,16 +137,17 @@ pub struct DragEntries {
 }
 
 impl Render for DragEntries {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         div()
             .px_2()
             .py_1()
             .rounded(px(4.0))
-            .bg(c(0x262930))
+            .bg(p.overlay)
             .border_1()
-            .border_color(c(ACCENT))
+            .border_color(p.accent)
             .text_xs()
-            .text_color(c(TEXT_PRIMARY))
+            .text_color(p.text_primary)
             .child(self.label.clone())
     }
 }
@@ -159,16 +160,21 @@ pub struct DragTag {
 }
 
 impl Render for DragTag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         div()
             .px_2()
             .py_1()
             .rounded(px(4.0))
-            .bg(c(0x262930))
+            .bg(p.overlay)
             .border_1()
-            .border_color(c(if self.is_divider { ACCENT } else { BORDER }))
+            .border_color(if self.is_divider {
+                p.accent
+            } else {
+                p.border_control
+            })
             .text_xs()
-            .text_color(c(TEXT_PRIMARY))
+            .text_color(p.text_primary)
             .child(self.label.clone())
     }
 }

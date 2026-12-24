@@ -6,10 +6,7 @@ use gpui_kit::{
     prelude::FluentBuilder, px,
 };
 
-use crate::theme::{
-    ACCENT, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, c,
-};
+use crate::theme::{ThemePalette, palette};
 
 type ClickCallback = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -27,8 +24,9 @@ pub struct TagPill {
     on_remove: Option<ClickCallback>,
 }
 
-/// Shared tag pill with a color dot, truncated label, optional parent-promote
-/// button (`↑`, shown only when `has_parent` is true), and hover-only `×`.
+/// Shared tag pill with soft translucent tag tint, 6px solid dot, primary text,
+/// optional parent-promote button (`↑`, shown only when `has_parent` is true),
+/// and hover-only `×`.
 pub fn tag_pill(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -95,14 +93,17 @@ impl TagPill {
 }
 
 impl RenderOnce for TagPill {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = palette(cx);
         let id = self.id;
         let group_name: SharedString = format!("{id}-group").into();
         let promote_id: SharedString = format!("{id}-up").into();
         let remove_id: SharedString = format!("{id}-rm").into();
-        let height = if self.compact { px(16.0) } else { px(20.0) };
-        let px_pad = if self.compact { px(4.0) } else { px(6.0) };
-        let dot_size = if self.compact { px(5.0) } else { px(6.0) };
+        let height = if self.compact { px(18.0) } else { px(21.0) };
+        let px_pad = if self.compact { px(5.0) } else { px(7.0) };
+        let dot_size = px(6.0);
+        let display_color = p.tag_display_color(self.color);
+        let pill_bg = p.tag_pill_bg(self.color);
         let show_promote = self.has_parent && self.on_promote.is_some();
         let has_remove = self.on_remove.is_some();
 
@@ -115,16 +116,14 @@ impl RenderOnce for TagPill {
             .h(height)
             .px(px_pad)
             .min_w_0()
-            .rounded(px(3.0))
-            .bg(c(BG_ELEVATED))
-            .border_1()
-            .border_color(c(BORDER))
-            .text_xs()
-            .text_color(c(TEXT_SECONDARY))
+            .rounded(px(4.0))
+            .bg(pill_bg)
+            .text_size(px(11.5))
+            .text_color(p.text_primary)
             .when_some(self.max_width, |el, w| el.max_w(w))
             .when_some(self.on_click, |el, cb| {
                 el.cursor_pointer()
-                    .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                    .hover(move |s| s.opacity(0.88))
                     .on_click(cb)
             })
             .child(
@@ -133,11 +132,11 @@ impl RenderOnce for TagPill {
                     .h(dot_size)
                     .rounded_full()
                     .flex_shrink_0()
-                    .bg(self.color),
+                    .bg(display_color),
             )
             .child(div().min_w_0().truncate().child(self.label))
             .when_some(self.count_label, |el, count| {
-                el.child(div().flex_shrink_0().text_color(c(TEXT_MUTED)).child(count))
+                el.child(div().flex_shrink_0().text_color(p.text_muted).child(count))
             })
             .when(show_promote, |el| {
                 let on_promote = self.on_promote.expect("checked above");
@@ -146,8 +145,8 @@ impl RenderOnce for TagPill {
                         .id(promote_id)
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .text_color(c(TEXT_MUTED))
-                        .hover(|s| s.text_color(c(ACCENT)))
+                        .text_color(p.text_muted)
+                        .hover(move |s| s.text_color(p.accent))
                         .tooltip(text_tooltip("Promote to parent tag"))
                         .child("↑")
                         .on_click(move |ev, window, cx| {
@@ -165,8 +164,8 @@ impl RenderOnce for TagPill {
                         .group_hover(group_name, |s| s.flex().items_center())
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .text_color(c(TEXT_MUTED))
-                        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                        .text_color(p.text_muted)
+                        .hover(move |s| s.text_color(p.text_primary))
                         .tooltip(text_tooltip("Remove tag"))
                         .child("×")
                         .on_click(move |ev, window, cx| {
@@ -179,32 +178,33 @@ impl RenderOnce for TagPill {
 }
 
 /// Hairline horizontal divider for context menus and dropdown lists.
-pub fn menu_separator() -> impl IntoElement {
-    div().w_full().h(px(1.0)).my_1().bg(c(BORDER))
+pub fn menu_separator(p: ThemePalette) -> impl IntoElement {
+    div().w_full().h(px(1.0)).my_1().bg(p.border_hairline)
 }
 
 /// Borderless monospace shortcut hint for menus and command lists.
-pub fn shortcut_text(text: &str, mono_font: SharedString) -> impl IntoElement {
+pub fn shortcut_text(text: &str, mono_font: SharedString, p: ThemePalette) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .font_family(mono_font)
         .text_size(px(11.0))
-        .text_color(c(TEXT_MUTED))
+        .text_color(p.text_muted)
         .child(SharedString::from(text.to_string()))
 }
 
 /// Compact keyboard-shortcut badge (`Ctrl+K`, `⇧Enter`, etc.).
-pub fn kbd_badge(text: &str) -> impl IntoElement {
+#[allow(dead_code)]
+pub fn kbd_badge(text: &str, p: ThemePalette) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .px(px(4.0))
         .py(px(1.0))
         .rounded(px(3.0))
-        .bg(c(BG_ELEVATED))
+        .bg(p.control)
         .border_1()
-        .border_color(c(BORDER_STRONG))
-        .text_xs()
-        .text_color(c(TEXT_MUTED))
+        .border_color(p.border_control)
+        .text_size(px(11.0))
+        .text_color(p.text_muted)
         .child(SharedString::from(text.to_string()))
 }
 
@@ -244,7 +244,8 @@ impl EmptyState {
 }
 
 impl RenderOnce for EmptyState {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = palette(cx);
         div()
             .flex()
             .flex_col()
@@ -256,16 +257,16 @@ impl RenderOnce for EmptyState {
             .child(
                 Icon::new(self.icon)
                     .with_size(Size::Large)
-                    .text_color(c(TEXT_MUTED)),
+                    .text_color(p.text_muted),
             )
             .child(
                 div()
-                    .text_sm()
-                    .text_color(c(TEXT_PRIMARY))
+                    .text_size(px(13.0))
+                    .text_color(p.text_primary)
                     .child(self.title),
             )
             .when_some(self.subtitle, |el, sub| {
-                el.child(div().text_xs().text_color(c(TEXT_MUTED)).child(sub))
+                el.child(div().text_size(px(11.5)).text_color(p.text_muted).child(sub))
             })
             .when_some(self.action, |el, (id, label, on_click)| {
                 el.child(
@@ -278,12 +279,12 @@ impl RenderOnce for EmptyState {
                         .items_center()
                         .rounded(px(4.0))
                         .cursor_pointer()
-                        .bg(c(BG_ELEVATED))
+                        .bg(p.control)
                         .border_1()
-                        .border_color(c(BORDER_STRONG))
-                        .text_xs()
-                        .text_color(c(TEXT_PRIMARY))
-                        .hover(|s| s.border_color(c(ACCENT)).text_color(c(ACCENT)))
+                        .border_color(p.border_control)
+                        .text_size(px(12.0))
+                        .text_color(p.text_primary)
+                        .hover(move |s| s.border_color(p.accent).text_color(p.accent))
                         .child(label)
                         .on_click(on_click),
                 )
@@ -310,6 +311,7 @@ pub fn text_tooltip_with_kbd(
     move |window, cx| {
         let label = text.clone();
         let kbd = shortcut.clone();
+        let p = palette(cx);
         Tooltip::element(move |_, _| {
             div()
                 .flex()
@@ -322,11 +324,11 @@ pub fn text_tooltip_with_kbd(
                         .px(px(4.0))
                         .py(px(1.0))
                         .rounded(px(3.0))
-                        .bg(c(BG_SURFACE))
+                        .bg(p.chrome)
                         .border_1()
-                        .border_color(c(BORDER_STRONG))
-                        .text_xs()
-                        .text_color(c(TEXT_MUTED))
+                        .border_color(p.border_control)
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
                         .child(kbd.clone()),
                 )
         })

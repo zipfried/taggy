@@ -19,7 +19,7 @@ use taggy_core::{
     workspace_fs::thumbs_dir,
 };
 
-use crate::app_config::{RecentWorkspaces, UiPrefs};
+use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs};
 use crate::model::{
     ContextMenuState, ContextMenuTarget, DirTreeRow, FlashSeverity, ItemKey, ModalKind,
     SidebarMode, SidebarTagRow, StatusFlash, TagFilterChip, ViewMode, build_dir_tree_rows,
@@ -171,6 +171,7 @@ pub struct TaggyApp {
     pub active_resize: Option<ResizeDrag>,
     pub sidebar_mode: SidebarMode,
     pub view_mode: ViewMode,
+    pub theme_pref: ThemePreference,
     pub main_pane_width: f32,
     pub grid_cell_w: f32,
     pub grid_cover: bool,
@@ -277,6 +278,13 @@ impl TaggyApp {
             .detach();
         });
 
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.theme_pref == ThemePreference::System {
+                crate::theme::apply_theme_preference(ThemePreference::System, Some(window), cx);
+                cx.notify();
+            }
+        });
+
         let sidebar_width = px(ui_prefs.sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W));
         let preview_width = px(ui_prefs.preview_width.clamp(DRAWER_MIN_W, DRAWER_MAX_W));
         let sidebar_mode = match ui_prefs.sidebar_mode.as_str() {
@@ -344,7 +352,7 @@ impl TaggyApp {
             special_terms: Vec::new(),
             search_input,
             modal_input,
-            _subscriptions: vec![search_sub, modal_sub, bounds_sub],
+            _subscriptions: vec![search_sub, modal_sub, bounds_sub, appearance_sub],
 
             items: Vec::new(),
             query_truncated: false,
@@ -362,6 +370,7 @@ impl TaggyApp {
             active_resize: None,
             sidebar_mode,
             view_mode,
+            theme_pref: ui_prefs.theme,
             main_pane_width: 800.0,
             grid_cell_w: ui_prefs.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W),
             grid_cover: ui_prefs.grid_cover,
@@ -431,7 +440,21 @@ impl TaggyApp {
         self.ui_prefs.auto_audition = self.preview.auto_audition;
         self.ui_prefs.grid_cell_w = self.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
         self.ui_prefs.grid_cover = self.grid_cover;
+        self.ui_prefs.theme = self.theme_pref;
         self.ui_prefs.save();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_theme_preference(
+        &mut self,
+        pref: ThemePreference,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_pref = pref;
+        self.save_ui_prefs();
+        crate::theme::apply_theme_preference(pref, window, cx);
+        cx.notify();
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {

@@ -11,11 +11,7 @@ use taggy_core::{EntryStatus, path::join_rel_path};
 
 use crate::model::{ContextMenuTarget, FlashSeverity, ModalKind};
 use crate::state::{QuickJumpItem, QuickTagCandidate, TaggyApp};
-use crate::theme::{
-    ACCENT, BG_DANGER_SUBTLE, BG_ELEVATED, BG_ELEVATED_HOVER, BG_HOVER, BG_SELECTED, BG_SURFACE,
-    BORDER, BORDER_STRONG, DANGER, OVERLAY_SCRIM, TAG_PALETTE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARNING, c, parse_hex_color, tag_color_for,
-};
+use crate::theme::{TAG_PALETTE, ThemePalette, c, palette, parse_hex_color, tag_color_for};
 use crate::views::components::{kbd_badge, menu_separator, shortcut_text, tag_pill};
 
 #[cfg(target_os = "macos")]
@@ -51,18 +47,18 @@ fn reveal_path_on_disk(abs: &std::path::Path, ws_root: &std::path::Path) -> Resu
     res.map_err(|e| format!("reveal failed: {e}"))
 }
 
-fn empty_list_row(message: &'static str) -> impl IntoElement {
+fn empty_list_row(message: &'static str, p: ThemePalette) -> impl IntoElement {
     div()
         .flex()
         .items_center()
         .justify_center()
         .h(px(36.0))
-        .text_xs()
-        .text_color(c(TEXT_MUTED))
+        .text_size(px(12.0))
+        .text_color(p.text_muted)
         .child(message)
 }
 
-fn footer_hint(items: Vec<(&'static str, &'static str)>) -> impl IntoElement {
+fn footer_hint(items: Vec<(&'static str, &'static str)>, p: ThemePalette) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -71,15 +67,15 @@ fn footer_hint(items: Vec<(&'static str, &'static str)>) -> impl IntoElement {
         .px_2()
         .py_1()
         .border_t_1()
-        .border_color(c(BORDER))
-        .bg(c(BG_SURFACE))
+        .border_color(p.border_hairline)
+        .bg(p.chrome)
         .children(items.into_iter().map(|(key, label)| {
             div()
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(kbd_badge(key))
-                .child(div().text_xs().text_color(c(TEXT_MUTED)).child(label))
+                .child(kbd_badge(key, p))
+                .child(div().text_size(px(11.0)).text_color(p.text_muted).child(label))
         }))
 }
 
@@ -92,6 +88,7 @@ pub fn render_overlay(
         return None;
     }
 
+    let p = palette(cx);
     let query = app.modal_input.read(cx).value().to_string();
     let trimmed = query.trim().to_lowercase();
     let cursor = app.modal_cursor;
@@ -122,7 +119,7 @@ pub fn render_overlay(
                 item_badge,
                 div()
                     .text_xs()
-                    .text_color(c(ACCENT))
+                    .text_color(p.accent)
                     .child("#")
                     .into_any_element(),
                 true,
@@ -135,7 +132,7 @@ pub fn render_overlay(
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(ACCENT))
+                .text_color(p.accent)
                 .child(">")
                 .into_any_element(),
             true,
@@ -146,7 +143,7 @@ pub fn render_overlay(
             None,
             Icon::new(IconName::Search)
                 .with_size(Size::Small)
-                .text_color(c(TEXT_MUTED))
+                .text_color(p.text_muted)
                 .into_any_element(),
             true,
         ),
@@ -156,7 +153,7 @@ pub fn render_overlay(
             None,
             Icon::new(IconName::Folder)
                 .with_size(Size::XSmall)
-                .text_color(c(ACCENT))
+                .text_color(p.accent)
                 .into_any_element(),
             true,
         ),
@@ -166,7 +163,7 @@ pub fn render_overlay(
             app.active_dir.clone(),
             div()
                 .text_xs()
-                .text_color(c(TEXT_MUTED))
+                .text_color(p.text_muted)
                 .child("/")
                 .into_any_element(),
             true,
@@ -179,7 +176,7 @@ pub fn render_overlay(
                 parent_badge,
                 div()
                     .text_xs()
-                    .text_color(c(ACCENT))
+                    .text_color(p.accent)
                     .child("#")
                     .into_any_element(),
                 true,
@@ -202,7 +199,7 @@ pub fn render_overlay(
                 ctx_badge,
                 div()
                     .text_xs()
-                    .text_color(c(ACCENT))
+                    .text_color(p.accent)
                     .child("#")
                     .into_any_element(),
                 true,
@@ -225,8 +222,8 @@ pub fn render_overlay(
                 .flex_shrink_0()
                 .rounded(px(3.0))
                 .border_1()
-                .border_color(c(BORDER_STRONG))
-                .bg(preview_color.unwrap_or_else(|| c(BG_ELEVATED)))
+                .border_color(p.border_control)
+                .bg(preview_color.unwrap_or(p.control))
                 .into_any_element();
             (360.0, "Tag Color".to_string(), ctx_badge, swatch, true)
         }
@@ -248,7 +245,7 @@ pub fn render_overlay(
                 None,
                 div()
                     .text_xs()
-                    .text_color(c(ACCENT))
+                    .text_color(p.accent)
                     .child("→")
                     .into_any_element(),
                 true,
@@ -260,20 +257,20 @@ pub fn render_overlay(
             None,
             div()
                 .text_xs()
-                .text_color(c(ACCENT))
+                .text_color(p.accent)
                 .child("→")
                 .into_any_element(),
             true,
         ),
         ModalKind::RenamePath(rel) => {
-            let parent_badge = rel.rsplit_once('/').map(|(p, _)| p.to_string());
+            let parent_badge = rel.rsplit_once('/').map(|(parent, _)| parent.to_string());
             (
                 360.0,
                 "Rename".to_string(),
                 parent_badge,
                 Icon::new(IconName::File)
                     .with_size(Size::XSmall)
-                    .text_color(c(TEXT_MUTED))
+                    .text_color(p.text_muted)
                     .into_any_element(),
                 true,
             )
@@ -284,7 +281,7 @@ pub fn render_overlay(
             None,
             Icon::new(IconName::TriangleAlert)
                 .with_size(Size::XSmall)
-                .text_color(c(DANGER))
+                .text_color(p.danger)
                 .into_any_element(),
             false,
         ),
@@ -328,7 +325,7 @@ pub fn render_overlay(
                         .relative()
                         .w_full()
                         .border_t_1()
-                        .border_color(c(BORDER))
+                        .border_color(p.border_hairline)
                         .child(
                             div()
                                 .id("qt-list")
@@ -338,7 +335,7 @@ pub fn render_overlay(
                                 .overflow_y_scroll()
                                 .track_scroll(&app.modal_scroll)
                                 .when(candidates.is_empty(), |el| {
-                                    el.child(empty_list_row("No matches"))
+                                    el.child(empty_list_row("No matches", p))
                                 })
                                 .children(candidates.into_iter().enumerate().map(|(i, cand)| {
                                     let target = cand.text().to_string();
@@ -346,7 +343,7 @@ pub fn render_overlay(
                                         match cand {
                                             QuickTagCandidate::Existing { path, recent } => {
                                                 let meta = path_to_meta.get(&path).copied();
-                                                let color = meta.map(|(_, col)| col);
+                                                let color = meta.map(|(_, col)| p.tag_display_color(col));
                                                 let applied = meta.is_some_and(|(tid, _)| {
                                                     applied_all.contains(&tid)
                                                 });
@@ -364,22 +361,14 @@ pub fn render_overlay(
                                         .items_center()
                                         .justify_between()
                                         .gap_2()
-                                        .h(px(24.0))
+                                        .h(px(26.0))
                                         .pl_2()
-                                        .pr(px(14.0))
+                                        .pr(px(10.0))
                                         .cursor_pointer()
-                                        .bg(if is_cur {
-                                            c(BG_SELECTED)
-                                        } else {
-                                            c(BG_SURFACE)
-                                        })
-                                        .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                                        .text_xs()
-                                        .text_color(c(if is_create {
-                                            ACCENT
-                                        } else {
-                                            TEXT_PRIMARY
-                                        }))
+                                        .bg(if is_cur { p.selected } else { p.overlay })
+                                        .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
+                                        .text_size(px(12.5))
+                                        .text_color(if is_create { p.accent } else { p.text_primary })
                                         .child(
                                             div()
                                                 .flex()
@@ -409,7 +398,7 @@ pub fn render_overlay(
                                                     el.child(
                                                         Icon::new(IconName::Check)
                                                             .with_size(Size::XSmall)
-                                                            .text_color(c(ACCENT)),
+                                                            .text_color(p.accent),
                                                     )
                                                 })
                                                 .when(is_recent, |el| {
@@ -418,9 +407,9 @@ pub fn render_overlay(
                                                             .flex_shrink_0()
                                                             .px_1()
                                                             .rounded(px(2.0))
-                                                            .bg(c(BG_ELEVATED))
-                                                            .text_xs()
-                                                            .text_color(c(TEXT_MUTED))
+                                                            .bg(p.control)
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.text_muted)
                                                             .child("recent"),
                                                     )
                                                 }),
@@ -443,7 +432,7 @@ pub fn render_overlay(
                             .px_2()
                             .py_1()
                             .border_t_1()
-                            .border_color(c(BORDER))
+                            .border_color(p.border_hairline)
                             .children(selection_tags.into_iter().enumerate().map(
                                 |(idx, (tag, count, total))| {
                                     let tid = tag.id;
@@ -485,12 +474,15 @@ pub fn render_overlay(
                     )
                 })
                 .into_any_element();
-            let hint = footer_hint(vec![
-                ("Tab", "complete"),
-                ("Shift+Enter", "add & keep"),
-                ("Enter", "apply"),
-                ("Esc", "close"),
-            ])
+            let hint = footer_hint(
+                vec![
+                    ("Tab", "complete"),
+                    ("Shift+Enter", "add & keep"),
+                    ("Enter", "apply"),
+                    ("Esc", "close"),
+                ],
+                p,
+            )
             .into_any_element();
             (Some(el), Some(hint))
         }
@@ -500,7 +492,7 @@ pub fn render_overlay(
                 .relative()
                 .w_full()
                 .border_t_1()
-                .border_color(c(BORDER))
+                .border_color(p.border_hairline)
                 .child(
                     div()
                         .id("cmd-list")
@@ -509,7 +501,7 @@ pub fn render_overlay(
                         .max_h(px(300.0))
                         .overflow_y_scroll()
                         .track_scroll(&app.modal_scroll)
-                        .when(cmds.is_empty(), |el| el.child(empty_list_row("No matches")))
+                        .when(cmds.is_empty(), |el| el.child(empty_list_row("No matches", p)))
                         .children(cmds.into_iter().enumerate().map(|(i, cmd)| {
                             let id = cmd.id;
                             let is_cur = i == cursor;
@@ -520,21 +512,17 @@ pub fn render_overlay(
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .h(px(26.0))
+                                .h(px(28.0))
                                 .pl_2()
-                                .pr(px(14.0))
+                                .pr(px(10.0))
                                 .cursor_pointer()
-                                .bg(if is_cur {
-                                    c(BG_SELECTED)
-                                } else {
-                                    c(BG_SURFACE)
-                                })
-                                .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                                .text_xs()
-                                .text_color(c(TEXT_PRIMARY))
+                                .bg(if is_cur { p.selected } else { p.overlay })
+                                .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
+                                .text_size(px(12.5))
+                                .text_color(p.text_primary)
                                 .child(div().min_w_0().truncate().child(cmd.label))
                                 .when_some(cmd.shortcut, |el, sc| {
-                                    el.child(shortcut_text(sc, mono_font.clone()))
+                                    el.child(shortcut_text(sc, mono_font.clone(), p))
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_modal(window, cx);
@@ -544,7 +532,7 @@ pub fn render_overlay(
                 )
                 .vertical_scrollbar(&app.modal_scroll)
                 .into_any_element();
-            let hint = footer_hint(vec![("Enter", "run"), ("Esc", "close")]).into_any_element();
+            let hint = footer_hint(vec![("Enter", "run"), ("Esc", "close")], p).into_any_element();
             (Some(el), Some(hint))
         }
         ModalKind::QuickJump => {
@@ -553,7 +541,7 @@ pub fn render_overlay(
                 .relative()
                 .w_full()
                 .border_t_1()
-                .border_color(c(BORDER))
+                .border_color(p.border_hairline)
                 .child(
                     div()
                         .id("qj-list")
@@ -563,7 +551,7 @@ pub fn render_overlay(
                         .overflow_y_scroll()
                         .track_scroll(&app.modal_scroll)
                         .when(items.is_empty(), |el| {
-                            el.child(empty_list_row("No matches"))
+                            el.child(empty_list_row("No matches", p))
                         })
                         .children(items.into_iter().enumerate().map(|(i, item)| {
                             let is_cur = i == cursor;
@@ -577,7 +565,7 @@ pub fn render_overlay(
                                     })
                                     .with_size(Size::XSmall)
                                     .flex_shrink_0()
-                                    .text_color(c(if *is_dir { ACCENT } else { TEXT_MUTED }))
+                                    .text_color(if *is_dir { p.accent } else { p.text_muted })
                                     .into_any_element(),
                                 ),
                                 QuickJumpItem::Tag(tid) => (
@@ -586,7 +574,7 @@ pub fn render_overlay(
                                         .flex_shrink_0()
                                         .w(px(14.0))
                                         .text_center()
-                                        .text_color(c(ACCENT))
+                                        .text_color(p.accent)
                                         .child("#")
                                         .into_any_element(),
                                 ),
@@ -596,25 +584,21 @@ pub fn render_overlay(
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
-                                .h(px(24.0))
+                                .h(px(26.0))
                                 .pl_2()
-                                .pr(px(14.0))
+                                .pr(px(10.0))
                                 .gap_2()
                                 .cursor_pointer()
-                                .bg(if is_cur {
-                                    c(BG_SELECTED)
-                                } else {
-                                    c(BG_SURFACE)
-                                })
-                                .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                                .text_xs()
+                                .bg(if is_cur { p.selected } else { p.overlay })
+                                .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
+                                .text_size(px(12.5))
                                 .child(icon_el)
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_color(c(TEXT_PRIMARY))
+                                        .text_color(p.text_primary)
                                         .child(label),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -624,7 +608,7 @@ pub fn render_overlay(
                 )
                 .vertical_scrollbar(&app.modal_scroll)
                 .into_any_element();
-            let hint = footer_hint(vec![("Enter", "open"), ("Esc", "close")]).into_any_element();
+            let hint = footer_hint(vec![("Enter", "open"), ("Esc", "close")], p).into_any_element();
             (Some(el), Some(hint))
         }
         ModalKind::SwitchWorkspace => {
@@ -637,7 +621,7 @@ pub fn render_overlay(
                         .relative()
                         .w_full()
                         .border_t_1()
-                        .border_color(c(BORDER))
+                        .border_color(p.border_hairline)
                         .child(
                             div()
                                 .id("ws-list")
@@ -647,7 +631,7 @@ pub fn render_overlay(
                                 .overflow_y_scroll()
                                 .track_scroll(&app.modal_scroll)
                                 .when(recents.is_empty(), |el| {
-                                    el.child(empty_list_row("No recent workspaces"))
+                                    el.child(empty_list_row("No recent workspaces", p))
                                 })
                                 .children(recents.into_iter().enumerate().map(|(i, path)| {
                                     let is_cur = i == cursor;
@@ -665,16 +649,12 @@ pub fn render_overlay(
                                         .flex_shrink_0()
                                         .items_center()
                                         .gap_2()
-                                        .h(px(36.0))
+                                        .h(px(38.0))
                                         .pl_2()
-                                        .pr(px(14.0))
+                                        .pr(px(10.0))
                                         .cursor_pointer()
-                                        .bg(if is_cur {
-                                            c(BG_SELECTED)
-                                        } else {
-                                            c(BG_SURFACE)
-                                        })
-                                        .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
+                                        .bg(if is_cur { p.selected } else { p.overlay })
+                                        .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
                                         .child(
                                             Icon::new(if exists {
                                                 IconName::Folder
@@ -683,11 +663,11 @@ pub fn render_overlay(
                                             })
                                             .with_size(Size::XSmall)
                                             .flex_shrink_0()
-                                            .text_color(c(if exists {
-                                                TEXT_MUTED
+                                            .text_color(if exists {
+                                                p.text_muted
                                             } else {
-                                                WARNING
-                                            })),
+                                                p.warning
+                                            }),
                                         )
                                         .child(
                                             div()
@@ -697,19 +677,19 @@ pub fn render_overlay(
                                                 .min_w_0()
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(c(if exists {
-                                                            TEXT_PRIMARY
+                                                        .text_size(px(12.5))
+                                                        .text_color(if exists {
+                                                            p.text_primary
                                                         } else {
-                                                            TEXT_MUTED
-                                                        }))
+                                                            p.text_muted
+                                                        })
                                                         .truncate()
                                                         .child(name),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(c(TEXT_MUTED))
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_muted)
                                                         .truncate()
                                                         .child(display),
                                                 ),
@@ -720,9 +700,9 @@ pub fn render_overlay(
                                                     .flex_shrink_0()
                                                     .px_1()
                                                     .rounded(px(2.0))
-                                                    .bg(c(BG_DANGER_SUBTLE))
-                                                    .text_xs()
-                                                    .text_color(c(WARNING))
+                                                    .bg(p.danger_subtle)
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.warning)
                                                     .child("missing"),
                                             )
                                         })
@@ -742,7 +722,7 @@ pub fn render_overlay(
                         .px_2()
                         .py_1()
                         .border_t_1()
-                        .border_color(c(BORDER))
+                        .border_color(p.border_hairline)
                         .child(
                             div()
                                 .id("ws-open-folder")
@@ -751,14 +731,14 @@ pub fn render_overlay(
                                 .gap_1()
                                 .px_2()
                                 .h(px(24.0))
-                                .rounded(px(3.0))
+                                .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(c(BG_ELEVATED))
+                                .bg(p.control)
                                 .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .text_xs()
-                                .text_color(c(TEXT_PRIMARY))
-                                .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).border_color(c(ACCENT)))
+                                .border_color(p.border_control)
+                                .text_size(px(12.0))
+                                .text_color(p.text_primary)
+                                .hover(move |s| s.bg(p.control_hover).border_color(p.accent))
                                 .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
                                 .child("Open Folder…")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -776,9 +756,9 @@ pub fn render_overlay(
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .child(kbd_badge("Enter"))
+                                        .child(kbd_badge("Enter", p))
                                         .child(
-                                            div().text_xs().text_color(c(TEXT_MUTED)).child("open"),
+                                            div().text_size(px(11.0)).text_color(p.text_muted).child("open"),
                                         ),
                                 )
                                 .child(
@@ -786,11 +766,11 @@ pub fn render_overlay(
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .child(kbd_badge("Esc"))
+                                        .child(kbd_badge("Esc", p))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(c(TEXT_MUTED))
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
                                                 .child("close"),
                                         ),
                                 ),
@@ -805,7 +785,7 @@ pub fn render_overlay(
                 .relative()
                 .w_full()
                 .border_t_1()
-                .border_color(c(BORDER))
+                .border_color(p.border_hairline)
                 .child(
                     div()
                         .id("merge-list")
@@ -815,33 +795,30 @@ pub fn render_overlay(
                         .overflow_y_scroll()
                         .track_scroll(&app.modal_scroll)
                         .when(cands.is_empty(), |el| {
-                            el.child(empty_list_row("No matches"))
+                            el.child(empty_list_row("No matches", p))
                         })
                         .children(cands.into_iter().enumerate().map(|(i, (target_id, path))| {
                             let is_cur = i == cursor;
-                            let dot_color = app
-                                .tag_colors
-                                .get(&target_id)
-                                .copied()
-                                .unwrap_or_else(|| tag_color_for(None, i));
+                            let dot_color = p.tag_display_color(
+                                app.tag_colors
+                                    .get(&target_id)
+                                    .copied()
+                                    .unwrap_or_else(|| tag_color_for(None, i)),
+                            );
                             div()
                                 .id(SharedString::from(format!("merge-item-{i}")))
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_2()
-                                .h(px(24.0))
+                                .h(px(26.0))
                                 .pl_2()
-                                .pr(px(14.0))
+                                .pr(px(10.0))
                                 .cursor_pointer()
-                                .bg(if is_cur {
-                                    c(BG_SELECTED)
-                                } else {
-                                    c(BG_SURFACE)
-                                })
-                                .when(!is_cur, |el| el.hover(|s| s.bg(c(BG_HOVER))))
-                                .text_xs()
-                                .text_color(c(TEXT_PRIMARY))
+                                .bg(if is_cur { p.selected } else { p.overlay })
+                                .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
+                                .text_size(px(12.5))
+                                .text_color(p.text_primary)
                                 .child(
                                     div()
                                         .w(px(6.0))
@@ -859,7 +836,7 @@ pub fn render_overlay(
                 )
                 .vertical_scrollbar(&app.modal_scroll)
                 .into_any_element();
-            let hint = footer_hint(vec![("Enter", "merge"), ("Esc", "close")]).into_any_element();
+            let hint = footer_hint(vec![("Enter", "merge"), ("Esc", "close")], p).into_any_element();
             (Some(el), Some(hint))
         }
         ModalKind::RelinkEntry(entry_id) => {
@@ -870,7 +847,7 @@ pub fn render_overlay(
                 .px_2()
                 .py_2()
                 .border_t_1()
-                .border_color(c(BORDER))
+                .border_color(p.border_hairline)
                 .child(
                     div()
                         .id("relink-browse")
@@ -879,14 +856,14 @@ pub fn render_overlay(
                         .gap_1()
                         .px_2()
                         .h(px(24.0))
-                        .rounded(px(3.0))
+                        .rounded(px(4.0))
                         .cursor_pointer()
-                        .bg(c(BG_ELEVATED))
+                        .bg(p.control)
                         .border_1()
-                        .border_color(c(BORDER_STRONG))
-                        .text_xs()
-                        .text_color(c(TEXT_PRIMARY))
-                        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).border_color(c(ACCENT)))
+                        .border_color(p.border_control)
+                        .text_size(px(12.0))
+                        .text_color(p.text_primary)
+                        .hover(move |s| s.bg(p.control_hover).border_color(p.accent))
                         .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
                         .child("Browse…")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -903,16 +880,16 @@ pub fn render_overlay(
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(kbd_badge("Enter"))
-                                .child(div().text_xs().text_color(c(TEXT_MUTED)).child("relink")),
+                                .child(kbd_badge("Enter", p))
+                                .child(div().text_size(px(11.0)).text_color(p.text_muted).child("relink")),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(kbd_badge("Esc"))
-                                .child(div().text_xs().text_color(c(TEXT_MUTED)).child("close")),
+                                .child(kbd_badge("Esc", p))
+                                .child(div().text_size(px(11.0)).text_color(p.text_muted).child("close")),
                         ),
                 )
                 .into_any_element();
@@ -936,7 +913,7 @@ pub fn render_overlay(
                 .px_2()
                 .py_2()
                 .border_t_1()
-                .border_color(c(BORDER))
+                .border_color(p.border_hairline)
                 .children(TAG_PALETTE.iter().enumerate().map(|(i, &hex)| {
                     let hex_bare = format!("{hex:06x}");
                     let hex_str = format!("#{hex_bare}");
@@ -949,9 +926,13 @@ pub fn render_overlay(
                         .cursor_pointer()
                         .bg(c(hex))
                         .border_2()
-                        .border_color(c(if is_selected { TEXT_PRIMARY } else { BORDER }))
+                        .border_color(if is_selected {
+                            p.text_primary
+                        } else {
+                            p.border_hairline
+                        })
                         .when(!is_selected, |el| {
-                            el.hover(|s| s.border_color(c(TEXT_SECONDARY)))
+                            el.hover(move |s| s.border_color(p.text_secondary))
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.recolor_tag(tag_id, Some(hex_str.clone()), cx);
@@ -966,14 +947,14 @@ pub fn render_overlay(
                         .h(px(20.0))
                         .flex()
                         .items_center()
-                        .rounded(px(3.0))
+                        .rounded(px(4.0))
                         .cursor_pointer()
-                        .bg(c(BG_ELEVATED))
+                        .bg(p.control)
                         .border_1()
-                        .border_color(c(BORDER))
-                        .text_xs()
-                        .text_color(c(TEXT_SECONDARY))
-                        .hover(|s| s.bg(c(BG_ELEVATED_HOVER)).text_color(c(TEXT_PRIMARY)))
+                        .border_color(p.border_hairline)
+                        .text_size(px(11.5))
+                        .text_color(p.text_secondary)
+                        .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                         .child("Clear")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.recolor_tag(tag_id, None, cx);
@@ -982,7 +963,7 @@ pub fn render_overlay(
                 )
                 .into_any_element();
             let hint =
-                footer_hint(vec![("Enter", "apply hex"), ("Esc", "close")]).into_any_element();
+                footer_hint(vec![("Enter", "apply hex"), ("Esc", "close")], p).into_any_element();
             (Some(el), Some(hint))
         }
         ModalKind::Confirm {
@@ -996,7 +977,7 @@ pub fn render_overlay(
                 .flex_col()
                 .gap_3()
                 .p_3()
-                .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(detail))
+                .child(div().text_size(px(12.5)).text_color(p.text_secondary).child(detail))
                 .child(
                     div()
                         .flex()
@@ -1012,12 +993,12 @@ pub fn render_overlay(
                                 .items_center()
                                 .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(c(BG_ELEVATED))
+                                .bg(p.control)
                                 .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .text_xs()
-                                .text_color(c(TEXT_PRIMARY))
-                                .hover(|s| s.bg(c(BG_ELEVATED_HOVER)))
+                                .border_color(p.border_control)
+                                .text_size(px(12.0))
+                                .text_color(p.text_primary)
+                                .hover(move |s| s.bg(p.control_hover))
                                 .child("Cancel")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_modal(window, cx);
@@ -1032,12 +1013,12 @@ pub fn render_overlay(
                                 .items_center()
                                 .rounded(px(4.0))
                                 .cursor_pointer()
-                                .bg(c(BG_DANGER_SUBTLE))
+                                .bg(p.danger_subtle)
                                 .border_1()
-                                .border_color(c(DANGER))
-                                .text_xs()
-                                .text_color(c(DANGER))
-                                .hover(|s| s.bg(c(DANGER)).text_color(c(BG_SURFACE)))
+                                .border_color(p.danger)
+                                .text_size(px(12.0))
+                                .text_color(p.danger)
+                                .hover(move |s| s.bg(p.danger).text_color(gpui_kit::rgb(0xffffff)))
                                 .child(confirm_label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.execute_confirm_action(action.clone(), window, cx);
@@ -1046,14 +1027,15 @@ pub fn render_overlay(
                 )
                 .into_any_element();
             let hint =
-                footer_hint(vec![("Enter", "confirm"), ("Esc", "cancel")]).into_any_element();
+                footer_hint(vec![("Enter", "confirm"), ("Esc", "cancel")], p).into_any_element();
             (Some(el), Some(hint))
         }
         ModalKind::RenamePath(_)
         | ModalKind::NewFolder
         | ModalKind::NewTag(_)
         | ModalKind::RenameTag(_) => {
-            let hint = footer_hint(vec![("Enter", "save"), ("Esc", "cancel")]).into_any_element();
+            let hint =
+                footer_hint(vec![("Enter", "save"), ("Esc", "cancel")], p).into_any_element();
             (None, Some(hint))
         }
     };
@@ -1070,7 +1052,7 @@ pub fn render_overlay(
             .items_start()
             .justify_center()
             .pt(px(80.0))
-            .bg(gpui_kit::rgba(OVERLAY_SCRIM))
+            .bg(p.overlay_scrim)
             .on_action(
                 cx.listener(|this, _: &crate::actions::ModalTab, window, cx| {
                     if this.modal == ModalKind::QuickTag {
@@ -1131,9 +1113,9 @@ pub fn render_overlay(
                     .flex()
                     .flex_col()
                     .w(px(modal_width))
-                    .bg(c(BG_SURFACE))
+                    .bg(p.overlay)
                     .border_1()
-                    .border_color(c(BORDER_STRONG))
+                    .border_color(p.border_control)
                     .rounded(px(6.0))
                     .shadow_lg()
                     .overflow_hidden()
@@ -1152,15 +1134,15 @@ pub fn render_overlay(
                                 .gap_2()
                                 .h(px(30.0))
                                 .px_2()
-                                .bg(c(BG_ELEVATED))
+                                .bg(p.chrome)
                                 .border_b_1()
-                                .border_color(c(BORDER))
-                                .when(!has_input, |el| el.child(prefix_icon_clone(&modal)))
+                                .border_color(p.border_hairline)
+                                .when(!has_input, |el| el.child(prefix_icon_clone(&modal, p)))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(13.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(TEXT_PRIMARY))
+                                        .text_color(p.text_primary)
                                         .truncate()
                                         .child(title),
                                 )
@@ -1171,11 +1153,11 @@ pub fn render_overlay(
                                             .px(px(5.0))
                                             .py(px(1.0))
                                             .rounded(px(3.0))
-                                            .bg(c(BG_SURFACE))
+                                            .bg(p.control)
                                             .border_1()
-                                            .border_color(c(BORDER))
-                                            .text_xs()
-                                            .text_color(c(TEXT_MUTED))
+                                            .border_color(p.border_hairline)
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
                                             .truncate()
                                             .child(ctx_badge),
                                     )
@@ -1192,7 +1174,7 @@ pub fn render_overlay(
                                 .px(px(if is_launcher { 12.0 } else { 8.0 }))
                                 .gap_2()
                                 .when(is_launcher, |s| {
-                                    s.bg(c(BG_ELEVATED)).border_b_1().border_color(c(BORDER))
+                                    s.bg(p.chrome).border_b_1().border_color(p.border_hairline)
                                 })
                                 .child(prefix)
                                 .child(div().flex_1().min_w_0().child(if is_launcher {
@@ -1206,7 +1188,7 @@ pub fn render_overlay(
                                         .appearance(false)
                                         .small()
                                         .px(px(2.0))
-                                        .text_xs()
+                                        .text_size(px(12.5))
                                 })),
                         )
                     })
@@ -1217,11 +1199,11 @@ pub fn render_overlay(
     )
 }
 
-fn prefix_icon_clone(modal: &ModalKind) -> gpui_kit::AnyElement {
+fn prefix_icon_clone(modal: &ModalKind, p: ThemePalette) -> gpui_kit::AnyElement {
     match modal {
         ModalKind::Confirm { .. } => Icon::new(IconName::TriangleAlert)
             .with_size(Size::XSmall)
-            .text_color(c(DANGER))
+            .text_color(p.danger)
             .into_any_element(),
         _ => div().into_any_element(),
     }
@@ -1233,7 +1215,8 @@ pub fn render_context_menu(
     cx: &mut Context<TaggyApp>,
 ) -> Option<gpui_kit::AnyElement> {
     let menu = app.context_menu.clone()?;
-    let menu_w = 176.0_f32;
+    let p = palette(cx);
+    let menu_w = 184.0_f32;
     let mono_font = cx.theme().mono_font_family.clone();
     let (item_count, sep_count, items): (usize, usize, gpui_kit::AnyElement) = match menu.target {
         ContextMenuTarget::Tag(tid) => {
@@ -1252,17 +1235,19 @@ pub fn render_context_menu(
                         "Rename",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.open_modal(ModalKind::RenameTag(tid), &current_name, window, cx);
                         }),
                     ))
-                    .child(menu_separator())
+                    .child(menu_separator(p))
                     .child(menu_item(
                         "cm-div-up",
                         "Move Up",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.nudge_tag_order(tid, -1, cx);
@@ -1273,17 +1258,19 @@ pub fn render_context_menu(
                         "Move Down",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.nudge_tag_order(tid, 1, cx);
                         }),
                     ))
-                    .child(menu_separator())
+                    .child(menu_separator(p))
                     .child(menu_item(
                         "cm-div-del",
                         "Delete Divider",
                         None,
                         true,
+                        p,
                         cx.listener(move |this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.delete_tag(tid, taggy_core::DeleteTagMode::PromoteChildren, cx);
@@ -1300,6 +1287,7 @@ pub fn render_context_menu(
                         "New Child",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.open_modal(ModalKind::NewTag(Some(tid)), "", window, cx);
@@ -1310,6 +1298,7 @@ pub fn render_context_menu(
                         "Add Divider Below",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.create_divider(parent_id, Some(tid), cx);
@@ -1320,6 +1309,7 @@ pub fn render_context_menu(
                         "Rename",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.open_modal(ModalKind::RenameTag(tid), &current_name, window, cx);
@@ -1330,6 +1320,7 @@ pub fn render_context_menu(
                         "Color",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.open_modal(ModalKind::RecolorTag(tid), &current_color, window, cx);
@@ -1340,17 +1331,19 @@ pub fn render_context_menu(
                         "Merge…",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.open_modal(ModalKind::MergeTag(tid), "", window, cx);
                         }),
                     ))
-                    .child(menu_separator())
+                    .child(menu_separator(p))
                     .child(menu_item(
                         "cm-tag-up",
                         "Move Up",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.nudge_tag_order(tid, -1, cx);
@@ -1361,17 +1354,19 @@ pub fn render_context_menu(
                         "Move Down",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.nudge_tag_order(tid, 1, cx);
                         }),
                     ))
-                    .child(menu_separator())
+                    .child(menu_separator(p))
                     .child(menu_item(
                         "cm-tag-del",
                         "Delete",
                         None,
                         true,
+                        p,
                         cx.listener(move |this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.delete_tag(tid, taggy_core::DeleteTagMode::PromoteChildren, cx);
@@ -1382,6 +1377,7 @@ pub fn render_context_menu(
                         "Delete Subtree…",
                         None,
                         true,
+                        p,
                         cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.request_delete_tag_subtree(tid, window, cx);
@@ -1402,6 +1398,7 @@ pub fn render_context_menu(
                     "New Tag",
                     None,
                     false,
+                    p,
                     cx.listener(|this, _, window, cx| {
                         this.close_context_menu(cx);
                         this.open_modal(ModalKind::NewTag(None), "", window, cx);
@@ -1412,6 +1409,7 @@ pub fn render_context_menu(
                     "New Divider",
                     None,
                     false,
+                    p,
                     cx.listener(|this, _, _, cx| {
                         this.close_context_menu(cx);
                         this.create_divider(None, None, cx);
@@ -1432,6 +1430,7 @@ pub fn render_context_menu(
                     "Open",
                     None,
                     false,
+                    p,
                     cx.listener(move |this, _, _, cx| {
                         this.close_context_menu(cx);
                         if this.active_dir.as_deref() != Some(rel_open.as_str()) {
@@ -1444,6 +1443,7 @@ pub fn render_context_menu(
                     "New Folder",
                     None,
                     false,
+                    p,
                     cx.listener(move |this, _, window, cx| {
                         this.close_context_menu(cx);
                         if this.active_dir.as_deref() != Some(rel_new.as_str()) {
@@ -1452,7 +1452,7 @@ pub fn render_context_menu(
                         this.open_modal(ModalKind::NewFolder, "", window, cx);
                     }),
                 ))
-                .child(menu_separator())
+                .child(menu_separator(p))
                 .child(menu_item(
                     "cm-dir-reveal",
                     #[cfg(target_os = "macos")]
@@ -1461,6 +1461,7 @@ pub fn render_context_menu(
                     "Reveal in File Manager",
                     None,
                     false,
+                    p,
                     cx.listener(move |this, _, _, cx| {
                         this.close_context_menu(cx);
                         if let Some(ws) = &this.workspace {
@@ -1477,6 +1478,7 @@ pub fn render_context_menu(
                     "Copy Path",
                     None,
                     false,
+                    p,
                     cx.listener(move |this, _, _, cx| {
                         this.close_context_menu(cx);
                         if let Some(ws) = &this.workspace {
@@ -1541,6 +1543,7 @@ pub fn render_context_menu(
                         "Relink…",
                         None,
                         false,
+                        p,
                         cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.open_modal(
@@ -1556,17 +1559,19 @@ pub fn render_context_menu(
                         "Purge…",
                         None,
                         true,
+                        p,
                         cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.request_purge_missing(missing_id, window, cx);
                         }),
                     ))
-                    .child(menu_separator())
+                    .child(menu_separator(p))
                     .child(menu_item(
                         "cm-ent-tag",
                         tag_label,
                         Some(("T".to_string(), mono_font.clone())),
                         false,
+                        p,
                         cx.listener(|this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.open_modal(ModalKind::QuickTag, "", window, cx);
@@ -1577,6 +1582,7 @@ pub fn render_context_menu(
                         copy_path_label,
                         Some((copy_plain_kbd, mono_font.clone())),
                         false,
+                        p,
                         cx.listener(|this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.copy_plain_paths(cx);
@@ -1604,6 +1610,7 @@ pub fn render_context_menu(
                         tag_label,
                         Some(("T".to_string(), mono_font.clone())),
                         false,
+                        p,
                         cx.listener(|this, _, window, cx| {
                             this.close_context_menu(cx);
                             this.open_modal(ModalKind::QuickTag, "", window, cx);
@@ -1615,6 +1622,7 @@ pub fn render_context_menu(
                             "Rename",
                             Some(("F2".to_string(), mono_font.clone())),
                             false,
+                            p,
                             cx.listener(move |this, _, window, cx| {
                                 this.close_context_menu(cx);
                                 this.open_modal(
@@ -1626,16 +1634,17 @@ pub fn render_context_menu(
                             }),
                         ))
                     })
-                    .child(menu_separator())
+                    .child(menu_separator(p))
                     .when(show_reveal, |el| {
                         el.child(menu_item(
                             "cm-ent-reveal",
                             #[cfg(target_os = "macos")]
                             "Reveal in Finder",
                             #[cfg(not(target_os = "macos"))]
-                            "Reveal in Explorer",
+                            "Reveal in File Manager",
                             Some((reveal_kbd, mono_font.clone())),
                             false,
+                            p,
                             cx.listener(|this, _, _, cx| {
                                 this.close_context_menu(cx);
                                 this.reveal_selected_in_file_manager(cx);
@@ -1647,6 +1656,7 @@ pub fn render_context_menu(
                         copy_label,
                         Some((copy_kbd, mono_font.clone())),
                         false,
+                        p,
                         cx.listener(|this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.copy_selected_paths(cx);
@@ -1657,17 +1667,19 @@ pub fn render_context_menu(
                         copy_path_label,
                         Some((copy_plain_kbd, mono_font.clone())),
                         false,
+                        p,
                         cx.listener(|this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.copy_plain_paths(cx);
                         }),
                     ))
-                    .child(menu_separator())
+                    .child(menu_separator(p))
                     .child(menu_item(
                         "cm-ent-trash",
                         trash_label,
                         Some((trash_kbd.to_string(), mono_font.clone())),
                         true,
+                        p,
                         cx.listener(|this, _, _, cx| {
                             this.close_context_menu(cx);
                             this.trash_selected_entries(cx);
@@ -1681,7 +1693,7 @@ pub fn render_context_menu(
 
     let vp_w: f32 = viewport.width.into();
     let vp_h: f32 = viewport.height.into();
-    let menu_h = (item_count as f32) * 24.0 + (sep_count as f32) * 9.0 + 10.0;
+    let menu_h = (item_count as f32) * 26.0 + (sep_count as f32) * 9.0 + 10.0;
     let raw_x: f32 = menu.pos.x.into();
     let raw_y: f32 = menu.pos.y.into();
     let left = px(raw_x.clamp(4.0, (vp_w - menu_w - 4.0).max(4.0)));
@@ -1716,10 +1728,10 @@ pub fn render_context_menu(
                     .top(top)
                     .w(px(menu_w))
                     .py_1()
-                    .bg(c(BG_SURFACE))
+                    .bg(p.overlay)
                     .border_1()
-                    .border_color(c(BORDER_STRONG))
-                    .rounded(px(4.0))
+                    .border_color(p.border_control)
+                    .rounded(px(6.0))
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
@@ -1738,6 +1750,7 @@ fn menu_item(
     label: impl Into<SharedString>,
     shortcut: Option<(String, SharedString)>,
     danger: bool,
+    p: ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     let label: SharedString = label.into();
@@ -1747,15 +1760,15 @@ fn menu_item(
         .items_center()
         .justify_between()
         .gap_2()
-        .h(px(24.0))
+        .h(px(26.0))
         .px_2()
         .cursor_pointer()
-        .text_xs()
-        .text_color(c(if danger { DANGER } else { TEXT_PRIMARY }))
-        .hover(move |s| s.bg(c(if danger { BG_DANGER_SUBTLE } else { BG_HOVER })))
+        .text_size(px(12.5))
+        .text_color(if danger { p.danger } else { p.text_primary })
+        .hover(move |s| s.bg(if danger { p.danger_subtle } else { p.control_hover }))
         .child(div().min_w_0().truncate().child(label))
         .when_some(shortcut, |el, (sc, mono)| {
-            el.child(shortcut_text(&sc, mono))
+            el.child(shortcut_text(&sc, mono, p))
         })
         .on_click(on_click)
 }
