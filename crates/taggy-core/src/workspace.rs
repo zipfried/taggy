@@ -1240,23 +1240,69 @@ impl Workspace {
         items: &[(&str, EntryKind)],
         tag_id: TagId,
     ) -> Result<Vec<EntryId>> {
-        let tag = self.get_tag(tag_id)?;
-        if tag.is_divider {
-            return Err(TaggyError::CannotTagDivider(tag_id));
+        self.tag_paths_multi(items, &[tag_id])
+    }
+
+    /// Atomically tag multiple paths with multiple tags in a single SQLite transaction
+    /// and a single Undo step, maintaining canonical antichain semantics.
+    pub fn tag_paths_multi(
+        &mut self,
+        items: &[(&str, EntryKind)],
+        tag_ids: &[TagId],
+    ) -> Result<Vec<EntryId>> {
+        let mut unique_tag_ids = Vec::with_capacity(tag_ids.len());
+        let mut seen_tags = HashSet::new();
+        for &tid in tag_ids {
+            let tag = self.get_tag(tid)?;
+            if tag.is_divider {
+                return Err(TaggyError::CannotTagDivider(tid));
+            }
+            if seen_tags.insert(tid) {
+                unique_tag_ids.push(tid);
+            }
         }
+        if unique_tag_ids.is_empty() || items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Reduce `unique_tag_ids` to its canonical antichain so applying an ancestor and
+        // descendant together never records the redundant ancestor.
+        let minimal_tag_ids: Vec<TagId> = unique_tag_ids
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                !unique_tag_ids.iter().any(|&other| {
+                    other != tid
+                        && self
+                            .state
+                            .ancestors
+                            .get(&other)
+                            .is_some_and(|ancs| ancs.contains(&tid))
+                })
+            })
+            .collect();
+
         let now_ms = current_wall_ms();
         let mut patch = DomainPatch::default();
         let mut result_ids = Vec::with_capacity(items.len());
         let mut seen_new: HashMap<String, EntryId> = HashMap::new();
-        let mut last_name = String::new();
+        let mut affected_entries: HashSet<EntryId> = HashSet::new();
+        let mut last_affected_name = String::new();
 
         for &(rel_path, kind) in items {
             let norm = normalize_rel_str(rel_path)?;
-            last_name = rel_name(&norm).to_string();
 
             if let Some(&existing_id) = self.state.present_path_to_entry.get(&norm) {
-                if !self.is_covered_by_tag(existing_id, tag_id) {
-                    self.record_antichain_tag_add(&mut patch, existing_id, tag_id);
+                let mut changed = false;
+                for &tid in &minimal_tag_ids {
+                    if !self.is_covered_by_tag(existing_id, tid) {
+                        self.record_antichain_tag_add(&mut patch, existing_id, tid);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    affected_entries.insert(existing_id);
+                    last_affected_name = rel_name(&norm).to_string();
                 }
                 result_ids.push(existing_id);
                 continue;
@@ -1268,9 +1314,13 @@ impl Workspace {
 
             let (entry, os_file_id) = self.probe_new_entry(&norm, kind)?;
             let entry_id = entry.id;
-            seen_new.insert(norm, entry_id);
+            seen_new.insert(norm.clone(), entry_id);
+            affected_entries.insert(entry_id);
+            last_affected_name = rel_name(&norm).to_string();
             patch.record_entry(&self.state, entry_id, Some(entry));
-            patch.record_entry_tag(&self.state, entry_id, tag_id, true);
+            for &tid in &minimal_tag_ids {
+                patch.record_entry_tag(&self.state, entry_id, tid, true);
+            }
             if let Some(fid) = os_file_id {
                 patch.record_file_id(entry_id, None, Some((fid, now_ms)));
             }
@@ -1278,25 +1328,50 @@ impl Workspace {
         }
 
         if !patch.is_empty() {
-            let count = patch
-                .entry_tags
-                .values()
-                .filter(|&(_, after)| *after)
-                .count();
-            let label = if count == 1 {
-                format!("Tag '{last_name}' with '{}'", tag.name)
+            let item_count = affected_entries.len();
+            let label = if minimal_tag_ids.len() == 1 {
+                let tag_name = self
+                    .state
+                    .resolved_names
+                    .get(&minimal_tag_ids[0])
+                    .cloned()
+                    .or_else(|| {
+                        self.state
+                            .tags
+                            .get(&minimal_tag_ids[0])
+                            .map(|t| t.name.clone())
+                    })
+                    .unwrap_or_else(|| "tag".to_string());
+                if item_count == 1 {
+                    format!("Tag '{last_affected_name}' with '{tag_name}'")
+                } else {
+                    format!("Tag {item_count} items with '{tag_name}'")
+                }
             } else {
-                format!("Tag {count} items with '{}'", tag.name)
+                let tag_count = minimal_tag_ids.len();
+                if item_count == 1 {
+                    format!("Tag '{last_affected_name}' with {tag_count} tags")
+                } else {
+                    format!("Tag {item_count} items with {tag_count} tags")
+                }
             };
             self.commit_patch(patch, label)?;
         }
-        if !items.is_empty() {
-            self.record_recent_tag(tag_id);
+        for tid in unique_tag_ids {
+            self.record_recent_tag(tid);
         }
         Ok(result_ids)
     }
 
     pub fn untag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
+        self.untag_entries_batch(&[entry_id], tag_id)?;
+        Ok(())
+    }
+
+    /// Atomically remove `tag_id` from all given entries that directly hold it,
+    /// deleting any managed entry that loses its last tag, in a single SQLite
+    /// transaction and a single Undo step. Returns the number of modified entries.
+    pub fn untag_entries_batch(&mut self, entry_ids: &[EntryId], tag_id: TagId) -> Result<usize> {
         let tag_name = self
             .state
             .resolved_names
@@ -1304,54 +1379,17 @@ impl Workspace {
             .cloned()
             .or_else(|| self.state.tags.get(&tag_id).map(|t| t.name.clone()))
             .unwrap_or_else(|| "tag".to_string());
-        if !self.state.entry_tags.contains(&(entry_id, tag_id)) {
-            return Ok(());
-        }
 
         let mut patch = DomainPatch::default();
-        patch.record_entry_tag(&self.state, entry_id, tag_id, false);
-        let remaining = self
-            .state
-            .active_entry_tags(entry_id)
-            .iter()
-            .filter(|&&t| t != tag_id)
-            .count();
-        if remaining == 0 {
-            patch.record_entry(&self.state, entry_id, None);
-            for &(e, t) in &self.state.entry_tags {
-                if e == entry_id {
-                    patch.record_entry_tag(&self.state, e, t, false);
-                }
-            }
-            let old_fid = get_local_file_id_row(&self.conn, entry_id).ok().flatten();
-            if old_fid.is_some() {
-                patch.record_file_id(entry_id, old_fid, None);
-            }
-        }
-        self.commit_patch(patch, format!("Untag '{tag_name}'"))
-    }
+        let mut seen = HashSet::new();
+        let mut modified = 0usize;
 
-    /// Replace an explicit child tag on an entry with its parent tag.
-    /// If there is no parent tag and no other tags remain, deletes the entry.
-    pub fn promote_entry_tag_to_parent(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
-        let tag = self.get_tag(tag_id)?;
-        let parent_id = self.state.effective_parent.get(&tag_id).copied().flatten();
-        let mut patch = DomainPatch::default();
-        patch.record_entry_tag(&self.state, entry_id, tag_id, false);
-
-        if let Some(pid) = parent_id {
-            let covered = self.state.active_entry_tags(entry_id).iter().any(|et| {
-                *et != tag_id
-                    && self
-                        .state
-                        .ancestors
-                        .get(et)
-                        .is_some_and(|ancs| ancs.contains(&pid))
-            });
-            if !covered {
-                patch.record_entry_tag(&self.state, entry_id, pid, true);
+        for &entry_id in entry_ids {
+            if !seen.insert(entry_id) || !self.state.entry_tags.contains(&(entry_id, tag_id)) {
+                continue;
             }
-        } else {
+            modified += 1;
+            patch.record_entry_tag(&self.state, entry_id, tag_id, false);
             let remaining = self
                 .state
                 .active_entry_tags(entry_id)
@@ -1371,15 +1409,96 @@ impl Workspace {
                 }
             }
         }
+
+        if modified == 0 {
+            return Ok(0);
+        }
+        let label = if modified == 1 {
+            format!("Untag '{tag_name}'")
+        } else {
+            format!("Untag '{tag_name}' from {modified} items")
+        };
+        self.commit_patch(patch, label)?;
+        Ok(modified)
+    }
+
+    /// Replace an explicit child tag on an entry with its parent tag.
+    /// If there is no parent tag and no other tags remain, deletes the entry.
+    pub fn promote_entry_tag_to_parent(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
+        self.promote_entries_tag_batch(&[entry_id], tag_id)?;
+        Ok(())
+    }
+
+    /// Atomically replace an explicit child tag with its parent tag across all
+    /// given entries that directly hold it, maintaining canonical antichain semantics
+    /// and deleting entries that lose their last tag, in a single SQLite transaction
+    /// and a single Undo step. Returns the number of modified entries.
+    pub fn promote_entries_tag_batch(
+        &mut self,
+        entry_ids: &[EntryId],
+        tag_id: TagId,
+    ) -> Result<usize> {
+        let tag = self.get_tag(tag_id)?;
+        let parent_id = self.state.effective_parent.get(&tag_id).copied().flatten();
+        let mut patch = DomainPatch::default();
+        let mut seen = HashSet::new();
+        let mut modified = 0usize;
+
+        for &entry_id in entry_ids {
+            if !seen.insert(entry_id) || !self.state.entry_tags.contains(&(entry_id, tag_id)) {
+                continue;
+            }
+            modified += 1;
+            patch.record_entry_tag(&self.state, entry_id, tag_id, false);
+
+            if let Some(pid) = parent_id {
+                let covered = self.state.active_entry_tags(entry_id).iter().any(|et| {
+                    *et != tag_id
+                        && self
+                            .state
+                            .ancestors
+                            .get(et)
+                            .is_some_and(|ancs| ancs.contains(&pid))
+                });
+                if !covered {
+                    patch.record_entry_tag(&self.state, entry_id, pid, true);
+                }
+            } else {
+                let remaining = self
+                    .state
+                    .active_entry_tags(entry_id)
+                    .iter()
+                    .filter(|&&t| t != tag_id)
+                    .count();
+                if remaining == 0 {
+                    patch.record_entry(&self.state, entry_id, None);
+                    for &(e, t) in &self.state.entry_tags {
+                        if e == entry_id {
+                            patch.record_entry_tag(&self.state, e, t, false);
+                        }
+                    }
+                    let old_fid = get_local_file_id_row(&self.conn, entry_id).ok().flatten();
+                    if old_fid.is_some() {
+                        patch.record_file_id(entry_id, old_fid, None);
+                    }
+                }
+            }
+        }
+
+        if modified == 0 {
+            return Ok(0);
+        }
         let label = match parent_id.and_then(|pid| self.state.resolved_names.get(&pid)) {
-            Some(pname) => format!("Promote '{}' to '{pname}'", tag.name),
-            None => format!("Remove tag '{}'", tag.name),
+            Some(pname) if modified == 1 => format!("Promote '{}' to '{pname}'", tag.name),
+            Some(pname) => format!("Promote '{}' to '{pname}' ({modified} items)", tag.name),
+            None if modified == 1 => format!("Remove tag '{}'", tag.name),
+            None => format!("Remove tag '{}' from {modified} items", tag.name),
         };
         self.commit_patch(patch, label)?;
         if let Some(pid) = parent_id {
             self.record_recent_tag(pid);
         }
-        Ok(())
+        Ok(modified)
     }
 
     pub fn entry_explicit_tags(&self, entry_id: EntryId) -> Vec<TagId> {
@@ -2271,5 +2390,128 @@ mod tests {
         assert_eq!(ws2.recent_tags().get(&synth), Some(&ts_pad));
         assert!(!ws2.recent_tags().contains_key(&kick));
         assert!(!ws2.recent_tags().contains_key(&pad));
+    }
+
+    #[test]
+    fn batch_tag_ops_are_single_undo_steps_and_preserve_invariants() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.wav"), b"aaa").unwrap();
+        std::fs::write(root.join("b.wav"), b"bbb").unwrap();
+        std::fs::write(root.join("c.wav"), b"ccc").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let drums = ws.ensure_tag_path("drums").unwrap();
+        let kick = ws.ensure_tag_path("drums/kick").unwrap();
+        let snare = ws.ensure_tag_path("drums/snare").unwrap();
+        let synth = ws.ensure_tag_path("synth").unwrap();
+        let div = ws.create_divider(None, "Section").unwrap();
+
+        // Divider rejection is enforced before mutating anything.
+        assert!(matches!(
+            ws.tag_paths_multi(&[("a.wav", EntryKind::File)], &[synth, div]),
+            Err(TaggyError::CannotTagDivider(_))
+        ));
+        assert!(ws.state().entries.is_empty());
+
+        // tag_paths_multi canonicalizes antichain within tag_ids (drums + kick -> kick only)
+        // and applies multiple tags to multiple paths as ONE undo step.
+        let ids = ws
+            .tag_paths_multi(
+                &[
+                    ("a.wav", EntryKind::File),
+                    ("b.wav", EntryKind::File),
+                    ("a.wav", EntryKind::File),
+                ],
+                &[drums, kick, synth, kick],
+            )
+            .unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], ids[2]);
+        let (e_a, e_b) = (ids[0], ids[1]);
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![kick, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_b), vec![kick, synth]);
+        assert!(ws.recent_tags().contains_key(&drums));
+        assert!(ws.recent_tags().contains_key(&kick));
+        assert!(ws.recent_tags().contains_key(&synth));
+
+        // Single undo reverts ALL tags & newly created entries.
+        let label = ws.undo().unwrap().unwrap();
+        assert_eq!(label, "Tag 2 items with 2 tags");
+        assert!(ws.state().entries.is_empty());
+
+        // Single redo reapplies everything cleanly.
+        assert_eq!(ws.redo().unwrap().unwrap(), "Tag 2 items with 2 tags");
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![kick, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_b), vec![kick, synth]);
+
+        // Tag c.wav with kick only, and add snare to b.wav (so b has kick+snare+synth).
+        let e_c = ws.tag_path("c.wav", EntryKind::File, kick).unwrap();
+        ws.tag_entry(e_b, snare).unwrap();
+
+        // promote_entries_tag_batch promotes kick -> drums across a, b, c in ONE undo step,
+        // respecting antichain on b (snare already covers drums!).
+        let promoted = ws
+            .promote_entries_tag_batch(&[e_a, e_b, e_c, e_a], kick)
+            .unwrap();
+        assert_eq!(promoted, 3);
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![drums, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_b), vec![snare, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_c), vec![drums]);
+
+        // Single undo restores kick on all three entries.
+        let p_label = ws.undo().unwrap().unwrap();
+        assert_eq!(p_label, "Promote 'kick' to 'drums' (3 items)");
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![kick, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_b), vec![kick, snare, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_c), vec![kick]);
+
+        // Single redo reapplies promotion.
+        assert_eq!(ws.redo().unwrap().unwrap(), p_label);
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![drums, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_b), vec![snare, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_c), vec![drums]);
+
+        // No-op when no entry holds the tag.
+        assert_eq!(ws.promote_entries_tag_batch(&[e_a, e_b], kick).unwrap(), 0);
+        assert_eq!(ws.undo_label().unwrap(), p_label);
+
+        // untag_entries_batch removes drums from a and c (c loses last tag -> entry deleted)
+        // and skips b (which does not directly hold drums) in ONE undo step.
+        let untagged = ws
+            .untag_entries_batch(&[e_a, e_b, e_c, e_c], drums)
+            .unwrap();
+        assert_eq!(untagged, 2);
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![synth]);
+        assert_eq!(ws.entry_explicit_tags(e_b), vec![snare, synth]);
+        assert!(!ws.state().entries.contains_key(&e_c));
+
+        // Single undo restores drums on a and recreates c with drums.
+        let u_label = ws.undo().unwrap().unwrap();
+        assert_eq!(u_label, "Untag 'drums' from 2 items");
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![drums, synth]);
+        assert_eq!(ws.entry_explicit_tags(e_c), vec![drums]);
+
+        // Single redo deletes c again and removes drums from a.
+        assert_eq!(ws.redo().unwrap().unwrap(), u_label);
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![synth]);
+        assert!(!ws.state().entries.contains_key(&e_c));
+
+        // Promoting a root tag (synth) removes it and deletes entries that lose their last tag.
+        let root_promoted = ws.promote_entries_tag_batch(&[e_a, e_b], synth).unwrap();
+        assert_eq!(root_promoted, 2);
+        assert!(!ws.state().entries.contains_key(&e_a));
+        assert_eq!(ws.entry_explicit_tags(e_b), vec![snare]);
+
+        ws.undo().unwrap();
+        assert_eq!(ws.entry_explicit_tags(e_a), vec![synth]);
+        assert_eq!(ws.entry_explicit_tags(e_b), vec![snare, synth]);
+
+        // Verify persistence after reopening.
+        drop(ws);
+        let ws2 = Workspace::open(root).unwrap();
+        assert_eq!(ws2.entry_explicit_tags(e_a), vec![synth]);
+        assert_eq!(ws2.entry_explicit_tags(e_b), vec![snare, synth]);
+        assert!(!ws2.state().entries.contains_key(&e_c));
     }
 }

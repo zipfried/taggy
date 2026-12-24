@@ -127,6 +127,10 @@ pub enum Term {
     /// Evaluates to `true` consistently across AND/OR expressions while parse warnings
     /// surface the unknown tag to the user.
     UnknownNegatedTag(String),
+    /// Explicitly references a tag (`#unknown_tag` / `=#unknown_tag`) that does not exist.
+    /// Evaluates to `false` consistently across AND/OR expressions while parse warnings
+    /// surface the unknown tag to the user.
+    UnknownTag(String),
     /// Filename/path substring search.
     Text(String),
 }
@@ -199,6 +203,7 @@ impl QuerySpec {
                         Term::TagSubtree(_)
                             | Term::TagDirect(_)
                             | Term::Status(EntryStatus::Missing)
+                            | Term::UnknownTag(_)
                     )
                 })
         })
@@ -324,6 +329,7 @@ pub fn eval_groups_in_mem(
                 !(kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h)))
             }
             Term::UnknownNegatedTag(_) => true,
+            Term::UnknownTag(_) => false,
             Term::Text(_) => lower.as_deref().is_some_and(|l| rel_lower.contains(l)),
         });
         if !ok {
@@ -333,34 +339,56 @@ pub fn eval_groups_in_mem(
     true
 }
 
+struct QueryToken {
+    text: String,
+    /// True when the token began with an opening quote (`"..."`), forcing literal text search
+    /// and disabling `OR` / `|` / tag / prefix operator interpretation.
+    quoted: bool,
+}
+
 /// Tokenize a query string preserving quoted phrases and `|` OR separators.
-fn tokenize_query(input: &str) -> Vec<String> {
+fn tokenize_query(input: &str) -> Vec<QueryToken> {
     let mut tokens = Vec::new();
     let mut buf = String::new();
     let mut in_quotes = false;
+    let mut quoted = false;
 
     for ch in input.chars() {
         if ch == '"' {
+            if !in_quotes && buf.is_empty() {
+                quoted = true;
+            }
             in_quotes = !in_quotes;
             continue;
         }
         if !in_quotes && ch.is_whitespace() {
             if !buf.is_empty() {
-                tokens.push(std::mem::take(&mut buf));
+                tokens.push(QueryToken {
+                    text: std::mem::take(&mut buf),
+                    quoted,
+                });
             }
+            quoted = false;
             continue;
         }
         if !in_quotes && ch == '|' {
             if !buf.is_empty() {
-                tokens.push(std::mem::take(&mut buf));
+                tokens.push(QueryToken {
+                    text: std::mem::take(&mut buf),
+                    quoted,
+                });
             }
-            tokens.push("|".into());
+            quoted = false;
+            tokens.push(QueryToken {
+                text: "|".into(),
+                quoted: false,
+            });
             continue;
         }
         buf.push(ch);
     }
     if !buf.is_empty() {
-        tokens.push(buf);
+        tokens.push(QueryToken { text: buf, quoted });
     }
     tokens
 }
@@ -374,11 +402,15 @@ impl Workspace {
         let mut pending_or = false;
 
         for tok in tokens {
-            if tok == "|" {
+            if !tok.quoted && (tok.text == "|" || tok.text == "OR") {
                 pending_or = true;
                 continue;
             }
-            let terms = self.parse_single_token(&tok, &mut warnings)?;
+            let terms = if tok.quoted {
+                vec![Term::Text(tok.text)]
+            } else {
+                self.parse_single_token(&tok.text, &mut warnings)?
+            };
             if terms.is_empty() {
                 pending_or = false;
                 continue;
@@ -503,24 +535,30 @@ impl Workspace {
             }
         }
 
-        if let Some(r) = tok.strip_prefix("-=").or_else(|| tok.strip_prefix("=-"))
-            && !r.is_empty()
+        let (negated, direct, explicit_tag, rest) = if let Some(r) = tok
+            .strip_prefix("-=#")
+            .or_else(|| tok.strip_prefix("=-#"))
+            .or_else(|| tok.strip_prefix("-#="))
         {
-            return self.resolve_tag_term(r, true, true, warnings);
-        }
-        let (negated, rest) = if let Some(r) = tok.strip_prefix('-') {
-            (true, r)
+            (true, true, true, r)
+        } else if let Some(r) = tok.strip_prefix("-=").or_else(|| tok.strip_prefix("=-")) {
+            (true, true, false, r)
+        } else if let Some(r) = tok.strip_prefix("-#") {
+            (true, false, true, r)
+        } else if let Some(r) = tok.strip_prefix("=#").or_else(|| tok.strip_prefix("#=")) {
+            (false, true, true, r)
+        } else if let Some(r) = tok.strip_prefix('-') {
+            (true, false, false, r)
+        } else if let Some(r) = tok.strip_prefix('=') {
+            (false, true, false, r)
+        } else if let Some(r) = tok.strip_prefix('#') {
+            (false, false, true, r)
         } else {
-            (false, tok)
-        };
-        let (direct, rest) = if let Some(r) = rest.strip_prefix('=') {
-            (true, r)
-        } else {
-            (false, rest)
+            (false, false, false, tok)
         };
 
-        if (negated || direct) && !rest.is_empty() {
-            return self.resolve_tag_term(rest, negated, direct, warnings);
+        if (negated || direct || explicit_tag) && !rest.is_empty() {
+            return self.resolve_tag_term(rest, negated, direct, explicit_tag, warnings);
         }
 
         // Plain token: try resolving as a tag path / leaf name first; fallback to text search.
@@ -539,6 +577,7 @@ impl Workspace {
         raw: &str,
         negated: bool,
         direct: bool,
+        explicit_tag: bool,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<Term>> {
         let ids: Vec<TagId> = if raw.contains('/') {
@@ -552,10 +591,14 @@ impl Workspace {
             }
         };
         if ids.is_empty() {
+            let prefix = tag_prefix_str(negated, direct, explicit_tag);
             if negated {
-                let prefix = if direct { "-=" } else { "-" };
                 warnings.push(format!("Unknown tag '{prefix}{raw}'"));
                 return Ok(vec![Term::UnknownNegatedTag(raw.to_string())]);
+            }
+            if explicit_tag {
+                warnings.push(format!("Unknown tag '{prefix}{raw}'"));
+                return Ok(vec![Term::UnknownTag(raw.to_string())]);
             }
             return Ok(vec![Term::Text(raw.to_string())]);
         }
@@ -928,6 +971,19 @@ impl Workspace {
     /// Convenience synchronous query used by tests and non-UI callers.
     pub fn query(&self, spec: &QuerySpec) -> Result<Vec<BrowseItem>> {
         self.query_output(spec).map(|o| o.items)
+    }
+}
+
+fn tag_prefix_str(negated: bool, direct: bool, explicit_tag: bool) -> &'static str {
+    match (negated, direct, explicit_tag) {
+        (true, true, true) => "-=#",
+        (true, true, false) => "-=",
+        (true, false, true) => "-#",
+        (true, false, false) => "-",
+        (false, true, true) => "=#",
+        (false, true, false) => "=",
+        (false, false, true) => "#",
+        (false, false, false) => "",
     }
 }
 
@@ -1544,5 +1600,114 @@ mod tests {
         assert_eq!(out.total_matched, total);
         assert_eq!(out.items.len(), MAX_QUERY_RESULTS);
         assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn query_or_keyword_and_explicit_hash_tag_prefixes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("drums")).unwrap();
+        std::fs::write(root.join("drums/misc.wav"), b"m").unwrap();
+        std::fs::write(root.join("drums/kick.wav"), b"k").unwrap();
+        std::fs::write(root.join("synth.wav"), b"s").unwrap();
+        std::fs::write(root.join("catalog.pdf"), b"c").unwrap();
+        std::fs::write(root.join("order_OR_log.txt"), b"o").unwrap();
+        std::fs::write(root.join("wip.wav"), b"w").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let drums = ws.ensure_tag_path("drums").unwrap();
+        let kick = ws.ensure_tag_path("drums/kick").unwrap();
+        let synth = ws.ensure_tag_path("synth").unwrap();
+        let cat = ws.ensure_tag_path("cat").unwrap();
+
+        ws.tag_path("drums/misc.wav", EntryKind::File, drums)
+            .unwrap();
+        ws.tag_path("drums/kick.wav", EntryKind::File, kick)
+            .unwrap();
+        ws.tag_path("synth.wav", EntryKind::File, synth).unwrap();
+        ws.tag_path("wip.wav", EntryKind::File, cat).unwrap();
+
+        let paths = |q: &str| -> Vec<String> {
+            let spec = ws.parse_query(q).unwrap();
+            ws.query(&spec)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.rel_path)
+                .collect()
+        };
+
+        // OR keyword behaves identically to `|` when unquoted and uppercase.
+        assert_eq!(
+            paths("drums OR synth"),
+            vec!["drums/kick.wav", "drums/misc.wav", "synth.wav"]
+        );
+        assert_eq!(paths("drums/kick OR synth"), paths("drums/kick | synth"));
+        assert_eq!(
+            paths("drums OR synth -kick"),
+            vec!["drums/misc.wav", "synth.wav"]
+        );
+        // Normal words containing "or" / "OR" are unaffected.
+        assert_eq!(paths("order"), vec!["order_OR_log.txt"]);
+        assert_eq!(paths("order_OR_log"), vec!["order_OR_log.txt"]);
+        // Lowercase `or` is not treated as the disjunction operator.
+        assert_eq!(paths("drums or synth"), Vec::<String>::new());
+        // Quoted `"OR"` forces literal filename substring search.
+        assert_eq!(paths("\"OR\""), vec!["order_OR_log.txt"]);
+        assert_eq!(
+            paths("synth OR \"OR\""),
+            vec!["order_OR_log.txt", "synth.wav"]
+        );
+        // Quoted `"cat"` forces filename substring search even though tag `cat` exists.
+        assert_eq!(paths("cat"), vec!["wip.wav"]);
+        assert_eq!(paths("\"cat\""), vec!["catalog.pdf"]);
+
+        // Explicit `#tag`, `=#tag`, `#=tag`, `-#tag`, `-=#tag`, `=-#tag`, `-#=tag`.
+        assert_eq!(paths("#cat"), vec!["wip.wav"]);
+        assert_eq!(paths("#drums"), vec!["drums/kick.wav", "drums/misc.wav"]);
+        assert_eq!(paths("=#drums"), vec!["drums/misc.wav"]);
+        assert_eq!(paths("#=drums"), vec!["drums/misc.wav"]);
+        assert_eq!(paths("#drums -#kick"), vec!["drums/misc.wav"]);
+        assert_eq!(paths("#drums -=#drums"), vec!["drums/kick.wav"]);
+        assert_eq!(paths("#drums =-#drums"), vec!["drums/kick.wav"]);
+        assert_eq!(paths("#drums -#=drums"), vec!["drums/kick.wav"]);
+        assert_eq!(
+            paths("#drums OR #synth"),
+            vec!["drums/kick.wav", "drums/misc.wav", "synth.wav"]
+        );
+        assert_eq!(paths("#drums/kick"), vec!["drums/kick.wav"]);
+
+        // Unknown explicit positive `#tag` warns and matches nothing (never falls back to text).
+        let (spec_unk, warns_unk) = ws.parse_query_with_warnings("#catalog").unwrap();
+        assert_eq!(warns_unk, vec!["Unknown tag '#catalog'"]);
+        assert_eq!(
+            spec_unk.groups,
+            vec![vec![Term::UnknownTag("catalog".into())]]
+        );
+        assert!(ws.query(&spec_unk).unwrap().is_empty());
+
+        // In OR with a valid tag, unknown `#tag` yields the valid tag results.
+        let (spec_or_unk, warns_or_unk) = ws.parse_query_with_warnings("#synth OR #nope").unwrap();
+        assert_eq!(warns_or_unk, vec!["Unknown tag '#nope'"]);
+        let or_unk_paths: Vec<String> = ws
+            .query(&spec_or_unk)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.rel_path)
+            .collect();
+        assert_eq!(or_unk_paths, vec!["synth.wav"]);
+
+        // Unknown negated `-#tag` / `-=#tag` warn with the exact prefix and preserve matches.
+        let (spec_neg_unk, warns_neg_unk) = ws.parse_query_with_warnings("#synth -#nope").unwrap();
+        assert_eq!(warns_neg_unk, vec!["Unknown tag '-#nope'"]);
+        let neg_unk_paths: Vec<String> = ws
+            .query(&spec_neg_unk)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.rel_path)
+            .collect();
+        assert_eq!(neg_unk_paths, vec!["synth.wav"]);
+
+        let (_, warns_neg_dir_unk) = ws.parse_query_with_warnings("-=#nope").unwrap();
+        assert_eq!(warns_neg_dir_unk, vec!["Unknown tag '-=#nope'"]);
     }
 }
