@@ -1,11 +1,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::model::{
-    ContextMenuTarget, DragEntries, DragTag, ModalKind, SidebarMode, SidebarTagRow,
+    ContextMenuTarget, DragEntries, DragTag, InlineEditState, SidebarMode, SidebarTagRow,
 };
 use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{ROW_H, ThemePalette, palette, tag_color_for};
 use crate::views::components::{empty_state, text_tooltip, text_tooltip_with_kbd};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
@@ -190,10 +191,21 @@ pub fn render_sidebar(
                             .child(Icon::new(IconName::Plus).with_size(Size::XSmall))
                             .on_click(cx.listener(|this, _, window, cx| match this.sidebar_mode {
                                 SidebarMode::Tags => {
-                                    this.open_modal(ModalKind::NewTag(None), "", window, cx);
+                                    this.start_inline_edit(
+                                        InlineEditState::NewTag { parent_id: None },
+                                        "",
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 SidebarMode::Dirs => {
-                                    this.open_modal(ModalKind::NewFolder, "", window, cx);
+                                    let parent_dir = this.active_dir.clone().unwrap_or_default();
+                                    this.start_inline_edit(
+                                        InlineEditState::NewFolder { parent_dir },
+                                        "",
+                                        window,
+                                        cx,
+                                    );
                                 }
                             })),
                     )
@@ -208,6 +220,35 @@ pub fn render_sidebar(
                 .min_h_0()
                 .py_1()
                 .when(mode == SidebarMode::Tags, |el| {
+                    let new_tag_inline = matches!(app.inline_edit, Some(InlineEditState::NewTag { .. }));
+                    let el = el.when(new_tag_inline, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
+                                .h(px(ROW_H))
+                                .px_2()
+                                .bg(p.selected)
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(p.accent),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&app.inline_edit_input)
+                                            .appearance(false)
+                                            .small()
+                                            .text_size(px(12.5)),
+                                    ),
+                                ),
+                        )
+                    });
                     if tag_count == 0 {
                         el.child(
                             div()
@@ -217,7 +258,7 @@ pub fn render_sidebar(
                                 .min_h_0()
                                 .items_center()
                                 .justify_center()
-                                .when(has_ws, |el| {
+                                .when(has_ws && !new_tag_inline, |el| {
                                     let entity = cx.entity().clone();
                                     el.child(
                                         empty_state(IconName::Inbox, "No tags yet", None).action(
@@ -225,8 +266,8 @@ pub fn render_sidebar(
                                             "New Tag",
                                             move |_, window, cx| {
                                                 entity.update(cx, |this, cx| {
-                                                    this.open_modal(
-                                                        ModalKind::NewTag(None),
+                                                    this.start_inline_edit(
+                                                        InlineEditState::NewTag { parent_id: None },
                                                         "",
                                                         window,
                                                         cx,
@@ -928,20 +969,51 @@ fn render_tag_row(
                 )
                 .child(
                     div()
-                        .w(px(6.0))
-                        .h(px(6.0))
+                        .id(SharedString::from(format!("tag-dot-{tid}")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(14.0))
+                        .h(px(14.0))
                         .rounded(px(3.0))
                         .flex_shrink_0()
-                        .bg(dot_color),
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.control_hover))
+                        .tooltip(text_tooltip("Change color"))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(dot_color),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_color_popover(tid, window, cx);
+                        })),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.5))
-                        .text_color(label_color)
-                        .truncate()
-                        .child(row.name),
+                    if matches!(app.inline_edit, Some(InlineEditState::RenameTag(id)) if id == tid) {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Input::new(&app.inline_edit_input)
+                                    .appearance(false)
+                                    .small()
+                                    .text_size(px(12.5)),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .text_color(label_color)
+                            .truncate()
+                            .child(row.name)
+                            .into_any_element()
+                    },
                 )
                 .when(is_negated || is_direct, |el| {
                     let (badge_txt, badge_fg) = match (is_negated, is_direct) {

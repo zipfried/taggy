@@ -21,9 +21,10 @@ use taggy_core::{
 
 use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs};
 use crate::model::{
-    ContextMenuState, ContextMenuTarget, DirTreeRow, FlashSeverity, ItemKey, ModalKind,
-    SidebarMode, SidebarTagRow, StatusFlash, TagFilterChip, ViewMode, build_dir_tree_rows,
-    build_sidebar_tag_rows, build_tag_library_order, shortest_display_tag_path,
+    ActivePopover, ConfirmAction, ContextMenuState, ContextMenuTarget, DirTreeRow, FlashSeverity,
+    InlineEditState, ItemKey, LauncherMode, ModalKind, SidebarMode, SidebarTagRow, StatusFlash,
+    TagFilterChip, ViewMode, build_dir_tree_rows, build_sidebar_tag_rows, build_tag_library_order,
+    shortest_display_tag_path,
 };
 use crate::preview::{
     AudioPlayer, DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, PreviewData, PreviewKind,
@@ -186,6 +187,12 @@ pub struct TaggyApp {
     pub special_terms: Vec<Term>,
     pub search_input: Entity<InputState>,
     pub modal_input: Entity<InputState>,
+    pub inline_edit_input: Entity<InputState>,
+    pub color_hex_input: Entity<InputState>,
+    pub ignore_patterns_input: Entity<InputState>,
+    pub eager_hash_mb: u64,
+    pub inline_edit: Option<InlineEditState>,
+    pub active_popover: ActivePopover,
     _subscriptions: Vec<Subscription>,
 
     pub items: Vec<BrowseItem>,
@@ -231,7 +238,7 @@ pub struct TaggyApp {
     watcher_epoch: usize,
     scan_epoch: usize,
     reconcile_epoch: usize,
-    search_epoch: usize,
+    pub(crate) search_epoch: usize,
 }
 
 impl TaggyApp {
@@ -239,6 +246,10 @@ impl TaggyApp {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files or syntax…"));
         let modal_input = cx.new(|cx| InputState::new(window, cx));
+        let inline_edit_input = cx.new(|cx| InputState::new(window, cx));
+        let color_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
+        let ignore_patterns_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(".git, node_modules, …"));
         let ui_prefs = UiPrefs::load();
 
         let search_sub = cx.subscribe_in(
@@ -277,12 +288,57 @@ impl TaggyApp {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.modal_cursor = 0;
+                    if let ModalKind::Launcher(cur_mode) = this.modal {
+                        let val = this.modal_input.read(cx).value().to_string();
+                        if val.starts_with('@') && cur_mode != LauncherMode::QuickJump {
+                            this.modal = ModalKind::Launcher(LauncherMode::QuickJump);
+                            this.modal_input
+                                .update(cx, |s, cx| s.set_value(val[1..].to_string(), window, cx));
+                        } else if val.starts_with('>') && cur_mode != LauncherMode::Workspaces {
+                            this.modal = ModalKind::Launcher(LauncherMode::Workspaces);
+                            this.modal_input
+                                .update(cx, |s, cx| s.set_value(val[1..].to_string(), window, cx));
+                        }
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     this.submit_modal_inner(*shift, window, cx);
                 }
                 _ => {}
+            },
+        );
+
+        let inline_sub = cx.subscribe_in(
+            &inline_edit_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_inline_edit(window, cx);
+                }
+                InputEvent::Blur => {
+                    if this.inline_edit.is_some() {
+                        this.cancel_inline_edit(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let color_sub = cx.subscribe_in(
+            &color_hex_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event
+                    && let ActivePopover::TagColor(tid) = this.active_popover
+                {
+                    let val = this.color_hex_input.read(cx).value().trim().to_string();
+                    let color = (!val.is_empty()).then_some(val);
+                    this.recolor_tag(tid, color, cx);
+                    this.active_popover = ActivePopover::None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
             },
         );
 
@@ -388,7 +444,20 @@ impl TaggyApp {
             special_terms: Vec::new(),
             search_input,
             modal_input,
-            _subscriptions: vec![search_sub, modal_sub, bounds_sub, appearance_sub],
+            inline_edit_input,
+            color_hex_input,
+            ignore_patterns_input,
+            eager_hash_mb: 64,
+            inline_edit: None,
+            active_popover: ActivePopover::None,
+            _subscriptions: vec![
+                search_sub,
+                modal_sub,
+                inline_sub,
+                color_sub,
+                bounds_sub,
+                appearance_sub,
+            ],
 
             items: Vec::new(),
             query_truncated: false,
@@ -481,6 +550,229 @@ impl TaggyApp {
         self.ui_prefs.grid_cover = self.grid_cover;
         self.ui_prefs.theme = self.theme_pref;
         self.ui_prefs.save();
+    }
+
+    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.active_popover = ActivePopover::None;
+            self.context_menu = None;
+            self.sync_settings_inputs(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let cfg = ws.config();
+        let joined = cfg.ignore_patterns.join(", ");
+        self.eager_hash_mb = (cfg.eager_hash_max_bytes / (1024 * 1024)).max(1);
+        self.ignore_patterns_input
+            .update(cx, |s, cx| s.set_value(joined, window, cx));
+    }
+
+    pub fn save_workspace_config(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let raw = self.ignore_patterns_input.read(cx).value().to_string();
+        let patterns: Vec<String> = raw
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let mut cfg = ws.config().clone();
+        cfg.ignore_patterns = patterns;
+        cfg.eager_hash_max_bytes = self.eager_hash_mb.max(1) * 1024 * 1024;
+        let path = taggy_core::workspace_fs::config_path(ws.root());
+        match cfg.save(&path) {
+            Ok(()) => {
+                self.set_flash(FlashSeverity::Info, "Saved workspace config", cx);
+            }
+            Err(err) => {
+                self.set_flash(FlashSeverity::Error, format!("Save failed: {err}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_theme_preference(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let next = match self.theme_pref {
+            ThemePreference::System => ThemePreference::Dark,
+            ThemePreference::Dark => ThemePreference::Light,
+            ThemePreference::Light => ThemePreference::System,
+        };
+        self.set_theme_preference(next, window, cx);
+    }
+
+    pub fn set_tag_chip_mode(
+        &mut self,
+        tag_id: TagId,
+        direct_only: bool,
+        negated: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chip) = self.filter_chips.iter_mut().find(|c| c.tag_id == tag_id) {
+            chip.direct_only = direct_only;
+            chip.negated = negated;
+        }
+        self.active_popover = ActivePopover::None;
+        self.refresh_items(cx);
+        cx.notify();
+    }
+
+    pub fn open_color_popover(&mut self, tag_id: TagId, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .tags
+            .iter()
+            .find(|t| t.id == tag_id)
+            .and_then(|t| t.color.clone())
+            .unwrap_or_default();
+        self.context_menu = None;
+        self.settings_open = false;
+        self.active_popover = ActivePopover::TagColor(tag_id);
+        self.color_hex_input.update(cx, |s, cx| {
+            s.set_value(existing, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn start_inline_edit(
+        &mut self,
+        state: InlineEditState,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.active_popover = ActivePopover::None;
+        if let InlineEditState::NewTag { parent_id: Some(pid) } = &state {
+            self.expanded_tags.insert(*pid);
+        }
+        if matches!(state, InlineEditState::NewTag { .. }) {
+            self.sidebar_visible = true;
+            self.sidebar_mode = SidebarMode::Tags;
+        }
+        self.inline_edit = Some(state);
+        let val = initial.to_string();
+        self.inline_edit_input.update(cx, |s, cx| {
+            s.set_value(val, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_edit.take().is_some() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn commit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.inline_edit.take() else {
+            return;
+        };
+        let raw = self.inline_edit_input.read(cx).value().to_string();
+        let trimmed = raw.trim().to_string();
+        match state {
+            InlineEditState::RenameTag(tag_id) => {
+                let is_divider = self.tags.iter().any(|t| t.id == tag_id && t.is_divider);
+                if is_divider || !trimmed.is_empty() {
+                    self.rename_tag(tag_id, &trimmed, cx);
+                }
+            }
+            InlineEditState::NewTag { parent_id } => {
+                if !trimmed.is_empty()
+                    && let Some(ws) = &mut self.workspace
+                {
+                    let res = if trimmed.contains('/') {
+                        ws.ensure_tag_path_under(parent_id, &trimmed)
+                    } else {
+                        ws.create_tag(parent_id, &trimmed, None)
+                    };
+                    match res {
+                        Ok(_) => {
+                            if let Some(pid) = parent_id {
+                                self.expanded_tags.insert(pid);
+                            }
+                            self.refresh_all(cx);
+                            self.set_undoable_flash(
+                                FlashSeverity::Info,
+                                format!("Created tag {trimmed}"),
+                                cx,
+                            );
+                        }
+                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                    }
+                }
+            }
+            InlineEditState::RenamePath(old_rel) => {
+                if !trimmed.is_empty()
+                    && let Some(ws) = &mut self.workspace
+                {
+                    match ws.rename_path(&old_rel, &trimmed) {
+                        Ok(new_rel) => {
+                            self.index.rename(&old_rel, &new_rel);
+                            self.reload_active_dir_children();
+                            self.refresh_all(cx);
+                        }
+                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                    }
+                }
+            }
+            InlineEditState::NewFolder { parent_dir } => {
+                if !trimmed.is_empty()
+                    && let Some(ws) = &mut self.workspace
+                {
+                    let parent = (!parent_dir.is_empty()).then_some(parent_dir.as_str());
+                    match ws.create_dir(parent, &trimmed) {
+                        Ok(new_rel) => {
+                            self.index.add(new_rel, EntryKind::Dir, None);
+                            self.reload_active_dir_children();
+                            self.refresh_all(cx);
+                        }
+                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                    }
+                }
+            }
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_dir_recursive(&mut self, cx: &mut Context<Self>) {
+        self.dir_recursive = !self.dir_recursive;
+        self.refresh_items(cx);
+        self.set_flash(
+            FlashSeverity::Info,
+            if self.dir_recursive {
+                "Including subfolders"
+            } else {
+                "Direct folder only"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn append_search_token(&mut self, token: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.search_input.read(cx).value().to_string();
+        let next = if cur.is_empty() || cur.ends_with(' ') {
+            format!("{cur}{token}")
+        } else {
+            format!("{cur} {token}")
+        };
+        self.search_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+        self.search_epoch += 1;
+        self.refresh_items(cx);
+        cx.notify();
     }
 
     pub fn set_theme_preference(
@@ -1952,32 +2244,54 @@ impl TaggyApp {
         cx.notify();
     }
 
-    /// Audio-aware Space key: toggles audio play/pause when preview drawer is open on an audio file.
+    /// Decoupled Space key:
+    /// - Audio: play/pause directly (never locks out Inspector toggle via Ctrl+I / i).
+    /// - Image / Video / Text: toggle in-app Lightbox.
+    /// - Folder: navigate inside.
     pub fn handle_space_key(&mut self, cx: &mut Context<Self>) {
-        if self.preview.open
-            && let Some(item) = self.focused_item().cloned()
-            && item.kind == EntryKind::File
-            && item.status == EntryStatus::Present
-            && PreviewKind::classify(&item.rel_path, false) == PreviewKind::Audio
-            && let Some(ws) = &self.workspace
-        {
-            let abs = join_rel_path(ws.root(), &item.rel_path);
-            if self.preview.audio_player.is_playing(&abs) {
-                self.stop_audio(cx);
-            } else {
-                let dur_ms = match &self.preview.data {
-                    Some(PreviewData::Audio {
-                        path,
-                        duration_secs,
-                        ..
-                    }) if path == &abs => Some((*duration_secs * 1000.0) as u64),
-                    _ => None,
-                };
-                self.play_audio_with_duration(abs, dur_ms, cx);
-            }
+        if self.lightbox.open {
+            self.close_lightbox(cx);
             return;
         }
-        self.toggle_preview_drawer(cx);
+        let Some(item) = self.focused_item().cloned() else {
+            return;
+        };
+        if item.status == EntryStatus::Missing {
+            return;
+        }
+        if item.kind == EntryKind::Dir {
+            self.set_active_dir(Some(item.rel_path), cx);
+            return;
+        }
+        match PreviewKind::classify(&item.rel_path, false) {
+            PreviewKind::Audio => {
+                if let Some(ws) = &self.workspace {
+                    let abs = join_rel_path(ws.root(), &item.rel_path);
+                    if self.preview.audio_player.is_playing(&abs) {
+                        self.stop_audio(cx);
+                    } else {
+                        let dur_ms = self
+                            .index
+                            .media_meta_cache
+                            .get(&item.rel_path)
+                            .and_then(|m| m.duration_ms)
+                            .or_else(|| match &self.preview.data {
+                                Some(PreviewData::Audio {
+                                    path,
+                                    duration_secs,
+                                    ..
+                                }) if path == &abs => Some((*duration_secs * 1000.0) as u64),
+                                _ => None,
+                            });
+                        self.play_audio_with_duration(abs, dur_ms, cx);
+                    }
+                }
+            }
+            PreviewKind::Image | PreviewKind::Video | PreviewKind::Text => {
+                self.open_lightbox(cx);
+            }
+            PreviewKind::Dir | PreviewKind::Other => {}
+        }
     }
 
     fn spawn_audio_watchers(
@@ -2358,35 +2672,95 @@ impl TaggyApp {
         }
     }
 
-    pub fn trash_selected_entries(&mut self, cx: &mut Context<Self>) {
+    pub fn trash_selected_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.selected_or_focused_browse_items();
         if targets.is_empty() {
             return;
         }
+        let mut trash_paths = Vec::new();
+        let mut purge_ids = Vec::new();
+        for item in targets {
+            if item.status == EntryStatus::Missing {
+                if let Some(eid) = item.entry_id {
+                    purge_ids.push(eid);
+                }
+            } else {
+                trash_paths.push(item.rel_path);
+            }
+        }
+        if !purge_ids.is_empty() {
+            let detail = if trash_paths.is_empty() {
+                if purge_ids.len() == 1 {
+                    "Purge 1 missing record and its tag metadata permanently?".to_string()
+                } else {
+                    format!(
+                        "Purge {} missing records and their tag metadata permanently?",
+                        purge_ids.len()
+                    )
+                }
+            } else {
+                format!(
+                    "Move {} file(s) to trash and purge {} missing record(s)?",
+                    trash_paths.len(),
+                    purge_ids.len()
+                )
+            };
+            let confirm_label = if trash_paths.is_empty() {
+                "Purge"
+            } else {
+                "Trash & Purge"
+            };
+            self.open_modal(
+                ModalKind::Confirm {
+                    title: if trash_paths.is_empty() {
+                        "Purge Missing".to_string()
+                    } else {
+                        "Confirm Delete".to_string()
+                    },
+                    detail,
+                    confirm_label: confirm_label.to_string(),
+                    action: ConfirmAction::TrashAndPurge {
+                        trash_paths,
+                        purge_ids,
+                    },
+                },
+                "",
+                window,
+                cx,
+            );
+            return;
+        }
+        self.execute_trash_and_purge(trash_paths, Vec::new(), cx);
+    }
+
+    pub fn execute_trash_and_purge(
+        &mut self,
+        trash_paths: Vec<String>,
+        purge_ids: Vec<EntryId>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws) = &mut self.workspace else {
             return;
         };
         let mut trashed = 0usize;
+        let mut purged = 0usize;
         let mut removed_paths = Vec::new();
         let mut failed = 0usize;
         let mut last_err: Option<String> = None;
-        for item in targets {
-            if item.status == EntryStatus::Missing
-                && let Some(eid) = item.entry_id
-            {
-                match ws.purge_missing(eid) {
-                    Ok(()) => trashed += 1,
-                    Err(err) => {
-                        failed += 1;
-                        last_err = Some(err.to_string());
-                    }
+        for eid in purge_ids {
+            match ws.purge_missing(eid) {
+                Ok(()) => purged += 1,
+                Err(err) => {
+                    failed += 1;
+                    last_err = Some(err.to_string());
                 }
-                continue;
             }
-            let abs = join_rel_path(ws.root(), &item.rel_path);
+        }
+        for rel in trash_paths {
+            let abs = join_rel_path(ws.root(), &rel);
             match trash::delete(&abs) {
                 Ok(()) => {
-                    removed_paths.push(item.rel_path);
+                    removed_paths.push(rel);
                     trashed += 1;
                 }
                 Err(err) => {
@@ -2395,22 +2769,36 @@ impl TaggyApp {
                 }
             }
         }
-        if trashed > 0 {
+        if trashed > 0 || purged > 0 {
             for rel in &removed_paths {
                 self.index.remove(rel);
             }
             self.reconcile_now(cx);
+            self.refresh_all(cx);
         }
         if failed > 0 {
-            let msg = if trashed > 0 {
-                format!(
-                    "trashed {trashed}, failed {failed}: {}",
-                    last_err.unwrap_or_default()
-                )
-            } else {
-                format!("trash failed: {}", last_err.unwrap_or_default())
-            };
+            let msg = format!(
+                "completed {}, failed {failed}: {}",
+                trashed + purged,
+                last_err.unwrap_or_default()
+            );
             self.set_flash(FlashSeverity::Error, msg, cx);
+        } else if trashed > 0 && purged > 0 {
+            self.set_flash(
+                FlashSeverity::Info,
+                format!("trashed {trashed}, purged {purged}"),
+                cx,
+            );
+        } else if purged > 0 {
+            self.set_undoable_flash(
+                FlashSeverity::Info,
+                if purged == 1 {
+                    "purged 1 missing record".to_string()
+                } else {
+                    format!("purged {purged} missing records")
+                },
+                cx,
+            );
         } else if trashed > 0 {
             self.set_flash(
                 FlashSeverity::Info,
@@ -2610,6 +2998,7 @@ impl TaggyApp {
             return;
         };
         let mut applied_tags = Vec::new();
+        let mut applied_ids = Vec::new();
         let mut fp_jobs = Vec::new();
         let mut fp_seen = HashSet::new();
         let mut last_err: Option<String> = None;
@@ -2619,53 +3008,58 @@ impl TaggyApp {
             match ws.ensure_tag_path(path) {
                 Ok(tid) => {
                     applied_tags.push(path.as_str());
-                    let mut present_batch: Vec<(&str, EntryKind)> = Vec::new();
-                    let mut present_meta: Vec<(EntryKind, &str)> = Vec::new();
-                    let mut missing_targets: Vec<(EntryId, EntryKind, &str)> = Vec::new();
-                    for (eid, rel, kind) in &targets {
-                        let is_missing = eid.is_some_and(|id| {
-                            ws.state().entry_status(id) == Some(EntryStatus::Missing)
-                        });
-                        if is_missing && let Some(id) = *eid {
-                            missing_targets.push((id, *kind, rel.as_str()));
-                        } else {
-                            present_batch.push((rel.as_str(), *kind));
-                            present_meta.push((*kind, rel.as_str()));
-                        }
-                    }
-
-                    if !present_batch.is_empty() {
-                        match ws.tag_paths(&present_batch, tid) {
-                            Ok(ids) => {
-                                for (id, (kind, rel)) in ids.into_iter().zip(present_meta) {
-                                    if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
-                                        fp_jobs.push((id, kind, rel.to_string()));
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                err_count += 1;
-                                last_err = Some(err.to_string());
-                            }
-                        }
-                    }
-                    for (id, kind, rel) in missing_targets {
-                        match ws.tag_entry(id, tid) {
-                            Ok(()) => {
-                                if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
-                                    fp_jobs.push((id, kind, rel.to_string()));
-                                }
-                            }
-                            Err(err) => {
-                                err_count += 1;
-                                last_err = Some(err.to_string());
-                            }
-                        }
-                    }
+                    applied_ids.push(tid);
                 }
                 Err(err) => {
                     err_count += 1;
                     last_err = Some(err.to_string());
+                }
+            }
+        }
+
+        if !applied_ids.is_empty() {
+            let mut present_batch: Vec<(&str, EntryKind)> = Vec::new();
+            let mut present_meta: Vec<(EntryKind, &str)> = Vec::new();
+            let mut missing_targets: Vec<(EntryId, EntryKind, &str)> = Vec::new();
+            for (eid, rel, kind) in &targets {
+                let is_missing = eid
+                    .is_some_and(|id| ws.state().entry_status(id) == Some(EntryStatus::Missing));
+                if is_missing && let Some(id) = *eid {
+                    missing_targets.push((id, *kind, rel.as_str()));
+                } else {
+                    present_batch.push((rel.as_str(), *kind));
+                    present_meta.push((*kind, rel.as_str()));
+                }
+            }
+
+            if !present_batch.is_empty() {
+                match ws.tag_paths_multi(&present_batch, &applied_ids) {
+                    Ok(ids) => {
+                        for (id, (kind, rel)) in ids.into_iter().zip(present_meta) {
+                            if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                                fp_jobs.push((id, kind, rel.to_string()));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        err_count += 1;
+                        last_err = Some(err.to_string());
+                    }
+                }
+            }
+            for (id, kind, rel) in missing_targets {
+                for &tid in &applied_ids {
+                    match ws.tag_entry(id, tid) {
+                        Ok(()) => {
+                            if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                                fp_jobs.push((id, kind, rel.to_string()));
+                            }
+                        }
+                        Err(err) => {
+                            err_count += 1;
+                            last_err = Some(err.to_string());
+                        }
+                    }
                 }
             }
         }

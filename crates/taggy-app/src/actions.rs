@@ -25,10 +25,13 @@ actions!(
         OpenCommandPalette,
         OpenQuickJump,
         ToggleSidebar,
-        ToggleSidebarMode,
+        SetTagsSidebar,
+        SetFoldersSidebar,
         TogglePreview,
         ToggleInspector,
-        ToggleViewMode,
+        SetListView,
+        SetGridView,
+        ToggleSettings,
         RenameSelected,
         TrashSelected,
         CopySelectedPaths,
@@ -50,7 +53,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        // Global shortcuts (safe while inputs/modals are focused).
+        // Global shortcuts (safe while inputs/modals are focused; focused inputs intercept their own Undo/Redo).
         KeyBinding::new("escape", CloseModal, Some(GLOBAL_CONTEXT)),
         KeyBinding::new("tab", ModalTab, Some(MODAL_CONTEXT)),
         KeyBinding::new("shift-tab", ModalTabPrev, Some(MODAL_CONTEXT)),
@@ -76,13 +79,17 @@ pub fn bind_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-i", ToggleInspector, Some(GLOBAL_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-1", ToggleViewMode, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("cmd-1", SetListView, Some(GLOBAL_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-1", ToggleViewMode, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("ctrl-1", SetListView, Some(GLOBAL_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-2", ToggleSidebarMode, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("cmd-2", SetGridView, Some(GLOBAL_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-2", ToggleSidebarMode, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("ctrl-2", SetGridView, Some(GLOBAL_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-,", ToggleSettings, Some(GLOBAL_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-,", ToggleSettings, Some(GLOBAL_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-n", NewFolder, Some(GLOBAL_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -107,7 +114,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-0", GridZoomReset, Some(GLOBAL_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-0", GridZoomReset, Some(GLOBAL_CONTEXT)),
-        // Workspace-pane shortcuts (never fire while search or modal input is focused).
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-z", Undo, Some(GLOBAL_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-z", Undo, Some(GLOBAL_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-z", Redo, Some(GLOBAL_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", Redo, Some(GLOBAL_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-y", Redo, Some(GLOBAL_CONTEXT)),
+        // Workspace-pane shortcuts (never fire while search, inline edit, or modal input is focused).
         KeyBinding::new("up", MoveUp, Some(CONTEXT)),
         KeyBinding::new("k", MoveUp, Some(CONTEXT)),
         KeyBinding::new("down", MoveDown, Some(CONTEXT)),
@@ -124,6 +141,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("h", MoveLeft, Some(CONTEXT)),
         KeyBinding::new("right", MoveRight, Some(CONTEXT)),
         KeyBinding::new("l", MoveRight, Some(CONTEXT)),
+        KeyBinding::new("[", SetTagsSidebar, Some(CONTEXT)),
+        KeyBinding::new("]", SetFoldersSidebar, Some(CONTEXT)),
+        KeyBinding::new("i", ToggleInspector, Some(CONTEXT)),
         KeyBinding::new("backspace", GoParentDir, Some(CONTEXT)),
         KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
         KeyBinding::new("/", FocusSearch, Some(CONTEXT)),
@@ -149,15 +169,5 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-r", RevealInFileManager, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-alt-r", RevealInFileManager, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-z", Undo, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-z", Redo, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-z", Redo, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-y", Redo, Some(CONTEXT)),
     ]);
 }

@@ -434,8 +434,13 @@ fn new_tag_modal_enter_does_not_open_selected_folder(cx: &mut TestAppContext) {
                 app.focused_item().map(|i| i.rel_path.as_str()),
                 Some("drums")
             );
-            // Open the NewTag modal (same action as clicking the Tags + button).
-            app.open_modal(crate::model::ModalKind::NewTag(None), "kick", window, cx);
+            // Start inline NewTag editing (same action as clicking the Tags + button).
+            app.start_inline_edit(
+                crate::model::InlineEditState::NewTag { parent_id: None },
+                "kick",
+                window,
+                cx,
+            );
         });
     });
 
@@ -445,8 +450,8 @@ fn new_tag_modal_enter_does_not_open_selected_folder(cx: &mut TestAppContext) {
 
     vcx.read(|cx| {
         let app = app.read(cx);
-        assert_eq!(app.modal, crate::model::ModalKind::None);
-        assert_eq!(app.active_dir, None, "Enter in modal must not open folder");
+        assert_eq!(app.inline_edit, None);
+        assert_eq!(app.active_dir, None, "Enter in inline edit must not open folder");
         assert!(app.tags.iter().any(|t| t.name == "kick"));
     });
 }
@@ -1390,6 +1395,7 @@ fn query_warnings_propagate_to_status_flash(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
     let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("kick.wav"), b"not-real-wav").unwrap();
     std::fs::write(dir.path().join("note.txt"), b"hello").unwrap();
 
@@ -1398,7 +1404,7 @@ fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
         app.init_current_dir(cx);
         app.preview.open = false;
 
-        // Non-audio file: Space toggles preview drawer open then closed.
+        // Text / Image / Video file: Space toggles Lightbox independently of Inspector.
         let note_idx = app
             .items
             .iter()
@@ -1406,11 +1412,12 @@ fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
             .unwrap();
         app.select_row(note_idx, false, false, cx);
         app.handle_space_key(cx);
-        assert!(app.preview.open);
-        app.handle_space_key(cx);
+        assert!(app.lightbox.open);
         assert!(!app.preview.open);
+        app.handle_space_key(cx);
+        assert!(!app.lightbox.open);
 
-        // Audio file: when closed, Space opens drawer; when open, Space does NOT close it.
+        // Audio file: Space controls playback without opening/locking Inspector.
         let kick_idx = app
             .items
             .iter()
@@ -1418,13 +1425,134 @@ fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
             .unwrap();
         app.select_row(kick_idx, false, false, cx);
         app.handle_space_key(cx);
-        assert!(app.preview.open);
-        app.handle_space_key(cx);
-        assert!(
-            app.preview.open,
-            "Space on open audio preview must control playback instead of closing drawer"
-        );
+        assert!(!app.lightbox.open);
+        assert!(!app.preview.open);
         app.stop_audio(cx);
+
+        // Folder: Space navigates into folder.
+        let sub_idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "sub")
+            .unwrap();
+        app.select_row(sub_idx, false, false, cx);
+        app.handle_space_key(cx);
+        assert_eq!(app.active_dir.as_deref(), Some("sub"));
+    });
+}
+
+#[gpui_kit::test]
+fn multi_tag_quick_tag_is_single_atomic_undo_step(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        ws.create_tag(None, "alpha", None).unwrap();
+        ws.create_tag(None, "beta", None).unwrap();
+        app.refresh_all(cx);
+
+        let idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "a.txt")
+            .unwrap();
+        app.select_row(idx, false, false, cx);
+        app.apply_quick_tag_text("alpha, beta", cx);
+
+        let flash = app.status_flash.as_ref().unwrap();
+        assert!(flash.can_undo);
+        assert_eq!(app.items[idx].explicit_tags.len(), 2);
+
+        // Single undo removes both tags atomically!
+        app.undo_action(cx);
+        let item_after = app.items.iter().find(|i| i.rel_path == "a.txt").unwrap();
+        assert!(item_after.explicit_tags.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn trash_with_missing_entries_prompts_confirmation(cx: &mut TestAppContext) {
+    use crate::model::{ConfirmAction, ModalKind};
+
+    let dir = tempdir().unwrap();
+    let gone = dir.path().join("gone.txt");
+    let keep = dir.path().join("keep.txt");
+    std::fs::write(&gone, b"x").unwrap();
+    std::fs::write(&keep, b"y").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            let ws = app.workspace.as_mut().unwrap();
+            let tid = ws.create_tag(None, "t", None).unwrap();
+            ws.tag_path("gone.txt", taggy_core::EntryKind::File, tid)
+                .unwrap();
+            std::fs::remove_file(&gone).unwrap();
+            let input = ws.prepare_reconcile_missing(false).unwrap();
+            let plan = taggy_core::plan_reconcile_missing(ws.root(), &input, &[]);
+            ws.apply_reconcile_plan(plan).unwrap();
+            app.refresh_all(cx);
+
+            app.select_all(cx);
+            app.trash_selected_entries(window, cx);
+            match &app.modal {
+                ModalKind::Confirm {
+                    action:
+                        ConfirmAction::TrashAndPurge {
+                            trash_paths,
+                            purge_ids,
+                        },
+                    detail,
+                    ..
+                } => {
+                    assert_eq!(trash_paths.len(), 1);
+                    assert_eq!(purge_ids.len(), 1);
+                    assert!(detail.contains("1 file(s)"));
+                    assert!(detail.contains("1 missing record(s)"));
+                }
+                other => panic!("expected TrashAndPurge confirm modal, got {other:?}"),
+            }
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn tag_chip_mode_popover_sets_all_four_states(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let tid = app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .create_tag(None, "work", None)
+            .unwrap();
+        app.refresh_all(cx);
+        app.set_tag_filter(tid, false, false, cx);
+
+        app.set_tag_chip_mode(tid, true, false, cx);
+        assert!(app.filter_chips[0].direct_only && !app.filter_chips[0].negated);
+
+        app.set_tag_chip_mode(tid, false, true, cx);
+        assert!(!app.filter_chips[0].direct_only && app.filter_chips[0].negated);
+
+        app.set_tag_chip_mode(tid, true, true, cx);
+        assert!(app.filter_chips[0].direct_only && app.filter_chips[0].negated);
+
+        app.set_tag_chip_mode(tid, false, false, cx);
+        assert!(!app.filter_chips[0].direct_only && !app.filter_chips[0].negated);
     });
 }
 

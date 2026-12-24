@@ -4,22 +4,20 @@ use std::path::PathBuf;
 use gpui_kit::{App, Context, PathPromptOptions, Window};
 use taggy_core::{DeleteTagMode, EntryId, EntryKind, EntryStatus, Term, path::normalize_rel_path};
 
-use crate::model::{ConfirmAction, FlashSeverity, ItemKey, ModalKind, ViewMode};
+use crate::model::{
+    ActivePopover, ConfirmAction, FlashSeverity, InlineEditState, ItemKey, LauncherMode, ModalKind,
+    SidebarMode, ViewMode,
+};
 use crate::state::TaggyApp;
 
 fn modal_placeholder(kind: &ModalKind) -> &'static str {
     match kind {
         ModalKind::QuickTag => "tag or parent/child, another…",
-        ModalKind::CommandPalette => "Filter commands…",
-        ModalKind::QuickJump => "Search files, folders, or #tags…",
-        ModalKind::SwitchWorkspace => "Filter recent workspaces…",
-        ModalKind::NewFolder => "Folder name…",
-        ModalKind::NewTag(_) => "Tag name…",
-        ModalKind::RenameTag(_) => "New name…",
-        ModalKind::RecolorTag(_) => "#rrggbb",
+        ModalKind::Launcher(LauncherMode::Commands) => "Commands… (@ jump, > workspaces)",
+        ModalKind::Launcher(LauncherMode::QuickJump) => "Search files, folders, or #tags…",
+        ModalKind::Launcher(LauncherMode::Workspaces) => "Filter recent workspaces…",
         ModalKind::MergeTag(_) => "Filter target tag…",
         ModalKind::RelinkEntry(_) => "Relative path inside workspace…",
-        ModalKind::RenamePath(_) => "New file or folder name…",
         ModalKind::Confirm { .. } | ModalKind::None => "",
     }
 }
@@ -36,7 +34,7 @@ impl TaggyApp {
     }
 
     pub fn open_workspace_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_modal(ModalKind::SwitchWorkspace, "", window, cx);
+        self.open_modal(ModalKind::Launcher(LauncherMode::Workspaces), "", window, cx);
     }
 
     // -------------------------------------------------------------------------
@@ -123,9 +121,15 @@ impl TaggyApp {
         let query = self.modal_input.read(cx).value().to_string();
         match &self.modal {
             ModalKind::QuickTag => self.quick_tag_candidates(&query).len(),
-            ModalKind::CommandPalette => self.filtered_commands(query.trim()).len(),
-            ModalKind::QuickJump => self.filtered_quick_jump(query.trim()).len(),
-            ModalKind::SwitchWorkspace => self.filtered_recent_workspaces(query.trim()).len() + 1,
+            ModalKind::Launcher(LauncherMode::Commands) => {
+                self.filtered_commands(query.trim()).len()
+            }
+            ModalKind::Launcher(LauncherMode::QuickJump) => {
+                self.filtered_quick_jump(query.trim()).len()
+            }
+            ModalKind::Launcher(LauncherMode::Workspaces) => {
+                self.filtered_recent_workspaces(query.trim()).len() + 1
+            }
             ModalKind::MergeTag(source_id) => self.merge_candidates(*source_id, query.trim()).len(),
             _ => 0,
         }
@@ -256,7 +260,7 @@ impl TaggyApp {
                     self.close_modal(window, cx);
                 }
             }
-            ModalKind::CommandPalette => {
+            ModalKind::Launcher(LauncherMode::Commands) => {
                 let cmds = self.filtered_commands(&trimmed);
                 if let Some(cmd) = cmds.get(self.modal_cursor).or_else(|| cmds.first()) {
                     let id = cmd.id;
@@ -266,7 +270,7 @@ impl TaggyApp {
                     self.close_modal(window, cx);
                 }
             }
-            ModalKind::QuickJump => {
+            ModalKind::Launcher(LauncherMode::QuickJump) => {
                 let items = self.filtered_quick_jump(&trimmed);
                 if let Some(item) = items.get(self.modal_cursor).or_else(|| items.first()) {
                     self.jump_to_quick_item(item.clone(), window, cx);
@@ -274,7 +278,7 @@ impl TaggyApp {
                     self.close_modal(window, cx);
                 }
             }
-            ModalKind::SwitchWorkspace => {
+            ModalKind::Launcher(LauncherMode::Workspaces) => {
                 let recents = self.filtered_recent_workspaces(&trimmed);
                 if let Some(path) = recents.get(self.modal_cursor) {
                     let path = path.clone();
@@ -287,74 +291,6 @@ impl TaggyApp {
             }
             ModalKind::Confirm { action, .. } => {
                 self.execute_confirm_action(action, window, cx);
-            }
-            ModalKind::RenamePath(old_rel) => {
-                if !trimmed.is_empty()
-                    && let Some(ws) = &mut self.workspace
-                {
-                    match ws.rename_path(&old_rel, &trimmed) {
-                        Ok(new_rel) => {
-                            self.index.rename(&old_rel, &new_rel);
-                            self.reload_active_dir_children();
-                            self.refresh_all(cx);
-                        }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                    }
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::NewFolder => {
-                if !trimmed.is_empty() {
-                    let parent = self.active_dir.clone();
-                    if let Some(ws) = &mut self.workspace {
-                        match ws.create_dir(parent.as_deref(), &trimmed) {
-                            Ok(new_rel) => {
-                                self.index.add(new_rel, EntryKind::Dir, None);
-                                self.reload_active_dir_children();
-                                self.refresh_all(cx);
-                            }
-                            Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                        }
-                    }
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::NewTag(parent_id) => {
-                if !trimmed.is_empty()
-                    && let Some(ws) = &mut self.workspace
-                {
-                    let res = if trimmed.contains('/') {
-                        ws.ensure_tag_path_under(parent_id, &trimmed)
-                    } else {
-                        ws.create_tag(parent_id, &trimmed, None)
-                    };
-                    match res {
-                        Ok(_) => {
-                            if let Some(pid) = parent_id {
-                                self.expanded_tags.insert(pid);
-                            }
-                            self.refresh_all(cx);
-                        }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                    }
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::RenameTag(tag_id) => {
-                let is_divider = self.tags.iter().any(|t| t.id == tag_id && t.is_divider);
-                if is_divider || !trimmed.is_empty() {
-                    self.rename_tag(tag_id, &trimmed, cx);
-                }
-                self.close_modal(window, cx);
-            }
-            ModalKind::RecolorTag(tag_id) => {
-                let color = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                };
-                self.recolor_tag(tag_id, color, cx);
-                self.close_modal(window, cx);
             }
             ModalKind::MergeTag(source_id) => {
                 let cands = self.merge_candidates(source_id, &trimmed);
@@ -422,7 +358,7 @@ impl TaggyApp {
             .unwrap_or_else(|| "tag".to_string());
         let desc_count = self.count_tag_descendants(tag_id);
         let detail = if desc_count > 0 {
-            format!("Delete \"{name}\" and {desc_count} descendant tag(s)? This cannot be undone.")
+            format!("Delete \"{name}\" and {desc_count} descendant tag(s)? You can undo this.")
         } else {
             format!("Delete \"{name}\" and remove it from all entries?")
         };
@@ -477,6 +413,12 @@ impl TaggyApp {
             }
             ConfirmAction::PurgeMissing(eid) => {
                 self.purge_missing(eid, cx);
+            }
+            ConfirmAction::TrashAndPurge {
+                trash_paths,
+                purge_ids,
+            } => {
+                self.execute_trash_and_purge(trash_paths, purge_ids, cx);
             }
         }
     }
@@ -641,7 +583,10 @@ impl TaggyApp {
             .is_some_and(|e| e.status == EntryStatus::Present);
         let single_tag_filter = self.filter_chips.len() == 1;
         match id {
-            CommandId::OpenWorkspace | CommandId::SwitchWorkspace => true,
+            CommandId::OpenWorkspace
+            | CommandId::SwitchWorkspace
+            | CommandId::CycleTheme
+            | CommandId::OpenSettings => true,
             CommandId::InitWorkspace => self.uninitialized_dir.is_some(),
             CommandId::Undo => self
                 .workspace
@@ -655,7 +600,24 @@ impl TaggyApp {
             | CommandId::NewTag
             | CommandId::NewDivider
             | CommandId::Reconcile
-            | CommandId::FilterUntagged => has_ws,
+            | CommandId::FilterUntagged
+            | CommandId::SetListView
+            | CommandId::SetGridView
+            | CommandId::ToggleSidebar
+            | CommandId::SetTagsSidebar
+            | CommandId::SetFoldersSidebar
+            | CommandId::ToggleInspector
+            | CommandId::ToggleAutoAudition => has_ws,
+            CommandId::ToggleRecursiveFolder => has_ws && self.active_dir.is_some(),
+            CommandId::ToggleGridFit
+            | CommandId::GridZoomIn
+            | CommandId::GridZoomOut
+            | CommandId::GridZoomReset => has_ws && self.view_mode == ViewMode::Grid,
+            CommandId::ToggleLightbox => has_ws && focused_present,
+            CommandId::QuickTag | CommandId::TrashSelected | CommandId::CopyFiles => {
+                has_ws && !self.selected_or_focused_targets().is_empty()
+            }
+            CommandId::RenameSelected => has_ws && self.focused_item().is_some(),
             CommandId::FilterMissing => {
                 has_ws
                     && (self.missing_count > 0
@@ -766,8 +728,13 @@ impl TaggyApp {
             CommandId::InitWorkspace => self.init_current_dir(cx),
             CommandId::Undo => self.undo_action(cx),
             CommandId::Redo => self.redo_action(cx),
-            CommandId::NewFolder => self.open_modal(ModalKind::NewFolder, "", window, cx),
-            CommandId::NewTag => self.open_modal(ModalKind::NewTag(None), "", window, cx),
+            CommandId::NewFolder => {
+                let parent_dir = self.active_dir.clone().unwrap_or_default();
+                self.start_inline_edit(InlineEditState::NewFolder { parent_dir }, "", window, cx);
+            }
+            CommandId::NewTag => {
+                self.start_inline_edit(InlineEditState::NewTag { parent_id: None }, "", window, cx);
+            }
             CommandId::NewDivider => {
                 self.create_divider(None, None, cx);
             }
@@ -818,6 +785,46 @@ impl TaggyApp {
             }
             CommandId::RevealInFileManager => self.reveal_selected_in_file_manager(cx),
             CommandId::CopyPlainPaths => self.copy_plain_paths(cx),
+            CommandId::CopyFiles => self.copy_selected_paths(cx),
+            CommandId::SetListView => self.set_view_mode(ViewMode::List, cx),
+            CommandId::SetGridView => self.set_view_mode(ViewMode::Grid, cx),
+            CommandId::ToggleSidebar => self.toggle_sidebar(cx),
+            CommandId::SetTagsSidebar => self.set_sidebar_mode(SidebarMode::Tags, cx),
+            CommandId::SetFoldersSidebar => self.set_sidebar_mode(SidebarMode::Dirs, cx),
+            CommandId::ToggleInspector => self.toggle_preview_drawer(cx),
+            CommandId::ToggleLightbox => {
+                if self.lightbox.open {
+                    self.close_lightbox(cx);
+                } else {
+                    self.open_lightbox(cx);
+                }
+            }
+            CommandId::ToggleAutoAudition => self.toggle_auto_audition(cx),
+            CommandId::ToggleRecursiveFolder => self.toggle_dir_recursive(cx),
+            CommandId::ToggleGridFit => self.toggle_grid_fit(cx),
+            CommandId::GridZoomIn => self.zoom_grid(crate::theme::GRID_ZOOM_STEP, cx),
+            CommandId::GridZoomOut => self.zoom_grid(-crate::theme::GRID_ZOOM_STEP, cx),
+            CommandId::GridZoomReset => self.reset_grid_zoom(cx),
+            CommandId::CycleTheme => self.cycle_theme_preference(Some(window), cx),
+            CommandId::OpenSettings => {
+                self.active_popover = ActivePopover::None;
+                self.settings_open = true;
+                self.sync_settings_inputs(window, cx);
+                cx.notify();
+            }
+            CommandId::QuickTag => {
+                if !self.selected_or_focused_targets().is_empty() {
+                    self.open_modal(ModalKind::QuickTag, "", window, cx);
+                }
+            }
+            CommandId::RenameSelected => {
+                if let Some(item) = self.focused_item() {
+                    let rel = item.rel_path.clone();
+                    let name = taggy_core::path::rel_name(&rel).to_string();
+                    self.start_inline_edit(InlineEditState::RenamePath(rel), &name, window, cx);
+                }
+            }
+            CommandId::TrashSelected => self.trash_selected_entries(window, cx),
         }
     }
 }
@@ -842,6 +849,25 @@ pub enum CommandId {
     MergeActiveTag,
     RevealInFileManager,
     CopyPlainPaths,
+    CopyFiles,
+    SetListView,
+    SetGridView,
+    ToggleSidebar,
+    SetTagsSidebar,
+    SetFoldersSidebar,
+    ToggleInspector,
+    ToggleLightbox,
+    ToggleAutoAudition,
+    ToggleRecursiveFolder,
+    ToggleGridFit,
+    GridZoomIn,
+    GridZoomOut,
+    GridZoomReset,
+    CycleTheme,
+    OpenSettings,
+    QuickTag,
+    RenameSelected,
+    TrashSelected,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -852,100 +878,78 @@ pub struct CommandItem {
 }
 
 #[cfg(target_os = "macos")]
-pub const ALL_COMMANDS: &[CommandItem] = &[
-    CommandItem {
-        id: CommandId::SwitchWorkspace,
-        label: "Switch Recent Workspace…",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::OpenWorkspace,
-        label: "Open Folder as Workspace…",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::InitWorkspace,
-        label: "Init .taggy",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::Undo,
-        label: "Undo",
-        shortcut: Some("⌘Z"),
-    },
-    CommandItem {
-        id: CommandId::Redo,
-        label: "Redo",
-        shortcut: Some("⌘⇧Z"),
-    },
-    CommandItem {
-        id: CommandId::NewFolder,
-        label: "New Folder",
-        shortcut: Some("⌘⇧N"),
-    },
-    CommandItem {
-        id: CommandId::NewTag,
-        label: "New Tag",
-        shortcut: Some("⌘⇧T"),
-    },
-    CommandItem {
-        id: CommandId::NewDivider,
-        label: "New Divider",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::Reconcile,
-        label: "Reconcile",
-        shortcut: Some("⌘R"),
-    },
-    CommandItem {
-        id: CommandId::RevealInFileManager,
-        label: "Reveal in Finder",
-        shortcut: Some("⌘⌥R"),
-    },
-    CommandItem {
-        id: CommandId::CopyPlainPaths,
-        label: "Copy Plain Path(s)",
-        shortcut: Some("⌘⇧C"),
-    },
-    CommandItem {
-        id: CommandId::FilterMissing,
-        label: "Filter Missing",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::FilterUntagged,
-        label: "Filter Untagged",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::ClearFilters,
-        label: "Clear Filters",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::RelinkMissing,
-        label: "Relink Missing…",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::PurgeMissing,
-        label: "Purge Missing…",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::DeleteActiveTag,
-        label: "Delete Active Tag",
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::MergeActiveTag,
-        label: "Merge Active Tag…",
-        shortcut: None,
-    },
-];
-
+const K_UNDO: &str = "⌘Z";
 #[cfg(not(target_os = "macos"))]
+const K_UNDO: &str = "Ctrl+Z";
+#[cfg(target_os = "macos")]
+const K_REDO: &str = "⌘⇧Z";
+#[cfg(not(target_os = "macos"))]
+const K_REDO: &str = "Ctrl+Shift+Z";
+#[cfg(target_os = "macos")]
+const K_NEW_FOLDER: &str = "⌘⇧N";
+#[cfg(not(target_os = "macos"))]
+const K_NEW_FOLDER: &str = "Ctrl+Shift+N";
+#[cfg(target_os = "macos")]
+const K_NEW_TAG: &str = "⌘⇧T";
+#[cfg(not(target_os = "macos"))]
+const K_NEW_TAG: &str = "Ctrl+Shift+T";
+#[cfg(target_os = "macos")]
+const K_RECONCILE: &str = "⌘R";
+#[cfg(not(target_os = "macos"))]
+const K_RECONCILE: &str = "Ctrl+R";
+#[cfg(target_os = "macos")]
+const K_REVEAL: &str = "⌘⌥R";
+#[cfg(not(target_os = "macos"))]
+const K_REVEAL: &str = "Ctrl+Alt+R";
+#[cfg(target_os = "macos")]
+const K_COPY_FILE: &str = "⌘C";
+#[cfg(not(target_os = "macos"))]
+const K_COPY_FILE: &str = "Ctrl+C";
+#[cfg(target_os = "macos")]
+const K_COPY_PATH: &str = "⌘⇧C";
+#[cfg(not(target_os = "macos"))]
+const K_COPY_PATH: &str = "Ctrl+Shift+C";
+#[cfg(target_os = "macos")]
+const K_LIST: &str = "⌘1";
+#[cfg(not(target_os = "macos"))]
+const K_LIST: &str = "Ctrl+1";
+#[cfg(target_os = "macos")]
+const K_GRID: &str = "⌘2";
+#[cfg(not(target_os = "macos"))]
+const K_GRID: &str = "Ctrl+2";
+#[cfg(target_os = "macos")]
+const K_SIDEBAR: &str = "⌘B";
+#[cfg(not(target_os = "macos"))]
+const K_SIDEBAR: &str = "Ctrl+B";
+#[cfg(target_os = "macos")]
+const K_INSPECTOR: &str = "⌘I";
+#[cfg(not(target_os = "macos"))]
+const K_INSPECTOR: &str = "Ctrl+I";
+#[cfg(target_os = "macos")]
+const K_SETTINGS: &str = "⌘,";
+#[cfg(not(target_os = "macos"))]
+const K_SETTINGS: &str = "Ctrl+,";
+#[cfg(target_os = "macos")]
+const K_ZOOM_IN: &str = "⌘=";
+#[cfg(not(target_os = "macos"))]
+const K_ZOOM_IN: &str = "Ctrl+=";
+#[cfg(target_os = "macos")]
+const K_ZOOM_OUT: &str = "⌘-";
+#[cfg(not(target_os = "macos"))]
+const K_ZOOM_OUT: &str = "Ctrl+-";
+#[cfg(target_os = "macos")]
+const K_ZOOM_RESET: &str = "⌘0";
+#[cfg(not(target_os = "macos"))]
+const K_ZOOM_RESET: &str = "Ctrl+0";
+#[cfg(target_os = "macos")]
+const K_TRASH: &str = "⌘⌫";
+#[cfg(not(target_os = "macos"))]
+const K_TRASH: &str = "Del";
+#[cfg(target_os = "macos")]
+const REVEAL_LABEL: &str = "Reveal in Finder";
+#[cfg(not(target_os = "macos"))]
+const REVEAL_LABEL: &str = "Reveal in File Manager";
+
 pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::SwitchWorkspace,
@@ -965,22 +969,112 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::Undo,
         label: "Undo",
-        shortcut: Some("Ctrl+Z"),
+        shortcut: Some(K_UNDO),
     },
     CommandItem {
         id: CommandId::Redo,
         label: "Redo",
-        shortcut: Some("Ctrl+Shift+Z"),
+        shortcut: Some(K_REDO),
+    },
+    CommandItem {
+        id: CommandId::SetListView,
+        label: "List View",
+        shortcut: Some(K_LIST),
+    },
+    CommandItem {
+        id: CommandId::SetGridView,
+        label: "Grid View",
+        shortcut: Some(K_GRID),
+    },
+    CommandItem {
+        id: CommandId::ToggleSidebar,
+        label: "Toggle Sidebar",
+        shortcut: Some(K_SIDEBAR),
+    },
+    CommandItem {
+        id: CommandId::SetTagsSidebar,
+        label: "Sidebar: Tags",
+        shortcut: Some("["),
+    },
+    CommandItem {
+        id: CommandId::SetFoldersSidebar,
+        label: "Sidebar: Folders",
+        shortcut: Some("]"),
+    },
+    CommandItem {
+        id: CommandId::ToggleInspector,
+        label: "Toggle Inspector",
+        shortcut: Some(K_INSPECTOR),
+    },
+    CommandItem {
+        id: CommandId::ToggleLightbox,
+        label: "Toggle Lightbox",
+        shortcut: Some("Space"),
+    },
+    CommandItem {
+        id: CommandId::ToggleAutoAudition,
+        label: "Toggle Auto-Audition",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ToggleRecursiveFolder,
+        label: "Toggle Recursive Folder Scope",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ToggleGridFit,
+        label: "Toggle Grid Fit/Fill",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::GridZoomIn,
+        label: "Grid Zoom In",
+        shortcut: Some(K_ZOOM_IN),
+    },
+    CommandItem {
+        id: CommandId::GridZoomOut,
+        label: "Grid Zoom Out",
+        shortcut: Some(K_ZOOM_OUT),
+    },
+    CommandItem {
+        id: CommandId::GridZoomReset,
+        label: "Grid Zoom Reset",
+        shortcut: Some(K_ZOOM_RESET),
+    },
+    CommandItem {
+        id: CommandId::CycleTheme,
+        label: "Cycle Theme (System / Dark / Light)",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettings,
+        label: "Open Settings",
+        shortcut: Some(K_SETTINGS),
+    },
+    CommandItem {
+        id: CommandId::QuickTag,
+        label: "Quick Tag…",
+        shortcut: Some("T"),
+    },
+    CommandItem {
+        id: CommandId::RenameSelected,
+        label: "Rename",
+        shortcut: Some("F2"),
+    },
+    CommandItem {
+        id: CommandId::TrashSelected,
+        label: "Move to Trash",
+        shortcut: Some(K_TRASH),
     },
     CommandItem {
         id: CommandId::NewFolder,
         label: "New Folder",
-        shortcut: Some("Ctrl+Shift+N"),
+        shortcut: Some(K_NEW_FOLDER),
     },
     CommandItem {
         id: CommandId::NewTag,
         label: "New Tag",
-        shortcut: Some("Ctrl+Shift+T"),
+        shortcut: Some(K_NEW_TAG),
     },
     CommandItem {
         id: CommandId::NewDivider,
@@ -990,17 +1084,22 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::Reconcile,
         label: "Reconcile",
-        shortcut: Some("Ctrl+R"),
+        shortcut: Some(K_RECONCILE),
     },
     CommandItem {
         id: CommandId::RevealInFileManager,
-        label: "Reveal in File Manager",
-        shortcut: Some("Ctrl+Alt+R"),
+        label: REVEAL_LABEL,
+        shortcut: Some(K_REVEAL),
+    },
+    CommandItem {
+        id: CommandId::CopyFiles,
+        label: "Copy File(s)",
+        shortcut: Some(K_COPY_FILE),
     },
     CommandItem {
         id: CommandId::CopyPlainPaths,
-        label: "Copy Plain Path(s)",
-        shortcut: Some("Ctrl+Shift+C"),
+        label: "Copy Path(s)",
+        shortcut: Some(K_COPY_PATH),
     },
     CommandItem {
         id: CommandId::FilterMissing,

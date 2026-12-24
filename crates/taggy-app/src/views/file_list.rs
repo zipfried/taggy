@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
@@ -14,7 +15,7 @@ use gpui_kit::{
 use taggy_core::{EntryKind, EntryStatus, SortOrder, path::join_rel_path};
 
 use crate::model::{
-    ContextMenuTarget, DragEntries, ItemKey, ModalKind, ViewMode, format_bytes,
+    ContextMenuTarget, DragEntries, InlineEditState, ItemKey, ModalKind, ViewMode, format_bytes,
     format_mtime_local,
 };
 use crate::preview::{PreviewKind, format_duration};
@@ -430,6 +431,8 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
     let cols = ListColumns::from_width(app.main_pane_width);
     let mono_font = cx.theme().mono_font_family.clone();
 
+    let new_folder_inline = matches!(app.inline_edit, Some(InlineEditState::NewFolder { .. }));
+
     div()
         .id("file-list-wrap")
         .flex()
@@ -439,7 +442,37 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
         .h_full()
         .bg(p.canvas)
         .child(render_list_header(sort_order, cols, p, cx))
-        .when(is_empty, |el| {
+        .when(new_folder_inline, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .w_full()
+                    .h(px(ROW_H))
+                    .pl_2()
+                    .pr(px(10.0))
+                    .gap_2()
+                    .bg(p.selected)
+                    .border_l_2()
+                    .border_color(p.accent)
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .with_size(Size::XSmall)
+                            .flex_shrink_0()
+                            .text_color(p.accent),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&app.inline_edit_input)
+                                .appearance(false)
+                                .small()
+                                .text_size(px(13.0)),
+                        ),
+                    ),
+            )
+        })
+        .when(is_empty && !new_folder_inline, |el| {
             el.child(render_no_items_state(browse_mode, cx))
         })
         .when(!is_empty, |el| {
@@ -668,38 +701,57 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                     .into_any_element()
                                             })
                                             .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .flex_1()
-                                                    .min_w(px(100.0))
-                                                    .gap_1()
-                                                    .overflow_hidden()
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .flex_shrink(0.5)
-                                                            .text_size(px(13.0))
-                                                            .text_color(if is_missing {
-                                                                p.text_muted
-                                                            } else {
-                                                                p.text_primary
-                                                            })
-                                                            .when(is_missing, |s| s.line_through())
-                                                            .truncate()
-                                                            .child(file_name),
-                                                    )
-                                                    .when_some(dir_prefix, |el, dp| {
-                                                        el.child(
-                                                            div()
-                                                                .flex_shrink(1.0)
-                                                                .min_w_0()
-                                                                .text_size(px(11.5))
-                                                                .text_color(p.text_muted)
-                                                                .truncate()
-                                                                .child(dp),
+                                                if matches!(
+                                                    &this.inline_edit,
+                                                    Some(InlineEditState::RenamePath(r)) if r == &rel
+                                                ) {
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(100.0))
+                                                        .child(
+                                                            Input::new(&this.inline_edit_input)
+                                                                .appearance(false)
+                                                                .small()
+                                                                .text_size(px(13.0)),
                                                         )
-                                                    }),
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .flex_1()
+                                                        .min_w(px(100.0))
+                                                        .gap_1()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .flex_shrink(0.5)
+                                                                .text_size(px(13.0))
+                                                                .text_color(if is_missing {
+                                                                    p.text_muted
+                                                                } else {
+                                                                    p.text_primary
+                                                                })
+                                                                .when(is_missing, |s| {
+                                                                    s.line_through()
+                                                                })
+                                                                .truncate()
+                                                                .child(file_name),
+                                                        )
+                                                        .when_some(dir_prefix, |el, dp| {
+                                                            el.child(
+                                                                div()
+                                                                    .flex_shrink(1.0)
+                                                                    .min_w_0()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(p.text_muted)
+                                                                    .truncate()
+                                                                    .child(dp),
+                                                            )
+                                                        })
+                                                        .into_any_element()
+                                                },
                                             )
                                             .when(is_missing && eid_opt.is_some(), |el| {
                                                 let missing_id = eid_opt.unwrap();

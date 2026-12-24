@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use taggy_core::{EntryKind, EntryStatus};
 
-use crate::model::{ModalKind, format_bytes, format_mtime_local};
+use crate::model::{InlineEditState, ModalKind, format_bytes, format_mtime_local};
 use crate::preview::{PreviewData, format_duration};
 use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{ThemePalette, palette, rgba_f, tag_color_for};
@@ -175,8 +175,11 @@ pub fn render_preview_drawer(
                 .py(px(9.0))
                 .border_b_1()
                 .border_color(p.border_hairline)
-                .child(
+                .child({
+                    let rel_rename = rel_path.clone();
+                    let name_rename = name.clone();
                     div()
+                        .id("pv-title-rename")
                         .flex_1()
                         .min_w_0()
                         .text_size(px(14.0))
@@ -188,8 +191,18 @@ pub fn render_preview_drawer(
                         })
                         .when(is_missing, |s| s.line_through())
                         .truncate()
-                        .child(name),
-                )
+                        .child(name)
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 {
+                                this.start_inline_edit(
+                                    InlineEditState::RenamePath(rel_rename.clone()),
+                                    &name_rename,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                })
                 .when(!is_missing, |el| {
                     el.child(header_icon_btn(
                         "pv-act-open",

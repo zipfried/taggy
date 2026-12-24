@@ -1,3 +1,4 @@
+use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
@@ -299,9 +300,8 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                 .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                 .tooltip(text_tooltip("Settings"))
                 .child(Icon::default().data(SETTINGS_ICON_SVG).with_size(Size::XSmall))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_open = !this.settings_open;
-                    cx.notify();
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_settings(window, cx);
                 })),
         )
 }
@@ -394,7 +394,9 @@ pub fn render_toast(
     )
 }
 
-/// Lightweight Settings popover anchored above the bottom-right Settings button.
+/// Expanded Settings popover anchored above the bottom-right Settings button.
+/// Manages Theme (System / Dark / Light), Audio auto-audition, and workspace
+/// `.taggy/config.toml` (`ignore_patterns` and `eager_hash_max_bytes`).
 pub fn render_settings_popover(
     app: &TaggyApp,
     cx: &mut Context<TaggyApp>,
@@ -405,6 +407,8 @@ pub fn render_settings_popover(
     let p = palette(cx);
     let theme_pref = app.theme_pref;
     let auto_audition = app.preview.auto_audition;
+    let has_ws = app.workspace.is_some();
+    let hash_mb = app.eager_hash_mb;
 
     Some(
         div()
@@ -433,7 +437,7 @@ pub fn render_settings_popover(
                     .absolute()
                     .right(px(8.0))
                     .bottom(px(STATUSBAR_H + 6.0))
-                    .w(px(236.0))
+                    .w(px(280.0))
                     .p_3()
                     .flex()
                     .flex_col()
@@ -467,40 +471,46 @@ pub fn render_settings_popover(
                                     .bg(p.canvas)
                                     .border_1()
                                     .border_color(p.border_hairline)
-                                    .children([
-                                        (ThemePreference::System, "System"),
-                                        (ThemePreference::Dark, "Dark"),
-                                        (ThemePreference::Light, "Light"),
-                                    ].into_iter().map(|(pref, label)| {
-                                        let active = theme_pref == pref;
-                                        div()
-                                            .id(SharedString::from(format!("theme-{label}")))
-                                            .flex_1()
-                                            .h(px(22.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(3.0))
-                                            .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .bg(if active { p.control } else { p.canvas })
-                                            .text_color(if active {
-                                                p.text_primary
-                                            } else {
-                                                p.text_muted
-                                            })
-                                            .hover(move |s| {
-                                                s.bg(p.control_hover).text_color(p.text_primary)
-                                            })
-                                            .child(label)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.set_theme_preference(
-                                                    pref,
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            }))
-                                    })),
+                                    .children(
+                                        [
+                                            (ThemePreference::System, "System"),
+                                            (ThemePreference::Dark, "Dark"),
+                                            (ThemePreference::Light, "Light"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(pref, label)| {
+                                            let active = theme_pref == pref;
+                                            div()
+                                                .id(SharedString::from(format!("theme-{label}")))
+                                                .flex_1()
+                                                .h(px(22.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(3.0))
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .bg(if active { p.control } else { p.canvas })
+                                                .text_color(if active {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .hover(move |s| {
+                                                    s.bg(p.control_hover).text_color(p.text_primary)
+                                                })
+                                                .child(label)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_theme_preference(
+                                                            pref,
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                        }),
+                                    ),
                             ),
                     )
                     .child(
@@ -509,7 +519,7 @@ pub fn render_settings_popover(
                             .flex()
                             .items_center()
                             .justify_between()
-                            .h(px(24.0))
+                            .h(px(26.0))
                             .px_2()
                             .rounded(px(4.0))
                             .cursor_pointer()
@@ -533,7 +543,113 @@ pub fn render_settings_popover(
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_auto_audition(cx);
                             })),
-                    ),
+                    )
+                    .when(has_ws, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(p.border_hairline)
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child("Ignore patterns"),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(p.canvas)
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .child(
+                                            Input::new(&app.ignore_patterns_input)
+                                                .appearance(false)
+                                                .small()
+                                                .text_size(px(11.5)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child("Eager hash limit"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(
+                                            [(16_u64, "16M"), (64, "64M"), (256, "256M"), (1024, "1G")]
+                                                .into_iter()
+                                                .map(|(mb, label)| {
+                                                    let active = hash_mb == mb;
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "hash-limit-{mb}"
+                                                        )))
+                                                        .flex_1()
+                                                        .h(px(22.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(3.0))
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.0))
+                                                        .bg(if active {
+                                                            p.accent_subtle
+                                                        } else {
+                                                            p.control
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            p.accent
+                                                        } else {
+                                                            p.border_hairline
+                                                        })
+                                                        .text_color(if active {
+                                                            p.accent
+                                                        } else {
+                                                            p.text_secondary
+                                                        })
+                                                        .child(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.eager_hash_mb = mb;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-save-ws-config")
+                                        .h(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .bg(p.accent_subtle)
+                                        .border_1()
+                                        .border_color(p.accent)
+                                        .text_size(px(11.5))
+                                        .text_color(p.accent)
+                                        .hover(move |s| s.opacity(0.88))
+                                        .child("Save .taggy/config.toml")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_workspace_config(cx);
+                                        })),
+                                ),
+                        )
+                    }),
             )
             .into_any_element(),
     )

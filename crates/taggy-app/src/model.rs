@@ -51,20 +51,40 @@ pub struct StatusFlash {
 pub enum ConfirmAction {
     DeleteTagSubtree(TagId),
     PurgeMissing(EntryId),
+    TrashAndPurge {
+        trash_paths: Vec<String>,
+        purge_ids: Vec<EntryId>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherMode {
+    Commands,
+    QuickJump,
+    Workspaces,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineEditState {
+    RenameTag(TagId),
+    NewTag { parent_id: Option<TagId> },
+    RenamePath(String),
+    NewFolder { parent_dir: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivePopover {
+    None,
+    TagChip(TagId),
+    TagColor(TagId),
+    WorkspaceMenu,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalKind {
     None,
     QuickTag,
-    CommandPalette,
-    QuickJump,
-    SwitchWorkspace,
-    RenamePath(String),
-    NewFolder,
-    NewTag(Option<TagId>),
-    RenameTag(TagId),
-    RecolorTag(TagId),
+    Launcher(LauncherMode),
     MergeTag(TagId),
     RelinkEntry(EntryId),
     Confirm {

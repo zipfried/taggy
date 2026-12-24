@@ -145,7 +145,12 @@ impl Render for TaggyApp {
                     if this.modal != ModalKind::None {
                         return;
                     }
-                    this.open_modal(ModalKind::CommandPalette, "", window, cx);
+                    this.open_modal(
+                        ModalKind::Launcher(model::LauncherMode::Commands),
+                        "",
+                        window,
+                        cx,
+                    );
                 }),
             )
             .on_action(cx.listener(|this, _: &actions::OpenQuickJump, window, cx| {
@@ -153,32 +158,55 @@ impl Render for TaggyApp {
                     return;
                 }
                 if this.workspace.is_some() {
-                    this.open_modal(ModalKind::QuickJump, "", window, cx);
+                    this.open_modal(
+                        ModalKind::Launcher(model::LauncherMode::QuickJump),
+                        "",
+                        window,
+                        cx,
+                    );
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleSidebar, _, cx| {
-                if this.modal != ModalKind::None {
+                if this.modal != ModalKind::None || this.inline_edit.is_some() {
                     return;
                 }
                 this.toggle_sidebar(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleInspector, _, cx| {
-                if this.modal != ModalKind::None {
+                if this.modal != ModalKind::None || this.inline_edit.is_some() {
                     return;
                 }
                 this.toggle_preview_drawer(cx);
             }))
-            .on_action(cx.listener(|this, _: &actions::ToggleSidebarMode, _, cx| {
-                if this.modal != ModalKind::None {
+            .on_action(cx.listener(|this, _: &actions::SetListView, _, cx| {
+                if this.modal != ModalKind::None || this.inline_edit.is_some() {
                     return;
                 }
-                this.toggle_sidebar_mode(cx);
+                this.set_view_mode(model::ViewMode::List, cx);
             }))
-            .on_action(cx.listener(|this, _: &actions::ToggleViewMode, _, cx| {
+            .on_action(cx.listener(|this, _: &actions::SetGridView, _, cx| {
+                if this.modal != ModalKind::None || this.inline_edit.is_some() {
+                    return;
+                }
+                this.set_view_mode(model::ViewMode::Grid, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleSettings, window, cx| {
                 if this.modal != ModalKind::None {
                     return;
                 }
-                this.toggle_view_mode(cx);
+                this.toggle_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::Undo, _, cx| {
+                if this.modal != ModalKind::None || this.inline_edit.is_some() {
+                    return;
+                }
+                this.undo_action(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::Redo, _, cx| {
+                if this.modal != ModalKind::None || this.inline_edit.is_some() {
+                    return;
+                }
+                this.redo_action(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::GridZoomIn, _, cx| {
                 if this.modal != ModalKind::None || this.view_mode != model::ViewMode::Grid {
@@ -203,7 +231,13 @@ impl Render for TaggyApp {
                     return;
                 }
                 if this.workspace.is_some() {
-                    this.open_modal(ModalKind::NewFolder, "", window, cx);
+                    let parent_dir = this.active_dir.clone().unwrap_or_default();
+                    this.start_inline_edit(
+                        model::InlineEditState::NewFolder { parent_dir },
+                        "",
+                        window,
+                        cx,
+                    );
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::NewTag, window, cx| {
@@ -211,7 +245,12 @@ impl Render for TaggyApp {
                     return;
                 }
                 if this.workspace.is_some() {
-                    this.open_modal(ModalKind::NewTag(None), "", window, cx);
+                    this.start_inline_edit(
+                        model::InlineEditState::NewTag { parent_id: None },
+                        "",
+                        window,
+                        cx,
+                    );
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::RefreshReconcile, _, cx| {
@@ -223,6 +262,11 @@ impl Render for TaggyApp {
             .on_action(cx.listener(|this, _: &actions::CloseModal, window, cx| {
                 if this.modal != ModalKind::None {
                     this.close_modal(window, cx);
+                } else if this.inline_edit.is_some() {
+                    this.cancel_inline_edit(window, cx);
+                } else if this.active_popover != model::ActivePopover::None {
+                    this.active_popover = model::ActivePopover::None;
+                    cx.notify();
                 } else if this.settings_open {
                     this.settings_open = false;
                     cx.notify();
@@ -268,9 +312,15 @@ impl Render for TaggyApp {
                         }),
                     )
                     .on_action(cx.listener(|this, _: &actions::MoveUp, _, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
                         this.move_vertical(-1, cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::MoveDown, _, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
                         this.move_vertical(1, cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::ExtendUp, _, cx| {
@@ -298,17 +348,29 @@ impl Render for TaggyApp {
                         this.move_horizontal(1, cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::GoParentDir, _, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
                         if this.active_dir.is_some() {
                             this.go_parent_dir(cx);
                         }
                     }))
                     .on_action(cx.listener(|this, _: &actions::SelectAll, _, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
                         this.select_all(cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::OpenSelected, _, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
                         this.open_selected_entry(cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::OpenQuickTag, window, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
                         if this.workspace.is_some()
                             && !this.selected_or_focused_targets().is_empty()
                         {
@@ -316,19 +378,36 @@ impl Render for TaggyApp {
                         }
                     }))
                     .on_action(cx.listener(|this, _: &actions::TogglePreview, _, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
                         this.handle_space_key(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::SetTagsSidebar, _, cx| {
+                        this.set_sidebar_mode(model::SidebarMode::Tags, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::SetFoldersSidebar, _, cx| {
+                        this.set_sidebar_mode(model::SidebarMode::Dirs, cx);
                     }))
                     .on_action(
                         cx.listener(|this, _: &actions::RenameSelected, window, cx| {
                             if let Some(item) = this.focused_item() {
                                 let rel = item.rel_path.clone();
                                 let name = taggy_core::path::rel_name(&rel).to_string();
-                                this.open_modal(ModalKind::RenamePath(rel), &name, window, cx);
+                                this.start_inline_edit(
+                                    model::InlineEditState::RenamePath(rel),
+                                    &name,
+                                    window,
+                                    cx,
+                                );
                             }
                         }),
                     )
-                    .on_action(cx.listener(|this, _: &actions::TrashSelected, _, cx| {
-                        this.trash_selected_entries(cx);
+                    .on_action(cx.listener(|this, _: &actions::TrashSelected, window, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
+                        this.trash_selected_entries(window, cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::CopySelectedPaths, _, cx| {
                         this.copy_selected_paths(cx);
@@ -341,12 +420,6 @@ impl Render for TaggyApp {
                             this.reveal_selected_in_file_manager(cx);
                         }),
                     )
-                    .on_action(cx.listener(|this, _: &actions::Undo, _, cx| {
-                        this.undo_action(cx);
-                    }))
-                    .on_action(cx.listener(|this, _: &actions::Redo, _, cx| {
-                        this.redo_action(cx);
-                    }))
                     .relative()
                     .flex()
                     .flex_1()
@@ -384,8 +457,8 @@ impl Render for TaggyApp {
             })
             .when_some(settings_popover, |el, sp| el.child(sp))
             .when_some(lightbox, |el, lb| el.child(lb))
-            .when(has_ws, |el| {
-                el.child(views::topbar::render_query_syntax_hint(self))
+            .when_some(views::overlays::render_active_popover(self, cx), |el, pop| {
+                el.child(pop)
             })
             .when_some(overlay, |el, modal| el.child(modal))
             .when_some(context_menu, |el, menu| el.child(menu))
