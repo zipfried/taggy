@@ -991,6 +991,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
     let mono_font = cx.theme().mono_font_family.clone();
     let browse_mode = app.is_browse_mode(cx);
     let is_empty = app.items.is_empty();
+    let new_folder_inline = matches!(app.inline_edit, Some(InlineEditState::NewFolder { .. }));
     let total_slots = app.items.len();
     let row_count = total_slots.div_ceil(cols);
     let ws_root: Option<PathBuf> = app.workspace.as_ref().map(|w| w.root().to_path_buf());
@@ -1003,7 +1004,37 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
         .min_w_0()
         .h_full()
         .bg(p.canvas)
-        .when(is_empty, |el| {
+        .when(new_folder_inline, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .w_full()
+                    .h(px(ROW_H))
+                    .pl_2()
+                    .pr(px(10.0))
+                    .gap_2()
+                    .bg(p.selected)
+                    .border_l_2()
+                    .border_color(p.accent)
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .with_size(Size::XSmall)
+                            .flex_shrink_0()
+                            .text_color(p.accent),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&app.inline_edit_input)
+                                .appearance(false)
+                                .small()
+                                .text_size(px(13.0)),
+                        ),
+                    ),
+            )
+        })
+        .when(is_empty && !new_folder_inline, |el| {
             el.child(render_no_items_state(browse_mode, cx))
         })
         .when(!is_empty, |el| {
@@ -1454,26 +1485,54 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                     .flex_1()
                                                                     .px(px(7.0))
                                                                     .gap(px(3.0))
-                                                                    // Line 1: 100% width filename
+                                                                    // Line 1: 100% width filename (or inline rename input)
                                                                     .child(
-                                                                        div()
-                                                                            .w_full()
-                                                                            .text_size(px(12.5))
-                                                                            .text_color(
-                                                                                if is_missing {
-                                                                                    p.text_muted
-                                                                                } else {
-                                                                                    p.text_primary
-                                                                                },
-                                                                            )
-                                                                            .when(
-                                                                                is_missing,
-                                                                                |s| {
-                                                                                    s.line_through()
-                                                                                },
-                                                                            )
-                                                                            .truncate()
-                                                                            .child(name),
+                                                                        if matches!(
+                                                                            &this.inline_edit,
+                                                                            Some(InlineEditState::RenamePath(r)) if r == &rel
+                                                                        ) {
+                                                                            div()
+                                                                                .w_full()
+                                                                                .min_w_0()
+                                                                                .px_1()
+                                                                                .rounded(px(3.0))
+                                                                                .bg(p.canvas)
+                                                                                .border_1()
+                                                                                .border_color(p.accent)
+                                                                                .on_mouse_down(
+                                                                                    MouseButton::Left,
+                                                                                    |_, _, cx| {
+                                                                                        cx.stop_propagation();
+                                                                                    },
+                                                                                )
+                                                                                .child(
+                                                                                    Input::new(&this.inline_edit_input)
+                                                                                        .appearance(false)
+                                                                                        .small()
+                                                                                        .text_size(px(12.5)),
+                                                                                )
+                                                                                .into_any_element()
+                                                                        } else {
+                                                                            div()
+                                                                                .w_full()
+                                                                                .text_size(px(12.5))
+                                                                                .text_color(
+                                                                                    if is_missing {
+                                                                                        p.text_muted
+                                                                                    } else {
+                                                                                        p.text_primary
+                                                                                    },
+                                                                                )
+                                                                                .when(
+                                                                                    is_missing,
+                                                                                    |s| {
+                                                                                        s.line_through()
+                                                                                    },
+                                                                                )
+                                                                                .truncate()
+                                                                                .child(name)
+                                                                                .into_any_element()
+                                                                        },
                                                                     )
                                                                     // Line 2: tag dots left + meta right
                                                                     .child(

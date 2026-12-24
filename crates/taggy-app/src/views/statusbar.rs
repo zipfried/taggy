@@ -418,16 +418,14 @@ pub fn render_settings_popover(
             .inset_0()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.settings_open = false;
-                    cx.notify();
+                cx.listener(|this, _, window, cx| {
+                    this.close_settings(window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    this.settings_open = false;
-                    cx.notify();
+                cx.listener(|this, _, window, cx| {
+                    this.close_settings(window, cx);
                 }),
             )
             .child(
@@ -448,6 +446,9 @@ pub fn render_settings_popover(
                     .border_color(p.border_control)
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(

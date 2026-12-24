@@ -11,7 +11,7 @@ use taggy_core::EntryKind;
 use crate::model::{FlashSeverity, ModalKind};
 use crate::preview::{PreviewData, PreviewKind, format_duration};
 use crate::state::{LightboxZoom, TaggyApp};
-use crate::theme::{palette, rgba_f, tag_color_for};
+use crate::theme::{ThemePalette, palette, rgba_f, tag_color_for};
 use crate::views::components::{tag_pill, text_tooltip};
 
 pub fn render_lightbox(
@@ -39,7 +39,11 @@ pub fn render_lightbox(
     let lb_img = app.lightbox.image_path.clone();
     let lb_dims = app.lightbox.dimensions;
     let lb_loading = app.lightbox.loading;
-    let preview_data = app.preview.data.clone();
+    let preview_data = if app.preview.rel_path.as_deref() == Some(rel.as_str()) {
+        app.preview.data.clone()
+    } else {
+        None
+    };
     let eid = item.entry_id;
 
     let tag_paths = app.tag_paths.clone();
@@ -560,6 +564,7 @@ pub fn render_lightbox(
                                             label,
                                             col,
                                         )
+                                        .palette(ThemePalette::dark())
                                         .compact(true);
                                         if let Some(tag_eid) = eid {
                                             pill.on_remove(cx.listener(move |this, _, _, cx| {

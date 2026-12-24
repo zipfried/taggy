@@ -93,14 +93,16 @@ pub fn render_sidebar(
                     .border_b_1()
                     .border_color(p.border_hairline)
                     .child(smart_filter_row(
-                        "smart-all",
-                        Icon::new(IconName::Inbox),
-                        "All Files",
-                        is_all_active,
-                        None,
-                        false,
-                        mono_font.clone(),
-                        p,
+                        SmartFilterRow {
+                            id: "smart-all",
+                            icon: Icon::new(IconName::Inbox),
+                            label: "All Files",
+                            active: is_all_active,
+                            badge: None,
+                            warning: false,
+                            mono_font: mono_font.clone(),
+                            p,
+                        },
                         cx.listener(|this, _, _, cx| {
                             this.filter_chips.clear();
                             this.special_terms.clear();
@@ -109,28 +111,32 @@ pub fn render_sidebar(
                         }),
                     ))
                     .child(smart_filter_row(
-                        "smart-untagged",
-                        Icon::default().data(TAG_ICON_SVG),
-                        "Untagged",
-                        is_untagged_active,
-                        None,
-                        false,
-                        mono_font.clone(),
-                        p,
+                        SmartFilterRow {
+                            id: "smart-untagged",
+                            icon: Icon::default().data(TAG_ICON_SVG),
+                            label: "Untagged",
+                            active: is_untagged_active,
+                            badge: None,
+                            warning: false,
+                            mono_font: mono_font.clone(),
+                            p,
+                        },
                         cx.listener(|this, _, _, cx| {
                             this.toggle_special_term(Term::Untagged, cx);
                         }),
                     ))
                     .when(missing_count > 0 || is_missing_active, |s| {
                         s.child(smart_filter_row(
-                            "smart-missing",
-                            Icon::new(IconName::TriangleAlert),
-                            "Missing",
-                            is_missing_active,
-                            (missing_count > 0).then(|| format!("{missing_count}")),
-                            true,
-                            mono_font.clone(),
-                            p,
+                            SmartFilterRow {
+                                id: "smart-missing",
+                                icon: Icon::new(IconName::TriangleAlert),
+                                label: "Missing",
+                                active: is_missing_active,
+                                badge: (missing_count > 0).then(|| format!("{missing_count}")),
+                                warning: true,
+                                mono_font: mono_font.clone(),
+                                p,
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.toggle_special_term(Term::Status(EntryStatus::Missing), cx);
                             }),
@@ -820,18 +826,41 @@ fn render_tag_row(
                             .with_size(Size::XSmall),
                         ),
                 )
-                .when(has_name, |el| {
-                    el.child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_muted)
-                            .truncate()
-                            .child(name.to_uppercase()),
-                    )
+                .child(if matches!(app.inline_edit, Some(InlineEditState::RenameTag(id)) if id == divider_id) {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Input::new(&app.inline_edit_input)
+                                .appearance(false)
+                                .small()
+                                .text_size(px(12.0)),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(5.0))
+                        .when(has_name, |el| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(name.to_uppercase()),
+                            )
+                        })
+                        .child(div().flex_1().h(px(1.0)).bg(p.border_hairline))
+                        .into_any_element()
                 })
-                .child(div().flex_1().h(px(1.0)).bg(p.border_hairline))
                 .when(collapsed && section_count > 0, |el| {
                     el.child(
                         div()
@@ -987,9 +1016,9 @@ fn render_tag_row(
                                 .rounded(px(3.0))
                                 .bg(dot_color),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                             cx.stop_propagation();
-                            this.open_color_popover(tid, window, cx);
+                            this.open_color_popover(tid, Some(ev.position()), window, cx);
                         })),
                 )
                 .child(
@@ -1051,7 +1080,7 @@ fn render_tag_row(
     }
 }
 
-fn smart_filter_row(
+struct SmartFilterRow {
     id: &'static str,
     icon: Icon,
     label: &'static str,
@@ -1060,8 +1089,22 @@ fn smart_filter_row(
     warning: bool,
     mono_font: SharedString,
     p: ThemePalette,
+}
+
+fn smart_filter_row(
+    row: SmartFilterRow,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
+    let SmartFilterRow {
+        id,
+        icon,
+        label,
+        active,
+        badge,
+        warning,
+        mono_font,
+        p,
+    } = row;
     let icon_color = if warning {
         p.warning
     } else if active {

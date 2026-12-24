@@ -22,6 +22,7 @@ pub struct TagPill {
     on_click: Option<ClickCallback>,
     on_promote: Option<ClickCallback>,
     on_remove: Option<ClickCallback>,
+    palette_override: Option<ThemePalette>,
 }
 
 /// Shared tag pill with soft translucent tag tint, 6px solid dot, primary text,
@@ -43,10 +44,16 @@ pub fn tag_pill(
         on_click: None,
         on_promote: None,
         on_remove: None,
+        palette_override: None,
     }
 }
 
 impl TagPill {
+    pub fn palette(mut self, p: ThemePalette) -> Self {
+        self.palette_override = Some(p);
+        self
+    }
+
     pub fn has_parent(mut self, has_parent: bool) -> Self {
         self.has_parent = has_parent;
         self
@@ -94,7 +101,7 @@ impl TagPill {
 
 impl RenderOnce for TagPill {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p = palette(cx);
+        let p = self.palette_override.unwrap_or_else(|| palette(cx));
         let id = self.id;
         let group_name: SharedString = format!("{id}-group").into();
         let promote_id: SharedString = format!("{id}-up").into();

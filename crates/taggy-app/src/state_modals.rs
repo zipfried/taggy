@@ -54,12 +54,18 @@ impl TaggyApp {
         self.modal_cursor = 0;
         self.modal_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
+        let is_confirm = matches!(self.modal, ModalKind::Confirm { .. });
         let val = initial.to_string();
         self.modal_input.update(cx, |s, cx| {
             s.set_placeholder(placeholder, window, cx);
             s.set_value(val, window, cx);
-            s.focus(window, cx);
+            if !is_confirm {
+                s.focus(window, cx);
+            }
         });
+        if is_confirm {
+            self.modal_focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -198,18 +204,15 @@ impl TaggyApp {
                     self.selected_keys.insert(key);
                     self.focused_index = Some(idx);
                     self.set_selection_anchor(Some(idx));
-                    let offset = usize::from(self.active_dir.is_some() && self.is_browse_mode(cx));
                     match self.view_mode {
                         ViewMode::List => {
                             self.list_scroll
-                                .scroll_to_item(idx + offset, gpui_kit::ScrollStrategy::Center);
+                                .scroll_to_item(idx, gpui_kit::ScrollStrategy::Center);
                         }
                         ViewMode::Grid => {
                             let cols = self.grid_cols.max(1);
-                            self.grid_scroll.scroll_to_item(
-                                (idx + offset) / cols,
-                                gpui_kit::ScrollStrategy::Center,
-                            );
+                            self.grid_scroll
+                                .scroll_to_item(idx / cols, gpui_kit::ScrollStrategy::Center);
                         }
                     }
                     self.refresh_preview(cx);

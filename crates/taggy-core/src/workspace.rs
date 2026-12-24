@@ -143,6 +143,10 @@ impl Workspace {
         &self.config
     }
 
+    pub fn update_config(&mut self, config: WorkspaceConfig) {
+        self.config = config;
+    }
+
     pub fn conn(&self) -> &Connection {
         &self.conn
     }

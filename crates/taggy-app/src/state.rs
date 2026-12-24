@@ -193,6 +193,7 @@ pub struct TaggyApp {
     pub eager_hash_mb: u64,
     pub inline_edit: Option<InlineEditState>,
     pub active_popover: ActivePopover,
+    pub active_popover_anchor: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     _subscriptions: Vec<Subscription>,
 
     pub items: Vec<BrowseItem>,
@@ -226,6 +227,7 @@ pub struct TaggyApp {
     pub sort_order: SortOrder,
 
     pub focus_handle: FocusHandle,
+    pub modal_focus_handle: FocusHandle,
     pub list_scroll: UniformListScrollHandle,
     pub grid_scroll: UniformListScrollHandle,
     pub tag_scroll: UniformListScrollHandle,
@@ -316,10 +318,8 @@ impl TaggyApp {
                 InputEvent::PressEnter { .. } => {
                     this.commit_inline_edit(window, cx);
                 }
-                InputEvent::Blur => {
-                    if this.inline_edit.is_some() {
-                        this.cancel_inline_edit(window, cx);
-                    }
+                InputEvent::Blur if this.inline_edit.is_some() => {
+                    this.cancel_inline_edit(window, cx);
                 }
                 _ => {}
             },
@@ -450,6 +450,7 @@ impl TaggyApp {
             eager_hash_mb: 64,
             inline_edit: None,
             active_popover: ActivePopover::None,
+            active_popover_anchor: None,
             _subscriptions: vec![
                 search_sub,
                 modal_sub,
@@ -490,6 +491,7 @@ impl TaggyApp {
             sort_order,
 
             focus_handle: cx.focus_handle(),
+            modal_focus_handle: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
             tag_scroll: UniformListScrollHandle::new(),
@@ -556,10 +558,30 @@ impl TaggyApp {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.active_popover = ActivePopover::None;
+            self.active_popover_anchor = None;
             self.context_menu = None;
             self.sync_settings_inputs(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_active_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover != ActivePopover::None {
+            self.active_popover = ActivePopover::None;
+            self.active_popover_anchor = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -574,7 +596,7 @@ impl TaggyApp {
     }
 
     pub fn save_workspace_config(&mut self, cx: &mut Context<Self>) {
-        let Some(ws) = &self.workspace else {
+        let Some(ws) = &mut self.workspace else {
             return;
         };
         let raw = self.ignore_patterns_input.read(cx).value().to_string();
@@ -590,6 +612,7 @@ impl TaggyApp {
         let path = taggy_core::workspace_fs::config_path(ws.root());
         match cfg.save(&path) {
             Ok(()) => {
+                ws.update_config(cfg);
                 self.set_flash(FlashSeverity::Info, "Saved workspace config", cx);
             }
             Err(err) => {
@@ -624,7 +647,13 @@ impl TaggyApp {
         cx.notify();
     }
 
-    pub fn open_color_popover(&mut self, tag_id: TagId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_color_popover(
+        &mut self,
+        tag_id: TagId,
+        anchor: Option<gpui_kit::Point<gpui_kit::Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let existing = self
             .tags
             .iter()
@@ -634,6 +663,7 @@ impl TaggyApp {
         self.context_menu = None;
         self.settings_open = false;
         self.active_popover = ActivePopover::TagColor(tag_id);
+        self.active_popover_anchor = anchor;
         self.color_hex_input.update(cx, |s, cx| {
             s.set_value(existing, window, cx);
         });
@@ -649,12 +679,47 @@ impl TaggyApp {
     ) {
         self.context_menu = None;
         self.active_popover = ActivePopover::None;
-        if let InlineEditState::NewTag { parent_id: Some(pid) } = &state {
-            self.expanded_tags.insert(*pid);
-        }
-        if matches!(state, InlineEditState::NewTag { .. }) {
-            self.sidebar_visible = true;
-            self.sidebar_mode = SidebarMode::Tags;
+        self.active_popover_anchor = None;
+        match &state {
+            InlineEditState::NewTag { parent_id } => {
+                if let Some(pid) = parent_id {
+                    self.expanded_tags.insert(*pid);
+                }
+                self.sidebar_visible = true;
+                self.sidebar_mode = SidebarMode::Tags;
+                if !self.tag_rows.is_empty() {
+                    self.tag_scroll
+                        .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+                }
+            }
+            InlineEditState::RenameTag(tag_id) => {
+                self.sidebar_visible = true;
+                self.sidebar_mode = SidebarMode::Tags;
+                if let Some(row_idx) = self.tag_rows.iter().position(|r| match r {
+                    SidebarTagRow::Tag(t) => t.tag_id == *tag_id,
+                    SidebarTagRow::Divider { divider_id, .. } => divider_id == tag_id,
+                }) {
+                    self.tag_scroll
+                        .scroll_to_item(row_idx, gpui_kit::ScrollStrategy::Nearest);
+                }
+            }
+            InlineEditState::RenamePath(rel) => {
+                if let Some(idx) = self.items.iter().position(|i| &i.rel_path == rel) {
+                    self.scroll_to_item_index(idx, cx);
+                }
+            }
+            InlineEditState::NewFolder { .. } => {
+                if !self.items.is_empty() {
+                    match self.view_mode {
+                        ViewMode::List => self
+                            .list_scroll
+                            .scroll_to_item(0, gpui_kit::ScrollStrategy::Top),
+                        ViewMode::Grid => self
+                            .grid_scroll
+                            .scroll_to_item(0, gpui_kit::ScrollStrategy::Top),
+                    }
+                }
+            }
         }
         self.inline_edit = Some(state);
         let val = initial.to_string();
@@ -775,6 +840,29 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub fn replace_trailing_search_token(
+        &mut self,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.search_input.read(cx).value().to_string();
+        let next = if cur.is_empty() || cur.ends_with(char::is_whitespace) {
+            format!("{cur}{token}")
+        } else if let Some(idx) = cur.rfind(char::is_whitespace) {
+            format!("{}{token}", &cur[..=idx])
+        } else {
+            token.to_string()
+        };
+        self.search_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+        self.search_epoch += 1;
+        self.refresh_items(cx);
+        cx.notify();
+    }
+
     pub fn set_theme_preference(
         &mut self,
         pref: ThemePreference,
@@ -806,6 +894,7 @@ impl TaggyApp {
         }
     }
 
+    #[cfg(test)]
     pub fn toggle_sidebar_mode(&mut self, cx: &mut Context<Self>) {
         self.sidebar_mode = match self.sidebar_mode {
             SidebarMode::Tags => SidebarMode::Dirs,
@@ -823,6 +912,7 @@ impl TaggyApp {
         }
     }
 
+    #[cfg(test)]
     pub fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
         let next = match self.view_mode {
             ViewMode::List => ViewMode::Grid,
@@ -936,7 +1026,6 @@ impl TaggyApp {
         .detach();
     }
 
-    #[cfg(test)]
     pub fn clear_flash(&mut self, cx: &mut Context<Self>) {
         if self.status_flash.take().is_some() {
             cx.notify();
@@ -1905,6 +1994,7 @@ impl TaggyApp {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn cycle_tag_chip(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
         if let Some(chip) = self.filter_chips.iter_mut().find(|c| c.tag_id == tag_id) {
             match (chip.negated, chip.direct_only) {
@@ -2015,17 +2105,16 @@ impl TaggyApp {
         cx.notify();
     }
 
-    fn scroll_to_item_index(&self, idx: usize, cx: &App) {
-        let offset = usize::from(self.active_dir.is_some() && self.is_browse_mode(cx));
+    fn scroll_to_item_index(&self, idx: usize, _cx: &App) {
         match self.view_mode {
             ViewMode::List => {
                 self.list_scroll
-                    .scroll_to_item(idx + offset, gpui_kit::ScrollStrategy::Nearest);
+                    .scroll_to_item(idx, gpui_kit::ScrollStrategy::Nearest);
             }
             ViewMode::Grid => {
                 let cols = self.grid_cols.max(1);
                 self.grid_scroll
-                    .scroll_to_item((idx + offset) / cols, gpui_kit::ScrollStrategy::Nearest);
+                    .scroll_to_item(idx / cols, gpui_kit::ScrollStrategy::Nearest);
             }
         }
     }
@@ -2177,15 +2266,27 @@ impl TaggyApp {
     }
 
     pub fn step_lightbox(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if !self.lightbox.open || self.items.is_empty() {
+        if !self.lightbox.open || self.items.is_empty() || delta == 0 {
             return;
         }
-        let cur = self.focused_index.unwrap_or(0) as isize;
+        let step = delta.signum();
+        let mut idx = self.focused_index.unwrap_or(0) as isize;
         let max = self.items.len().saturating_sub(1) as isize;
-        let next = (cur + delta).clamp(0, max) as usize;
-        if Some(next) == self.focused_index {
-            return;
+        let mut target = None;
+        loop {
+            idx += step;
+            if idx < 0 || idx > max {
+                break;
+            }
+            let cand = idx as usize;
+            if self.items[cand].status != EntryStatus::Missing {
+                target = Some(cand);
+                break;
+            }
         }
+        let Some(next) = target else {
+            return;
+        };
         self.select_row(next, false, false, cx);
         if let Some(item) = self.items.get(next).cloned() {
             self.lightbox.rel_path = Some(item.rel_path.clone());
@@ -2193,6 +2294,7 @@ impl TaggyApp {
             self.lightbox.dimensions = None;
             self.lightbox.zoom = LightboxZoom::Fit;
             self.load_lightbox_asset(&item, cx);
+            self.refresh_preview(cx);
         }
         cx.notify();
     }
@@ -2439,7 +2541,7 @@ impl TaggyApp {
             }
         }
 
-        if !self.preview.open {
+        if !self.preview.open && !self.lightbox.open {
             return;
         }
         if self.preview.rel_path.as_deref() == Some(item.rel_path.as_str())
@@ -3273,12 +3375,12 @@ impl TaggyApp {
             return;
         };
         let mut present_batch: Vec<(&str, EntryKind)> = Vec::new();
-        let mut missing_ids: Vec<EntryId> = Vec::new();
+        let mut missing_ids: Vec<(EntryId, EntryKind, String)> = Vec::new();
         for (eid, rel, kind) in &targets {
             let is_missing =
                 eid.is_some_and(|id| ws.state().entry_status(id) == Some(EntryStatus::Missing));
             if is_missing && let Some(id) = *eid {
-                missing_ids.push(id);
+                missing_ids.push((id, *kind, rel.clone()));
             } else {
                 present_batch.push((rel.as_str(), *kind));
             }
@@ -3289,18 +3391,39 @@ impl TaggyApp {
             .cloned()
             .unwrap_or_else(|| "tag".to_string());
         let mut err: Option<String> = None;
-        if !present_batch.is_empty()
-            && let Err(e) = ws.tag_paths_multi(&present_batch, &[tag_id])
-        {
-            err = Some(e.to_string());
+        let mut fp_seen: HashSet<EntryId> = HashSet::new();
+        let mut fp_jobs: Vec<(EntryId, EntryKind, String)> = Vec::new();
+        if !present_batch.is_empty() {
+            match ws.tag_paths_multi(&present_batch, &[tag_id]) {
+                Ok(ids) => {
+                    for (id, (rel, kind)) in ids.into_iter().zip(present_batch.iter()) {
+                        if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                            fp_jobs.push((id, *kind, (*rel).to_string()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    err = Some(e.to_string());
+                }
+            }
         }
-        for id in missing_ids {
-            if let Err(e) = ws.tag_entry(id, tag_id) {
-                err = Some(e.to_string());
+        for (id, kind, rel) in missing_ids {
+            match ws.tag_entry(id, tag_id) {
+                Ok(()) => {
+                    if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                        fp_jobs.push((id, kind, rel));
+                    }
+                }
+                Err(e) => {
+                    err = Some(e.to_string());
+                }
             }
         }
         self.refresh_all(cx);
         self.sync_watcher_dirs();
+        if !fp_jobs.is_empty() {
+            self.spawn_fingerprint_job(fp_jobs, cx);
+        }
         if let Some(msg) = err {
             self.set_flash(FlashSeverity::Error, msg, cx);
         } else {
@@ -3489,6 +3612,7 @@ impl TaggyApp {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn nudge_tag_order(&mut self, tag_id: TagId, delta: isize, cx: &mut Context<Self>) {
         let Some(ws) = &mut self.workspace else {
             return;

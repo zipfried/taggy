@@ -1994,3 +1994,212 @@ fn quick_tag_tab_autocompletes_and_keeps_focus_in_modal(cx: &mut TestAppContext)
         });
     });
 }
+
+#[gpui_kit::test]
+fn inline_edit_allows_typing_workspace_shortcut_keys(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, VisualTestContext};
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"1").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"2").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+
+    let app_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let app_cell_init = app_cell.clone();
+    let dir_path = dir.path().to_path_buf();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| TaggyApp::new(Some(dir_path.clone()), window, cx));
+        *app_cell_init.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let app = app_cell.borrow().clone().unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            app.refresh_all(cx);
+            app.select_row(0, false, false, cx);
+            app.start_inline_edit(
+                crate::model::InlineEditState::NewTag { parent_id: None },
+                "",
+                window,
+                cx,
+            );
+        });
+        window.draw(cx).clear(cx);
+    });
+
+    vcx.simulate_keystrokes("j k h l t i space / [ ] shift-j shift-k");
+    vcx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        app.read_with(cx, |app, cx| {
+            assert_eq!(
+                app.inline_edit_input.read(cx).value(),
+                "jkhlti /[]JK",
+                "workspace shortcuts must not intercept or swallow keys while inline input is focused"
+            );
+            assert!(
+                matches!(
+                    app.inline_edit,
+                    Some(crate::model::InlineEditState::NewTag { .. })
+                ),
+                "typing / or other shortcut keys must not cancel inline edit"
+            );
+            assert_eq!(app.focused_index, Some(0));
+            assert_eq!(app.modal, crate::model::ModalKind::None);
+            assert!(!app.preview.open);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn replace_trailing_search_token_updates_only_last_token(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.search_input
+                .update(cx, |s, cx| s.set_value("#dru", window, cx));
+            app.replace_trailing_search_token("#drums", window, cx);
+            assert_eq!(app.search_input.read(cx).value(), "#drums");
+
+            app.search_input
+                .update(cx, |s, cx| s.set_value("kick #dru", window, cx));
+            app.replace_trailing_search_token("#drums", window, cx);
+            assert_eq!(app.search_input.read(cx).value(), "kick #drums");
+
+            app.search_input
+                .update(cx, |s, cx| s.set_value("kick snare", window, cx));
+            app.replace_trailing_search_token("\"snare\"", window, cx);
+            assert_eq!(app.search_input.read(cx).value(), "kick \"snare\"");
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn save_workspace_config_updates_in_memory_config(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            app.ignore_patterns_input
+                .update(cx, |s, cx| s.set_value("*.tmp, cache", window, cx));
+            app.eager_hash_mb = 128;
+            app.save_workspace_config(cx);
+
+            let cfg = app.workspace.as_ref().unwrap().config();
+            assert_eq!(cfg.ignore_patterns, vec!["*.tmp", "cache"]);
+            assert_eq!(cfg.eager_hash_max_bytes, 128 * 1024 * 1024);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn confirm_modal_handles_enter_key(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, VisualTestContext};
+
+    let dir = tempdir().unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+
+    let app_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let app_cell_init = app_cell.clone();
+    let dir_path = dir.path().to_path_buf();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| TaggyApp::new(Some(dir_path.clone()), window, cx));
+        *app_cell_init.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let app = app_cell.borrow().clone().unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+    let tid = vcx.update(|window, cx| {
+        let tid = app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            let tid = app
+                .workspace
+                .as_mut()
+                .unwrap()
+                .ensure_tag_path("TempTag")
+                .unwrap();
+            app.refresh_all(cx);
+            app.open_modal(
+                crate::model::ModalKind::Confirm {
+                    title: "Delete".into(),
+                    detail: "Delete tag?".into(),
+                    confirm_label: "Delete".into(),
+                    action: crate::model::ConfirmAction::DeleteTagSubtree(tid),
+                },
+                "",
+                window,
+                cx,
+            );
+            tid
+        });
+        window.draw(cx).clear(cx);
+        tid
+    });
+
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.modal, crate::model::ModalKind::None);
+        assert!(!app.tags.iter().any(|t| t.id == tid));
+    });
+}
+
+#[gpui_kit::test]
+fn lightbox_loads_text_preview_when_inspector_closed(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("readme.txt"), b"hello lightbox").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            app.refresh_all(cx);
+            app.preview.open = false;
+            app.select_row(0, false, false, cx);
+            app.open_lightbox(cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let app = app.read(cx);
+        assert!(app.lightbox.open);
+        assert_eq!(app.preview.rel_path.as_deref(), Some("readme.txt"));
+        match &app.preview.data {
+            Some(crate::preview::PreviewData::Text { snippet, .. }) => {
+                assert!(snippet.contains("hello lightbox"));
+            }
+            other => panic!("expected Text preview data, got {other:?}"),
+        }
+    });
+}

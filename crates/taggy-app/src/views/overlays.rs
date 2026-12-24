@@ -802,6 +802,7 @@ pub fn render_overlay(
     Some(
         div()
             .id("modal-backdrop")
+            .track_focus(&app.modal_focus_handle)
             .key_context(crate::actions::MODAL_CONTEXT)
             .occlude()
             .cursor_default()
@@ -955,8 +956,26 @@ pub fn render_overlay(
     )
 }
 
+fn clamped_popover_pos(
+    anchor: Option<gpui_kit::Point<gpui_kit::Pixels>>,
+    default_x: f32,
+    default_y: f32,
+    card_w: f32,
+    card_h: f32,
+    viewport: gpui_kit::Size<gpui_kit::Pixels>,
+) -> (f32, f32) {
+    let vp_w: f32 = viewport.width.into();
+    let vp_h: f32 = viewport.height.into();
+    let x: f32 = anchor.map(|a| a.x.into()).unwrap_or(default_x);
+    let y: f32 = anchor.map(|a| a.y.into()).unwrap_or(default_y);
+    let left = x.clamp(8.0, (vp_w - card_w - 8.0).max(8.0));
+    let top = y.clamp(crate::theme::TOPBAR_H + 2.0, (vp_h - card_h - 8.0).max(8.0));
+    (left, top)
+}
+
 pub fn render_active_popover(
     app: &TaggyApp,
+    viewport: gpui_kit::Size<gpui_kit::Pixels>,
     cx: &mut Context<TaggyApp>,
 ) -> Option<gpui_kit::AnyElement> {
     let pop = app.active_popover.clone();
@@ -964,6 +983,7 @@ pub fn render_active_popover(
         return None;
     }
     let p = palette(cx);
+    let anchor = app.active_popover_anchor;
 
     let card: gpui_kit::AnyElement = match pop {
         ActivePopover::None => return None,
@@ -975,12 +995,14 @@ pub fn render_active_popover(
                 (false, true, "Exclude", "-"),
                 (true, true, "Exclude direct", "-="),
             ];
+            let (left, _) =
+                clamped_popover_pos(anchor, 260.0, crate::theme::TOPBAR_H + 4.0, 210.0, 128.0, viewport);
             div()
                 .id("tag-chip-popover")
                 .occlude()
                 .absolute()
                 .top(px(crate::theme::TOPBAR_H + 4.0))
-                .left(px(260.0))
+                .left(px(left))
                 .w(px(210.0))
                 .py_1()
                 .rounded(px(6.0))
@@ -989,6 +1011,7 @@ pub fn render_active_popover(
                 .border_color(p.border_control)
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .children(modes.into_iter().map(|(direct, neg, label, prefix)| {
                     let active = chip.direct_only == direct && chip.negated == neg;
                     div()
@@ -1030,12 +1053,14 @@ pub fn render_active_popover(
                 .and_then(|t| t.color.as_deref())
                 .map(|s| s.trim().trim_start_matches('#').to_lowercase())
                 .unwrap_or_default();
+            let (left, top) =
+                clamped_popover_pos(anchor, 16.0, 140.0, 224.0, 118.0, viewport);
             div()
                 .id("tag-color-popover")
                 .occlude()
                 .absolute()
-                .top(px(140.0))
-                .left(px(16.0))
+                .top(px(top))
+                .left(px(left))
                 .w(px(224.0))
                 .p_3()
                 .flex()
@@ -1047,6 +1072,7 @@ pub fn render_active_popover(
                 .border_color(p.border_control)
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -1133,12 +1159,14 @@ pub fn render_active_popover(
         ActivePopover::WorkspaceMenu => {
             let recents = app.recent.recent.clone();
             let current_root = app.workspace.as_ref().map(|w| w.root().to_path_buf());
+            let (left, _) =
+                clamped_popover_pos(anchor, 44.0, crate::theme::TOPBAR_H + 2.0, 270.0, 280.0, viewport);
             div()
                 .id("workspace-menu-popover")
                 .occlude()
                 .absolute()
                 .top(px(crate::theme::TOPBAR_H + 2.0))
-                .left(px(44.0))
+                .left(px(left))
                 .w(px(270.0))
                 .py_1()
                 .flex()
@@ -1149,6 +1177,7 @@ pub fn render_active_popover(
                 .border_color(p.border_control)
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .children(recents.into_iter().take(8).enumerate().map(|(i, path)| {
                     let is_cur = current_root.as_ref() == Some(&path);
                     let exists = path.is_dir();
@@ -1237,16 +1266,14 @@ pub fn render_active_popover(
             .inset_0()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.active_popover = ActivePopover::None;
-                    cx.notify();
+                cx.listener(|this, _, window, cx| {
+                    this.close_active_popover(window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    this.active_popover = ActivePopover::None;
-                    cx.notify();
+                cx.listener(|this, _, window, cx| {
+                    this.close_active_popover(window, cx);
                 }),
             )
             .child(card)
@@ -1366,9 +1393,12 @@ pub fn render_context_menu(
                         None,
                         false,
                         p,
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_color_popover(tid, window, cx);
-                        }),
+                        {
+                            let color_anchor = menu.pos;
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_color_popover(tid, Some(color_anchor), window, cx);
+                            })
+                        },
                     ))
                     .child(menu_item(
                         "cm-tag-merge",

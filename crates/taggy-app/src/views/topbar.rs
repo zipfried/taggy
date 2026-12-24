@@ -33,6 +33,7 @@ const MOD: &str = "Ctrl+";
 #[derive(IntoElement)]
 struct SearchBarFrame {
     input: Entity<InputState>,
+    show_popover: bool,
     children: Vec<AnyElement>,
     popover: Option<AnyElement>,
 }
@@ -43,6 +44,7 @@ impl RenderOnce for SearchBarFrame {
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         div()
             .relative()
+            .occlude()
             .flex()
             .flex_1()
             .min_w(px(140.0))
@@ -61,12 +63,13 @@ impl RenderOnce for SearchBarFrame {
                     .border_1()
                     .border_color(if focused { p.accent } else { p.border_hairline })
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         window.prevent_default();
+                        cx.stop_propagation();
                     })
                     .children(self.children),
             )
-            .when(focused, |el| {
+            .when(focused && self.show_popover, |el| {
                 el.when_some(self.popover, |el, pop| {
                     el.child(deferred(pop).with_priority(10))
                 })
@@ -200,7 +203,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                             )
                             .child(div().min_w_0().truncate().child(insert_tok.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.append_search_token(&insert_tok, window, cx);
+                                this.replace_trailing_search_token(&insert_tok, window, cx);
                             }))
                     })),
             )
@@ -228,12 +231,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                     )
                     .child(format!("Filename contains {quoted}"))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.search_input.update(cx, |s, cx| {
-                            s.set_value(quoted.clone(), window, cx);
-                        });
-                        this.search_epoch += 1;
-                        this.refresh_items(cx);
-                        cx.notify();
+                        this.replace_trailing_search_token(&quoted, window, cx);
                     })),
             )
         })
@@ -288,8 +286,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 .when(!is_last, |el| {
                                     el.cursor_pointer()
                                         .hover(move |s| s.text_color(p.text_primary))
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                             window.prevent_default();
+                                            cx.stop_propagation();
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_active_dir(Some(full.clone()), cx);
@@ -328,8 +327,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         } else {
                             "Direct folder only (click to include subfolders)"
                         }))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
+                            cx.stop_propagation();
                         })
                         .child(
                             Icon::default()
@@ -349,8 +349,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         .text_color(p.text_muted)
                         .hover(move |s| s.text_color(p.text_primary))
                         .tooltip(text_tooltip("Return to workspace root"))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
+                            cx.stop_propagation();
                         })
                         .child("×")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -399,8 +400,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .text_color(fg)
                 .cursor_pointer()
                 .tooltip(text_tooltip("Change filter mode"))
-                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
+                    cx.stop_propagation();
                 })
                 .child(
                     div()
@@ -411,13 +413,15 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         .bg(dot_color),
                 )
                 .child(format!("{prefix}{}", chip.full_path))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _, cx| {
                     if this.active_popover == ActivePopover::TagChip(tid) {
                         this.active_popover = ActivePopover::None;
+                        this.active_popover_anchor = None;
                     } else {
                         this.settings_open = false;
                         this.context_menu = None;
                         this.active_popover = ActivePopover::TagChip(tid);
+                        this.active_popover_anchor = Some(ev.position());
                     }
                     cx.notify();
                 }))
@@ -469,8 +473,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .text_color(p.accent)
                 .cursor_pointer()
                 .tooltip(text_tooltip("Remove filter"))
-                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
+                    cx.stop_propagation();
                 })
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -524,8 +529,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .text_color(p.text_muted)
                 .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                 .tooltip(text_tooltip("Clear all filters"))
-                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
+                    cx.stop_propagation();
                 })
                 .child("×")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -535,8 +541,14 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
         );
     }
 
+    let show_search_popover = app.active_popover == ActivePopover::None
+        && !app.settings_open
+        && !app.lightbox.open
+        && app.modal == ModalKind::None
+        && app.context_menu.is_none();
     let search_bar = SearchBarFrame {
         input: app.search_input.clone(),
+        show_popover: show_search_popover,
         children: search_children,
         popover: Some(popover_el),
     };
@@ -564,6 +576,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 // Fixed Left Group: Sidebar toggle + Workspace dropdown
                 .child(
                     div()
+                        .occlude()
                         .flex()
                         .flex_shrink_0()
                         .items_center()
@@ -598,8 +611,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 .text_color(p.text_primary)
                                 .hover(move |s| s.bg(p.control_hover))
                                 .tooltip(text_tooltip("Workspace menu"))
-                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                     window.prevent_default();
+                                    cx.stop_propagation();
                                 })
                                 .child(
                                     Icon::new(IconName::Folder)
@@ -614,13 +628,15 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                         .flex_shrink_0()
                                         .text_color(p.text_muted),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, ev: &gpui_kit::ClickEvent, _, cx| {
                                     if this.active_popover == ActivePopover::WorkspaceMenu {
                                         this.active_popover = ActivePopover::None;
+                                        this.active_popover_anchor = None;
                                     } else {
                                         this.settings_open = false;
                                         this.context_menu = None;
                                         this.active_popover = ActivePopover::WorkspaceMenu;
+                                        this.active_popover_anchor = Some(ev.position());
                                     }
                                     cx.notify();
                                 })),
@@ -632,6 +648,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 // Fixed Right Group: List|Grid + Inspector toggle + Command Palette
                 .child(
                     div()
+                        .occlude()
                         .flex()
                         .flex_shrink_0()
                         .items_center()
@@ -648,8 +665,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 .bg(p.canvas)
                                 .border_1()
                                 .border_color(p.border_hairline)
-                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                     window.prevent_default();
+                                    cx.stop_propagation();
                                 })
                                 .child(
                                     div()
@@ -794,8 +812,9 @@ fn icon_btn_el(
         .bg(if active { p.control } else { p.chrome })
         .text_color(if active { p.accent } else { p.text_secondary })
         .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
-        .on_mouse_down(MouseButton::Left, |_, window, _| {
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
+            cx.stop_propagation();
         })
         .child(icon.with_size(Size::XSmall))
         .on_click(on_click)

@@ -265,11 +265,9 @@ impl Render for TaggyApp {
                 } else if this.inline_edit.is_some() {
                     this.cancel_inline_edit(window, cx);
                 } else if this.active_popover != model::ActivePopover::None {
-                    this.active_popover = model::ActivePopover::None;
-                    cx.notify();
+                    this.close_active_popover(window, cx);
                 } else if this.settings_open {
-                    this.settings_open = false;
-                    cx.notify();
+                    this.close_settings(window, cx);
                 } else if this.lightbox.open {
                     this.close_lightbox(cx);
                 } else {
@@ -457,9 +455,10 @@ impl Render for TaggyApp {
             })
             .when_some(settings_popover, |el, sp| el.child(sp))
             .when_some(lightbox, |el, lb| el.child(lb))
-            .when_some(views::overlays::render_active_popover(self, cx), |el, pop| {
-                el.child(pop)
-            })
+            .when_some(
+                views::overlays::render_active_popover(self, window.viewport_size(), cx),
+                |el, pop| el.child(pop),
+            )
             .when_some(overlay, |el, modal| el.child(modal))
             .when_some(context_menu, |el, menu| el.child(menu))
     }

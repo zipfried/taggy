@@ -3,6 +3,8 @@ use gpui_kit::{App, KeyBinding, actions};
 pub const GLOBAL_CONTEXT: &str = "TaggyApp";
 pub const CONTEXT: &str = "TaggyWorkspace";
 pub const MODAL_CONTEXT: &str = "TaggyModal";
+const GLOBAL_NON_INPUT_CONTEXT: &str = "TaggyApp && !Input";
+const WORKSPACE_NON_INPUT_CONTEXT: &str = "TaggyWorkspace && !Input";
 
 actions!(
     taggy,
@@ -115,59 +117,59 @@ pub fn bind_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-0", GridZoomReset, Some(GLOBAL_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-z", Undo, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("cmd-z", Undo, Some(GLOBAL_NON_INPUT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-z", Undo, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("ctrl-z", Undo, Some(GLOBAL_NON_INPUT_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-z", Redo, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("cmd-shift-z", Redo, Some(GLOBAL_NON_INPUT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-z", Redo, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("ctrl-shift-z", Redo, Some(GLOBAL_NON_INPUT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-y", Redo, Some(GLOBAL_CONTEXT)),
+        KeyBinding::new("ctrl-y", Redo, Some(GLOBAL_NON_INPUT_CONTEXT)),
         // Workspace-pane shortcuts (never fire while search, inline edit, or modal input is focused).
-        KeyBinding::new("up", MoveUp, Some(CONTEXT)),
-        KeyBinding::new("k", MoveUp, Some(CONTEXT)),
-        KeyBinding::new("down", MoveDown, Some(CONTEXT)),
-        KeyBinding::new("j", MoveDown, Some(CONTEXT)),
-        KeyBinding::new("shift-up", ExtendUp, Some(CONTEXT)),
-        KeyBinding::new("shift-k", ExtendUp, Some(CONTEXT)),
-        KeyBinding::new("shift-down", ExtendDown, Some(CONTEXT)),
-        KeyBinding::new("shift-j", ExtendDown, Some(CONTEXT)),
-        KeyBinding::new("home", MoveHome, Some(CONTEXT)),
-        KeyBinding::new("end", MoveEnd, Some(CONTEXT)),
-        KeyBinding::new("pageup", MovePageUp, Some(CONTEXT)),
-        KeyBinding::new("pagedown", MovePageDown, Some(CONTEXT)),
-        KeyBinding::new("left", MoveLeft, Some(CONTEXT)),
-        KeyBinding::new("h", MoveLeft, Some(CONTEXT)),
-        KeyBinding::new("right", MoveRight, Some(CONTEXT)),
-        KeyBinding::new("l", MoveRight, Some(CONTEXT)),
-        KeyBinding::new("[", SetTagsSidebar, Some(CONTEXT)),
-        KeyBinding::new("]", SetFoldersSidebar, Some(CONTEXT)),
-        KeyBinding::new("i", ToggleInspector, Some(CONTEXT)),
-        KeyBinding::new("backspace", GoParentDir, Some(CONTEXT)),
-        KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
-        KeyBinding::new("/", FocusSearch, Some(CONTEXT)),
-        KeyBinding::new("t", OpenQuickTag, Some(CONTEXT)),
-        KeyBinding::new("space", TogglePreview, Some(CONTEXT)),
-        KeyBinding::new("f2", RenameSelected, Some(CONTEXT)),
-        KeyBinding::new("delete", TrashSelected, Some(CONTEXT)),
+        KeyBinding::new("up", MoveUp, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("k", MoveUp, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("down", MoveDown, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("j", MoveDown, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("shift-up", ExtendUp, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("shift-k", ExtendUp, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("shift-down", ExtendDown, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("shift-j", ExtendDown, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("home", MoveHome, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("end", MoveEnd, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("pageup", MovePageUp, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("pagedown", MovePageDown, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("left", MoveLeft, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("h", MoveLeft, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("right", MoveRight, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("l", MoveRight, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("[", SetTagsSidebar, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("]", SetFoldersSidebar, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("i", ToggleInspector, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("backspace", GoParentDir, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("enter", OpenSelected, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("/", FocusSearch, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("t", OpenQuickTag, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("space", TogglePreview, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("f2", RenameSelected, Some(WORKSPACE_NON_INPUT_CONTEXT)),
+        KeyBinding::new("delete", TrashSelected, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-backspace", TrashSelected, Some(CONTEXT)),
+        KeyBinding::new("cmd-backspace", TrashSelected, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-a", SelectAll, Some(CONTEXT)),
+        KeyBinding::new("cmd-a", SelectAll, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-a", SelectAll, Some(CONTEXT)),
+        KeyBinding::new("ctrl-a", SelectAll, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-c", CopySelectedPaths, Some(CONTEXT)),
+        KeyBinding::new("cmd-c", CopySelectedPaths, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-c", CopySelectedPaths, Some(CONTEXT)),
+        KeyBinding::new("ctrl-c", CopySelectedPaths, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-c", CopyPlainPaths, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-c", CopyPlainPaths, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-c", CopyPlainPaths, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-c", CopyPlainPaths, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-alt-r", RevealInFileManager, Some(CONTEXT)),
+        KeyBinding::new("cmd-alt-r", RevealInFileManager, Some(WORKSPACE_NON_INPUT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-alt-r", RevealInFileManager, Some(CONTEXT)),
+        KeyBinding::new("ctrl-alt-r", RevealInFileManager, Some(WORKSPACE_NON_INPUT_CONTEXT)),
     ]);
 }

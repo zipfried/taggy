@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
@@ -175,34 +176,59 @@ pub fn render_preview_drawer(
                 .py(px(9.0))
                 .border_b_1()
                 .border_color(p.border_hairline)
-                .child({
-                    let rel_rename = rel_path.clone();
-                    let name_rename = name.clone();
-                    div()
-                        .id("pv-title-rename")
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_missing {
-                            p.text_muted
-                        } else {
-                            p.text_primary
-                        })
-                        .when(is_missing, |s| s.line_through())
-                        .truncate()
-                        .child(name)
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                            if ev.click_count() >= 2 {
-                                this.start_inline_edit(
-                                    InlineEditState::RenamePath(rel_rename.clone()),
-                                    &name_rename,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }))
-                })
+                .child(
+                    if matches!(
+                        &app.inline_edit,
+                        Some(InlineEditState::RenamePath(r)) if r == &rel_path
+                    ) {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_1()
+                            .rounded(px(3.0))
+                            .bg(p.canvas)
+                            .border_1()
+                            .border_color(p.accent)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Input::new(&app.inline_edit_input)
+                                    .appearance(false)
+                                    .small()
+                                    .text_size(px(13.0)),
+                            )
+                            .into_any_element()
+                    } else {
+                        let rel_rename = rel_path.clone();
+                        let name_rename = name.clone();
+                        div()
+                            .id("pv-title-rename")
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_missing {
+                                p.text_muted
+                            } else {
+                                p.text_primary
+                            })
+                            .when(is_missing, |s| s.line_through())
+                            .truncate()
+                            .child(name)
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                if ev.click_count() >= 2 {
+                                    this.start_inline_edit(
+                                        InlineEditState::RenamePath(rel_rename.clone()),
+                                        &name_rename,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .into_any_element()
+                    },
+                )
                 .when(!is_missing, |el| {
                     el.child(header_icon_btn(
                         "pv-act-open",
@@ -1055,12 +1081,21 @@ fn render_multi_select_inspector(
         )
         .child(
             div()
-                .flex()
-                .flex_col()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .p_3()
-                .gap_3()
+                .w_full()
+                .child(
+                    div()
+                        .id("pv-multi-scroll")
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .p_3()
+                        .pr(px(10.0))
+                        .gap_3()
+                        .overflow_y_scroll()
+                        .track_scroll(&app.preview_scroll)
                 // Mini thumbnail strip (up to 4 items)
                 .child(
                     div()
@@ -1230,6 +1265,8 @@ fn render_multi_select_inspector(
                             ),
                     )
                 }),
+                )
+                .vertical_scrollbar(&app.preview_scroll),
         )
 }
 
