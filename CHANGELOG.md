@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-24
+
+Runtime dark/light theme system, integrated titlebar and UI redesign, media lightbox, inline editing, settings popover, and query/batch tagging upgrades.
+
+### Added
+
+- **Runtime dark/light theme system**: Switch between **System**, **Dark**, and **Light** themes at runtime via the settings popover or command palette, persisted in UI preferences.
+- **Media lightbox**: Full-screen overlay viewer (`Space` on images, videos, or text files) with previous/next navigation, image zoom modes (`Fit` / `100%` / `150%`), and inline tag pills.
+- **Settings popover (`Ctrl+,` / `Cmd+,`)**: Quick status bar access to theme preference, audio auto-audition toggle, workspace ignore patterns, and eager hash size limit.
+- **Inline editing, popovers, and toasts**: Create and rename tags, files, and folders inline; manage tag colors, tag filter chips, and recent workspaces through lightweight popovers; added toast notifications with quick Undo actions.
+- **Query `OR` keyword, `#tag` prefix, and atomic batch tag operations**: Support uppercase `OR` alongside `|`, quoted literal text search (`"..."`), explicit `#tag` / `=#tag` / `-#tag` / `-=#tag` syntax, and single-transaction/single-Undo multi-tag, batch untag, and batch tag-promotion operations in `taggy-core`.
+
+### Changed
+
+- **Integrated titlebar, responsive panes, and steady statusbar**: Adopted an integrated window titlebar, responsive overlay drawers for narrow windows, and a redesigned status bar with workspace counts and settings trigger.
+- **Comprehensive UI redesign**: Redesigned the welcome screen, sidebar, file list, thumbnail grid cards, and inspector drawer (including multi-select tag editing).
+- **Streamlined launcher and updated shortcuts**: Unified Commands, Quick Jump, and Recent Workspaces in the launcher modal, and updated navigation and view shortcuts (`Ctrl/Cmd+1` List View, `Ctrl/Cmd+2` Grid View, `[` / `]` Tags/Folders sidebar, `Ctrl/Cmd+I` or `i` Toggle Inspector, `Ctrl/Cmd+,` Settings, `Space` Lightbox / audio audition, plus `h`/`j`/`k`/`l` navigation).
+
+### Fixed
+
+- **Hover control prepaint panic**: Fixed a GPUI prepaint panic triggered by hover-revealed tag pill actions and sidebar divider controls.
+- **Subfolder preview sync and layout polish**: Keep preview and lightbox synced with the focused entry when entering subfolders or changing queries, and fixed search bar width and folder card tone.
+- **Interaction and focus audit fixes**: Resolved edge cases across inline editing, popover dismissal, lightbox navigation, titlebar controls, and shortcut isolation while text inputs are focused.
+
 ## [0.1.1] - 2026-12-22
 
 UI polish, grid browsing enhancements, and post-0.1.0 bug fixes.

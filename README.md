@@ -15,7 +15,7 @@
 ---
 
 > [!CAUTION]
-> **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.1.0`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
+> **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.2.0`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
 
 ## Overview
 
@@ -25,9 +25,9 @@ Taggy lets you organize local directories of audio samples, images, videos, and 
 
 - **Non-invasive local storage**: Stores authoritative tags, entries, and caches in `.taggy/taggy.sqlite` alongside your files, with a per-workspace `.taggy/config.toml`.
 - **Hierarchical tags with antichain semantics**: Organize tags into trees and collapsible sidebar dividers. Tagging a file with a more specific child tag automatically implies its ancestors; filtering a parent tag includes its subtree, or use `=tag` for direct matches only.
-- **Fast browsing and previews**: Virtualized list and thumbnail grid views, background directory scanning, file-system watching, and an integrated preview drawer for images (including JPEG XL, AVIF/HEIC via CLI fallback), video posters and metadata, audio waveforms with inline audition, and text snippets.
+- **Fast browsing, previews, and lightbox**: Virtualized list and resizable thumbnail grid views, runtime System/Dark/Light themes, background directory scanning, file-system watching, an inspector drawer (including multi-select tag editing), and a full-screen lightbox viewer (`Space`) alongside image (including JPEG XL, AVIF/HEIC via CLI fallback), video poster/metadata, audio waveform/audition, and text previews.
 - **Resilient file tracking**: Reconciles renamed or moved files using OS file IDs and BLAKE3 hashes, and surfaces missing entries for relinking or cleanup.
-- **Keyboard-first workflow**: Quick tag modal (`t`) with recently used tag prioritization, command palette (`Ctrl+K` / `Cmd+K`), quick jump (`Ctrl+P` / `Cmd+P`), multi-select, external drag-and-drop, and multi-step Undo/Redo.
+- **Keyboard-first workflow**: Quick tag modal (`t`) with recently used tag prioritization, inline rename/create, unified launcher for command palette (`Ctrl+K` / `Cmd+K`), quick jump (`Ctrl+P` / `Cmd+P`), and recent workspaces, settings popover (`Ctrl+,` / `Cmd+,`), multi-select atomic batch tagging, external drag-and-drop, and multi-step Undo/Redo.
 
 ## Building from Source
 
@@ -78,12 +78,12 @@ On macOS, `afplay`, `sips`, and `qlmanage` are used automatically as fallbacks. 
 
 ## Query Syntax
 
-Combine plain text, tags, and structured filters in the search bar (space-separated AND, `OR` supported):
+Combine plain text, tags, and structured filters in the search bar (space-separated AND, `|` or `OR` supported, `"..."` for literal text):
 
 | Syntax | Description |
 | :--- | :--- |
-| `drums` / `=drums` | Match tag subtree / direct tag only |
-| `-drums` / `-=drums` | Exclude tag subtree / exclude direct tag |
+| `drums` / `#drums` / `=drums` | Match tag subtree / explicit tag / direct tag only |
+| `-drums` / `-#drums` / `-=drums` | Exclude tag subtree / explicit tag / direct tag |
 | `ext:wav,flac` / `-ext:tmp` | Include or exclude file extensions |
 | `size:>10m` / `size:100k..5m` | Filter by file size |
 | `date:7d` / `date:2026` | Filter by modification time |
@@ -103,14 +103,18 @@ On macOS, replace `Ctrl` with `Cmd`.
 | `Ctrl+P` | Quick jump (files, folders, `#tags`) |
 | `Ctrl+F` or `/` | Focus search bar |
 | `t` | Quick tag selected items |
-| `Space` | Toggle preview drawer / play-pause audio |
+| `Space` | Open lightbox (image/video/text) / play-pause audio / enter folder |
+| `Ctrl+I` or `i` | Toggle inspector drawer |
 | `Enter` | Open selected file or enter folder |
 | `Backspace` | Go to parent directory |
-| `F2` | Rename selected file or folder |
+| `F2` | Rename selected file or folder inline |
 | `Delete` (`Cmd+Backspace` on macOS) | Move selected items to trash |
 | `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo tag operations |
-| `Ctrl+1` / `Ctrl+2` | Toggle List/Grid view / Toggle Tags/Folders sidebar |
+| `Ctrl+1` / `Ctrl+2` | Switch to List view / Grid view |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Grid zoom in / out / reset |
 | `Ctrl+B` | Toggle sidebar |
+| `[` / `]` | Switch sidebar to Tags / Folders |
+| `Ctrl+,` | Open settings popover |
 | `Ctrl+Shift+N` / `Ctrl+Shift+T` | New folder / New tag |
 | `Ctrl+C` / `Ctrl+Shift+C` | Copy files to clipboard / Copy plain paths |
 | `Ctrl+Alt+R` | Reveal in system file manager |
