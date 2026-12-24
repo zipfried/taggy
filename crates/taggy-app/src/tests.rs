@@ -2203,3 +2203,81 @@ fn lightbox_loads_text_preview_when_inspector_closed(cx: &mut TestAppContext) {
         }
     });
 }
+
+#[gpui_kit::test]
+fn filter_change_refreshes_preview_for_subfolder_image(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root_img = dir.path().join("cover.png");
+    let sub_dir = dir.path().join("Renders");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub_img = sub_dir.join("material_swatch.png");
+    image::RgbImage::new(32, 32).save(&root_img).unwrap();
+    image::RgbImage::new(48, 24).save(&sub_img).unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            let ws = app.workspace.as_mut().unwrap();
+            let visual = ws.ensure_tag_path("Visual").unwrap();
+            ws.tag_paths_multi(
+                &[
+                    ("cover.png", taggy_core::EntryKind::File),
+                    ("Renders/material_swatch.png", taggy_core::EntryKind::File),
+                ],
+                &[visual],
+            )
+            .unwrap();
+            app.refresh_all(cx);
+            app.preview.open = true;
+            // Focus index 1 (root cover.png when browsing root alongside Renders folder).
+            let cover_idx = app
+                .items
+                .iter()
+                .position(|i| i.rel_path == "cover.png")
+                .unwrap();
+            app.select_row(cover_idx, false, false, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.preview.rel_path.as_deref(), Some("cover.png"));
+        assert!(matches!(
+            app.preview.data,
+            Some(crate::preview::PreviewData::Image { .. })
+        ));
+    });
+
+    // Apply Visual filter: focused index stays on slot 1, which is now Renders/material_swatch.png.
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let visual = app.tags.iter().find(|t| t.name == "Visual").unwrap().id;
+            app.set_tag_filter(visual, false, false, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let app = app.read(cx);
+        let focused = app.focused_item().unwrap().rel_path.clone();
+        assert_eq!(
+            app.preview.rel_path.as_deref(),
+            Some(focused.as_str()),
+            "preview must sync immediately when filtering changes the item at focused_index"
+        );
+        assert!(
+            matches!(
+                app.preview.data,
+                Some(crate::preview::PreviewData::Image { .. })
+            ),
+            "expected Image preview data after filter change, got {:?}",
+            app.preview.data
+        );
+    });
+}

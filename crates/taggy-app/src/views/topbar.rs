@@ -46,9 +46,11 @@ impl RenderOnce for SearchBarFrame {
             .relative()
             .occlude()
             .flex()
-            .flex_1()
-            .min_w(px(140.0))
-            .max_w(px(540.0))
+            .flex_grow(4.0)
+            .flex_shrink(1.0)
+            .flex_basis(px(0.0))
+            .min_w(px(240.0))
+            .max_w(px(500.0))
             .child(
                 div()
                     .id("search-bar")
@@ -642,9 +644,23 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 })),
                         ),
                 )
-                .child(div().flex_1().min_w(px(16.0)).h_full())
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(px(0.0))
+                        .min_w(px(16.0))
+                        .h_full(),
+                )
                 .child(search_bar)
-                .child(div().flex_1().min_w(px(16.0)).h_full())
+                .child(
+                    div()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .flex_basis(px(0.0))
+                        .min_w(px(16.0))
+                        .h_full(),
+                )
                 // Fixed Right Group: List|Grid + Inspector toggle + Command Palette
                 .child(
                     div()

@@ -246,7 +246,7 @@ pub struct TaggyApp {
 impl TaggyApp {
     pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search files or syntax…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search files, #tag…"));
         let modal_input = cx.new(|cx| InputState::new(window, cx));
         let inline_edit_input = cx.new(|cx| InputState::new(window, cx));
         let color_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
@@ -1710,6 +1710,7 @@ impl TaggyApp {
             self.query_total_matched = self.items.len();
             self.last_query_warning = None;
             self.clamp_selection();
+            self.sync_preview_with_focus(cx);
             return;
         }
 
@@ -1790,6 +1791,17 @@ impl TaggyApp {
             self.last_query_warning = warning_msg;
         }
         self.clamp_selection();
+        self.sync_preview_with_focus(cx);
+    }
+
+    fn sync_preview_with_focus(&mut self, cx: &mut Context<Self>) {
+        if !self.preview.open && !self.lightbox.open {
+            return;
+        }
+        let focused_rel = self.focused_item().map(|i| i.rel_path.as_str());
+        if self.preview.rel_path.as_deref() != focused_rel {
+            self.refresh_preview(cx);
+        }
     }
 
     #[cfg(test)]

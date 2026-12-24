@@ -1322,9 +1322,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                     .relative()
                                                                     .w_full()
                                                                     .h(px(thumb_h))
-                                                                    .bg(if is_dir && !is_missing {
-                                                                        p.accent_subtle
-                                                                    } else if is_pending {
+                                                                    .bg(if is_pending {
                                                                         p.chrome
                                                                     } else {
                                                                         p.canvas
