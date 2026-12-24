@@ -14,9 +14,9 @@ mod views;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
-    ParentElement, Render, Styled, TaskExt, Window, WindowBounds, WindowOptions, bounds, div,
-    point, prelude::FluentBuilder, px, size,
+    AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, ParentElement, Render, Styled, TaskExt, Window, WindowBounds, WindowOptions,
+    bounds, div, point, prelude::FluentBuilder, px, size,
 };
 use model::ModalKind;
 use state::{ResizeSide, TaggyApp};
@@ -90,6 +90,7 @@ impl Render for TaggyApp {
             .clamp(2, 10);
         let toast = views::statusbar::render_toast(self, cx);
         let settings_popover = views::statusbar::render_settings_popover(self, cx);
+        let lightbox = views::lightbox::render_lightbox(self, cx);
         let overlay = views::overlays::render_overlay(self, cx);
         let context_menu = views::overlays::render_context_menu(self, window.viewport_size(), cx);
         let p = theme::palette(cx);
@@ -97,6 +98,42 @@ impl Render for TaggyApp {
         div()
             .id("root")
             .key_context(actions::GLOBAL_CONTEXT)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if !this.lightbox.open || this.modal != ModalKind::None {
+                    return;
+                }
+                match ev.keystroke.key.as_str() {
+                    "escape" => {
+                        this.close_lightbox(cx);
+                        cx.stop_propagation();
+                    }
+                    "left" => {
+                        this.step_lightbox(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "right" => {
+                        this.step_lightbox(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "t" => {
+                        this.open_modal(ModalKind::QuickTag, "", window, cx);
+                        cx.stop_propagation();
+                    }
+                    "0" => {
+                        this.set_lightbox_zoom(state::LightboxZoom::Fit, cx);
+                        cx.stop_propagation();
+                    }
+                    "1" => {
+                        this.set_lightbox_zoom(state::LightboxZoom::Pct100, cx);
+                        cx.stop_propagation();
+                    }
+                    "2" => {
+                        this.set_lightbox_zoom(state::LightboxZoom::Pct150, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .on_action(cx.listener(|this, _: &actions::FocusSearch, window, cx| {
                 if this.modal != ModalKind::None || this.workspace.is_none() {
                     return;
@@ -124,6 +161,12 @@ impl Render for TaggyApp {
                     return;
                 }
                 this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleInspector, _, cx| {
+                if this.modal != ModalKind::None {
+                    return;
+                }
+                this.toggle_preview_drawer(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::ToggleSidebarMode, _, cx| {
                 if this.modal != ModalKind::None {
@@ -178,7 +221,16 @@ impl Render for TaggyApp {
                 this.reconcile_now(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::CloseModal, window, cx| {
-                this.close_modal(window, cx);
+                if this.modal != ModalKind::None {
+                    this.close_modal(window, cx);
+                } else if this.settings_open {
+                    this.settings_open = false;
+                    cx.notify();
+                } else if this.lightbox.open {
+                    this.close_lightbox(cx);
+                } else {
+                    this.close_modal(window, cx);
+                }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.active_resize.is_some() {
@@ -331,6 +383,7 @@ impl Render for TaggyApp {
                 el.child(views::statusbar::render_statusbar(self, cx))
             })
             .when_some(settings_popover, |el, sp| el.child(sp))
+            .when_some(lightbox, |el, lb| el.child(lb))
             .when(has_ws, |el| {
                 el.child(views::topbar::render_query_syntax_hint(self))
             })

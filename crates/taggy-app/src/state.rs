@@ -28,7 +28,7 @@ use crate::model::{
 use crate::preview::{
     AudioPlayer, DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, PreviewData, PreviewKind,
     ensure_thumbnail, ensure_video_thumbnail, evict_thumbs_cache_if_needed, fnv1a_64,
-    load_preview_in_workspace, probe_image_dimensions,
+    load_lightbox_image_in_workspace, load_preview_in_workspace, probe_image_dimensions,
 };
 use crate::state_index::{IndexStore, compute_fs_patches};
 use crate::theme::{
@@ -51,6 +51,39 @@ pub struct ResizeDrag {
     pub side: ResizeSide,
     pub start_x: f32,
     pub start_w: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightboxZoom {
+    Fit,
+    Pct100,
+    Pct150,
+}
+
+pub struct LightboxState {
+    pub open: bool,
+    pub rel_path: Option<String>,
+    pub image_path: Option<PathBuf>,
+    pub dimensions: Option<(u32, u32)>,
+    pub zoom: LightboxZoom,
+    pub loading: bool,
+    pub scroll: ScrollHandle,
+    epoch: usize,
+}
+
+impl Default for LightboxState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            rel_path: None,
+            image_path: None,
+            dimensions: None,
+            zoom: LightboxZoom::Fit,
+            loading: false,
+            scroll: ScrollHandle::new(),
+            epoch: 0,
+        }
+    }
 }
 
 pub struct PreviewState {
@@ -179,6 +212,7 @@ pub struct TaggyApp {
     pub grid_cover: bool,
     pub grid_cols: usize,
     pub preview: PreviewState,
+    pub lightbox: LightboxState,
     pub modal: ModalKind,
     pub modal_cursor: usize,
     pub context_menu: Option<ContextMenuState>,
@@ -380,6 +414,7 @@ impl TaggyApp {
             grid_cover: ui_prefs.grid_cover,
             grid_cols: 5,
             preview,
+            lightbox: LightboxState::default(),
             modal: ModalKind::None,
             modal_cursor: 0,
             context_menu: None,
@@ -1816,6 +1851,93 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub fn open_lightbox(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.focused_item().cloned() else {
+            return;
+        };
+        if item.status == EntryStatus::Missing {
+            return;
+        }
+        self.lightbox.open = true;
+        self.lightbox.zoom = LightboxZoom::Fit;
+        self.lightbox.rel_path = Some(item.rel_path.clone());
+        self.lightbox.image_path = None;
+        self.lightbox.dimensions = None;
+        self.load_lightbox_asset(&item, cx);
+        if !self.preview.open || self.preview.rel_path.as_deref() != Some(item.rel_path.as_str()) {
+            self.refresh_preview(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox.open {
+            self.lightbox.open = false;
+            self.lightbox.epoch += 1;
+            self.lightbox.loading = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_lightbox_zoom(&mut self, zoom: LightboxZoom, cx: &mut Context<Self>) {
+        self.lightbox.zoom = zoom;
+        cx.notify();
+    }
+
+    pub fn step_lightbox(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.lightbox.open || self.items.is_empty() {
+            return;
+        }
+        let cur = self.focused_index.unwrap_or(0) as isize;
+        let max = self.items.len().saturating_sub(1) as isize;
+        let next = (cur + delta).clamp(0, max) as usize;
+        if Some(next) == self.focused_index {
+            return;
+        }
+        self.select_row(next, false, false, cx);
+        if let Some(item) = self.items.get(next).cloned() {
+            self.lightbox.rel_path = Some(item.rel_path.clone());
+            self.lightbox.image_path = None;
+            self.lightbox.dimensions = None;
+            self.lightbox.zoom = LightboxZoom::Fit;
+            self.load_lightbox_asset(&item, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_lightbox_asset(&mut self, item: &BrowseItem, cx: &mut Context<Self>) {
+        self.lightbox.epoch += 1;
+        let epoch = self.lightbox.epoch;
+        if item.kind != EntryKind::File
+            || PreviewKind::classify(&item.rel_path, false) != PreviewKind::Image
+        {
+            self.lightbox.loading = false;
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        let rel = item.rel_path.clone();
+        let abs = join_rel_path(&root, &rel);
+        self.lightbox.loading = true;
+        cx.spawn(async move |this, cx| {
+            let (display_path, dims) = cx
+                .background_executor()
+                .spawn(async move { load_lightbox_image_in_workspace(Some(&root), &abs, &rel) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.lightbox.epoch == epoch && app.lightbox.open {
+                    app.lightbox.image_path = Some(display_path);
+                    app.lightbox.dimensions = dims;
+                    app.lightbox.loading = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn toggle_preview_drawer(&mut self, cx: &mut Context<Self>) {
         self.preview.open = !self.preview.open;
         if self.preview.open {
@@ -2195,7 +2317,7 @@ impl TaggyApp {
         }
     }
 
-    fn selected_or_focused_browse_items(&self) -> Vec<BrowseItem> {
+    pub fn selected_or_focused_browse_items(&self) -> Vec<BrowseItem> {
         if !self.selected_keys.is_empty() {
             self.items
                 .iter()
@@ -2748,6 +2870,51 @@ impl TaggyApp {
             .collect()
     }
 
+    pub fn apply_tag_to_selected(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
+        let targets = self.selected_or_focused_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        let mut present_batch: Vec<(&str, EntryKind)> = Vec::new();
+        let mut missing_ids: Vec<EntryId> = Vec::new();
+        for (eid, rel, kind) in &targets {
+            let is_missing =
+                eid.is_some_and(|id| ws.state().entry_status(id) == Some(EntryStatus::Missing));
+            if is_missing && let Some(id) = *eid {
+                missing_ids.push(id);
+            } else {
+                present_batch.push((rel.as_str(), *kind));
+            }
+        }
+        let tag_label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .unwrap_or_else(|| "tag".to_string());
+        let mut err: Option<String> = None;
+        if !present_batch.is_empty()
+            && let Err(e) = ws.tag_paths_multi(&present_batch, &[tag_id])
+        {
+            err = Some(e.to_string());
+        }
+        for id in missing_ids {
+            if let Err(e) = ws.tag_entry(id, tag_id) {
+                err = Some(e.to_string());
+            }
+        }
+        self.refresh_all(cx);
+        self.sync_watcher_dirs();
+        if let Some(msg) = err {
+            self.set_flash(FlashSeverity::Error, msg, cx);
+        } else {
+            self.set_undoable_flash(FlashSeverity::Info, format!("+{tag_label}"), cx);
+        }
+        cx.notify();
+    }
+
     pub fn untag_selected_entries(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
         let targets: Vec<EntryId> = self
             .selected_or_focused_browse_items()
@@ -2762,27 +2929,32 @@ impl TaggyApp {
         if targets.is_empty() {
             return;
         }
+        let tag_label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .unwrap_or_else(|| "tag".to_string());
         let Some(ws) = &mut self.workspace else {
             return;
         };
-        let mut err_count = 0usize;
-        let mut last_err: Option<String> = None;
-        for eid in targets {
-            if let Err(err) = ws.untag_entry(eid, tag_id) {
-                err_count += 1;
-                last_err = Some(err.to_string());
-            }
-        }
+        let res = ws.untag_entries_batch(&targets, tag_id);
         self.refresh_all(cx);
-        if err_count > 0 {
-            self.set_flash(
-                FlashSeverity::Error,
-                format!(
-                    "untag failed ({err_count}): {}",
-                    last_err.unwrap_or_default()
-                ),
-                cx,
-            );
+        match res {
+            Ok(n) if n > 0 => {
+                self.set_undoable_flash(
+                    FlashSeverity::Info,
+                    if n == 1 {
+                        format!("Removed {tag_label}")
+                    } else {
+                        format!("Removed {tag_label} from {n} items")
+                    },
+                    cx,
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.set_flash(FlashSeverity::Error, format!("untag failed: {err}"), cx);
+            }
         }
         cx.notify();
     }
@@ -2801,27 +2973,32 @@ impl TaggyApp {
         if targets.is_empty() {
             return;
         }
+        let tag_label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .unwrap_or_else(|| "tag".to_string());
         let Some(ws) = &mut self.workspace else {
             return;
         };
-        let mut err_count = 0usize;
-        let mut last_err: Option<String> = None;
-        for eid in targets {
-            if let Err(err) = ws.promote_entry_tag_to_parent(eid, tag_id) {
-                err_count += 1;
-                last_err = Some(err.to_string());
-            }
-        }
+        let res = ws.promote_entries_tag_batch(&targets, tag_id);
         self.refresh_all(cx);
-        if err_count > 0 {
-            self.set_flash(
-                FlashSeverity::Error,
-                format!(
-                    "promote failed ({err_count}): {}",
-                    last_err.unwrap_or_default()
-                ),
-                cx,
-            );
+        match res {
+            Ok(n) if n > 0 => {
+                self.set_undoable_flash(
+                    FlashSeverity::Info,
+                    if n == 1 {
+                        format!("Promoted {tag_label}")
+                    } else {
+                        format!("Promoted {tag_label} on {n} items")
+                    },
+                    cx,
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.set_flash(FlashSeverity::Error, format!("promote failed: {err}"), cx);
+            }
         }
         cx.notify();
     }

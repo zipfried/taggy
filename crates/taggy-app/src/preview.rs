@@ -21,6 +21,7 @@ const WAVEFORM_BARS: usize = 48;
 const THUMB_MAX_DIM: u32 = 256;
 const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const PREVIEW_IMAGE_MAX_DIM: u32 = 1024;
+const LIGHTBOX_IMAGE_MAX_DIM: u32 = 4096;
 const PREVIEW_VIDEO_MAX_DIM: u32 = 640;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_THUMBS_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -270,6 +271,57 @@ pub struct PreviewLoadResult {
     pub data: PreviewData,
     /// Newly probed metadata to persist in `.taggy/taggy.sqlite` (`local_media_meta`) on the UI thread.
     pub probed_meta: Option<taggy_core::MediaMeta>,
+}
+
+/// Load a high-resolution image path for the in-app Lightbox.
+/// Native GPUI formats are returned directly without downsampling; non-native
+/// formats (e.g. `.jxl`, `.avif`, `.heic`) are transcoded up to 4096px.
+pub fn load_lightbox_image_in_workspace(
+    workspace_root: Option<&Path>,
+    abs_path: &Path,
+    rel_path: &str,
+) -> (PathBuf, Option<(u32, u32)>) {
+    init_decoders();
+    let ext = file_ext_lower(rel_path);
+    let needs_transcode = !is_gpui_native_image(&ext);
+    let mut dimensions = image::image_dimensions(abs_path).ok();
+    let display_path = if let Some(root) = workspace_root
+        && needs_transcode
+    {
+        let (len, mtime) = std::fs::symlink_metadata(abs_path)
+            .ok()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                (m.len(), mt)
+            })
+            .unwrap_or((0, 0));
+        let hash = fnv1a_64(rel_path);
+        let key = format!("lb_{hash}_{len}_{mtime}");
+        match ensure_scaled_image(
+            root,
+            abs_path,
+            &key,
+            LIGHTBOX_IMAGE_MAX_DIM,
+            image::ImageFormat::Png,
+            "png",
+        ) {
+            Some(cached) => {
+                if dimensions.is_none() {
+                    dimensions = image::image_dimensions(&cached).ok();
+                }
+                cached
+            }
+            None => abs_path.to_path_buf(),
+        }
+    } else {
+        abs_path.to_path_buf()
+    };
+    (display_path, dimensions)
 }
 
 pub fn load_preview_in_workspace(

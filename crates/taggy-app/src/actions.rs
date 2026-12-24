@@ -27,6 +27,7 @@ actions!(
         ToggleSidebar,
         ToggleSidebarMode,
         TogglePreview,
+        ToggleInspector,
         ToggleViewMode,
         RenameSelected,
         TrashSelected,
@@ -70,6 +71,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleSidebar, Some(GLOBAL_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-b", ToggleSidebar, Some(GLOBAL_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-i", ToggleInspector, Some(GLOBAL_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-i", ToggleInspector, Some(GLOBAL_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-1", ToggleViewMode, Some(GLOBAL_CONTEXT)),
         #[cfg(not(target_os = "macos"))]

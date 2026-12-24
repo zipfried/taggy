@@ -1,0 +1,601 @@
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::{Icon, IconName, Sizable, Size};
+use gpui_kit::{
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
+    prelude::FluentBuilder, px, rgb,
+};
+use taggy_core::EntryKind;
+
+use crate::model::{FlashSeverity, ModalKind};
+use crate::preview::{PreviewData, PreviewKind, format_duration};
+use crate::state::{LightboxZoom, TaggyApp};
+use crate::theme::{palette, rgba_f, tag_color_for};
+use crate::views::components::{tag_pill, text_tooltip};
+
+pub fn render_lightbox(
+    app: &mut TaggyApp,
+    cx: &mut Context<TaggyApp>,
+) -> Option<gpui_kit::AnyElement> {
+    if !app.lightbox.open {
+        return None;
+    }
+    let item = app.focused_item().cloned()?;
+    let p = palette(cx);
+    let mono_font = cx.theme().mono_font_family.clone();
+    let rel = item.rel_path.clone();
+    let name = taggy_core::path::rel_name(&rel).to_string();
+    let preview_kind = PreviewKind::classify(&rel, item.kind == EntryKind::Dir);
+    let is_image = preview_kind == PreviewKind::Image;
+    let is_video = preview_kind == PreviewKind::Video;
+    let is_text = preview_kind == PreviewKind::Text;
+
+    let total = app.items.len();
+    let cur_idx = app.focused_index.unwrap_or(0);
+    let can_prev = cur_idx > 0;
+    let can_next = cur_idx + 1 < total;
+    let zoom = app.lightbox.zoom;
+    let lb_img = app.lightbox.image_path.clone();
+    let lb_dims = app.lightbox.dimensions;
+    let lb_loading = app.lightbox.loading;
+    let preview_data = app.preview.data.clone();
+    let eid = item.entry_id;
+
+    let tag_paths = app.tag_paths.clone();
+    let ordered_tags: Vec<_> = app
+        .tags_in_library_order(&item.explicit_tags)
+        .into_iter()
+        .enumerate()
+        .map(|(i, tid)| {
+            let label = tag_paths.get(&tid).cloned().unwrap_or_default();
+            let col = app
+                .tag_colors
+                .get(&tid)
+                .copied()
+                .unwrap_or_else(|| tag_color_for(None, i));
+            (tid, label, col)
+        })
+        .collect();
+
+    let abs_path = app
+        .workspace
+        .as_ref()
+        .map(|ws| taggy_core::path::join_rel_path(ws.root(), &rel));
+
+    let backdrop_bg = rgba_f(10, 12, 16, 0.94);
+    let chrome_bg = rgba_f(20, 23, 29, 0.86);
+    let chrome_border = rgba_f(255, 255, 255, 0.12);
+    let fg_light: gpui_kit::Hsla = rgb(0xe6e9ef).into();
+    let fg_muted: gpui_kit::Hsla = rgb(0x9aa3b4).into();
+
+    let stage_content: gpui_kit::AnyElement = if is_image {
+        if lb_loading && lb_img.is_none() {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Spinner::new()
+                        .icon(IconName::LoaderCircle)
+                        .with_size(Size::Large)
+                        .color(fg_muted),
+                )
+                .into_any_element()
+        } else if let Some(path) = lb_img {
+            match zoom {
+                LightboxZoom::Fit => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .child(img(path).size_full().object_fit(ObjectFit::Contain))
+                    .into_any_element(),
+                LightboxZoom::Pct100 | LightboxZoom::Pct150 => {
+                    let scale = if zoom == LightboxZoom::Pct150 {
+                        1.5
+                    } else {
+                        1.0
+                    };
+                    let (nat_w, nat_h) = lb_dims.unwrap_or((1200, 800));
+                    let w = (nat_w as f32) * scale;
+                    let h = (nat_h as f32) * scale;
+                    div()
+                        .id("lb-zoom-scroll")
+                        .size_full()
+                        .overflow_scroll()
+                        .track_scroll(&app.lightbox.scroll)
+                        .child(
+                            div()
+                                .min_w_full()
+                                .min_h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_6()
+                                .child(
+                                    img(path)
+                                        .w(px(w))
+                                        .h(px(h))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            }
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::File)
+                        .with_size(Size::Large)
+                        .text_color(fg_muted),
+                )
+                .into_any_element()
+        }
+    } else if is_video {
+        let (video_path, poster, meta_text) = match preview_data {
+            Some(PreviewData::Video {
+                path,
+                poster,
+                duration_secs,
+                dimensions,
+            }) => {
+                let m = match (duration_secs, dimensions) {
+                    (Some(d), Some((w, h))) => Some(format!("{} · {w}×{h}", format_duration(d))),
+                    (Some(d), None) => Some(format_duration(d)),
+                    (None, Some((w, h))) => Some(format!("{w}×{h}")),
+                    (None, None) => None,
+                };
+                (Some(path), poster, m)
+            }
+            _ => (None, None, None),
+        };
+        let open_abs = video_path.or_else(|| abs_path.clone());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .p_6()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .max_w(px(960.0))
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(poster, |el, poster_path| {
+                        el.child(img(poster_path).size_full().object_fit(ObjectFit::Contain))
+                    })
+                    .child(
+                        div()
+                            .id("lb-video-open")
+                            .absolute()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_4()
+                            .h(px(38.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(rgba_f(0, 0, 0, 0.72))
+                            .border_1()
+                            .border_color(chrome_border)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg_light)
+                            .hover(move |s| s.border_color(p.accent).text_color(p.accent))
+                            .child(Icon::new(IconName::Play).with_size(Size::Small))
+                            .child("Open externally")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(path) = &open_abs
+                                    && let Err(err) = open::that(path)
+                                {
+                                    this.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                                }
+                            })),
+                    ),
+            )
+            .when_some(meta_text, |el, m| {
+                el.child(div().text_size(px(12.0)).text_color(fg_muted).child(m))
+            })
+            .into_any_element()
+    } else if is_text {
+        let (snippet, truncated) = match preview_data {
+            Some(PreviewData::Text { snippet, truncated }) => (snippet, truncated),
+            _ => (String::new(), false),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .p_6()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .max_w(px(880.0))
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(8.0))
+                    .bg(chrome_bg)
+                    .border_1()
+                    .border_color(chrome_border)
+                    .overflow_hidden()
+                    .when(truncated, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .px_3()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(chrome_border)
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(rgba_f(255, 255, 255, 0.08))
+                                        .font_family(mono_font.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(fg_muted)
+                                        .child("16 KB preview"),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("lb-text-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&app.lightbox.scroll)
+                            .p_4()
+                            .font_family(mono_font)
+                            .text_size(px(12.5))
+                            .text_color(fg_light)
+                            .child(snippet),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let open_abs = abs_path.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                Icon::new(IconName::File)
+                    .with_size(Size::Large)
+                    .text_color(fg_muted),
+            )
+            .child(
+                div()
+                    .id("lb-other-open")
+                    .px_3()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .bg(chrome_bg)
+                    .border_1()
+                    .border_color(chrome_border)
+                    .text_size(px(12.5))
+                    .text_color(fg_light)
+                    .hover(move |s| s.border_color(p.accent).text_color(p.accent))
+                    .child(Icon::new(IconName::ExternalLink).with_size(Size::XSmall))
+                    .child("Open externally")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(path) = &open_abs
+                            && let Err(err) = open::that(path)
+                        {
+                            this.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                        }
+                    })),
+            )
+            .into_any_element()
+    };
+
+    let open_header_abs = abs_path;
+
+    Some(
+        div()
+            .id("lightbox-overlay")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .bg(backdrop_bg)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            // Top chrome bar
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .h(px(44.0))
+                    .px_4()
+                    .gap_3()
+                    .bg(chrome_bg)
+                    .border_b_1()
+                    .border_color(chrome_border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg_light)
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .text_color(fg_muted)
+                                    .child(format!("{} / {}", cur_idx + 1, total.max(1))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .when(is_image, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .p(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgba_f(0, 0, 0, 0.35))
+                                        .border_1()
+                                        .border_color(chrome_border)
+                                        .children([
+                                            (LightboxZoom::Fit, "Fit"),
+                                            (LightboxZoom::Pct100, "100%"),
+                                            (LightboxZoom::Pct150, "150%"),
+                                        ].into_iter().map(|(z, label)| {
+                                            let active = zoom == z;
+                                            div()
+                                                .id(SharedString::from(format!("lb-zoom-{label}")))
+                                                .px_2()
+                                                .h(px(22.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(3.0))
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .bg(if active {
+                                                    rgba_f(255, 255, 255, 0.16)
+                                                } else {
+                                                    rgba_f(0, 0, 0, 0.0)
+                                                })
+                                                .text_color(if active { fg_light } else { fg_muted })
+                                                .hover(move |s| s.text_color(fg_light))
+                                                .child(label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_lightbox_zoom(z, cx);
+                                                }))
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("lb-open-ext")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .text_color(fg_muted)
+                                    .hover(move |s| {
+                                        s.bg(rgba_f(255, 255, 255, 0.1)).text_color(fg_light)
+                                    })
+                                    .tooltip(text_tooltip("Open in default app"))
+                                    .child(Icon::new(IconName::ExternalLink).with_size(Size::XSmall))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(path) = &open_header_abs
+                                            && let Err(err) = open::that(path)
+                                        {
+                                            this.set_flash(
+                                                FlashSeverity::Error,
+                                                err.to_string(),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("lb-close")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .text_color(fg_muted)
+                                    .hover(move |s| {
+                                        s.bg(rgba_f(255, 255, 255, 0.1)).text_color(fg_light)
+                                    })
+                                    .tooltip(text_tooltip("Close (Esc)"))
+                                    .child(Icon::new(IconName::Close).with_size(Size::Small))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_lightbox(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Center stage with prev / next buttons
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(stage_content)
+                    .when(can_prev, |el| {
+                        el.child(
+                            div()
+                                .id("lb-prev")
+                                .absolute()
+                                .left(px(14.0))
+                                .top(px(0.0))
+                                .bottom(px(0.0))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(rgba_f(0, 0, 0, 0.45))
+                                        .border_1()
+                                        .border_color(chrome_border)
+                                        .text_color(fg_light)
+                                        .hover(move |s| s.border_color(p.accent).text_color(p.accent))
+                                        .child(Icon::new(IconName::ChevronLeft).with_size(Size::Small)),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_lightbox(-1, cx);
+                                })),
+                        )
+                    })
+                    .when(can_next, |el| {
+                        el.child(
+                            div()
+                                .id("lb-next")
+                                .absolute()
+                                .right(px(14.0))
+                                .top(px(0.0))
+                                .bottom(px(0.0))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(rgba_f(0, 0, 0, 0.45))
+                                        .border_1()
+                                        .border_color(chrome_border)
+                                        .text_color(fg_light)
+                                        .hover(move |s| s.border_color(p.accent).text_color(p.accent))
+                                        .child(Icon::new(IconName::ChevronRight).with_size(Size::Small)),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_lightbox(1, cx);
+                                })),
+                        )
+                    })
+                    // Floating bottom tag bar
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(14.0))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .max_w(px(640.0))
+                                    .px_3()
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .bg(chrome_bg)
+                                    .border_1()
+                                    .border_color(chrome_border)
+                                    .children(ordered_tags.into_iter().map(|(tid, label, col)| {
+                                        let pill = tag_pill(
+                                            SharedString::from(format!("lb-tag-{tid}")),
+                                            label,
+                                            col,
+                                        )
+                                        .compact(true);
+                                        if let Some(tag_eid) = eid {
+                                            pill.on_remove(cx.listener(move |this, _, _, cx| {
+                                                this.untag_entry(tag_eid, tid, cx);
+                                            }))
+                                        } else {
+                                            pill
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .id("lb-add-tag")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(rgba_f(255, 255, 255, 0.1))
+                                            .text_color(fg_light)
+                                            .hover(move |s| s.text_color(p.accent))
+                                            .tooltip(text_tooltip("Tag (T)"))
+                                            .child(Icon::new(IconName::Plus).with_size(Size::XSmall))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_modal(
+                                                    ModalKind::QuickTag,
+                                                    "",
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
