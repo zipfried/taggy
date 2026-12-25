@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-25
+
+Identity-first reconciliation, content-addressed thumbnail caching, SQLite schema v4, dependency updates, and Nix packaging fixes.
+
+### Changed
+
+- **SQLite schema v4 (one-way migration)**: Replaced the table-level `UNIQUE(rel_path)` constraint on `entries` with a partial unique index `WHERE status = 'present'` so a `present` entry and a `missing` entry can coexist at the same path. Existing v3 workspaces migrate automatically on open and preserve `entry_tags`, but **cannot be opened by `0.2.0` or earlier**.
+- **Content-addressed thumbnails**: Keyed disk thumbnail caches by `BLAKE3` quick hash (`th_<hash>` for images, `vt_<hash>` for videos, with fallback on read error) and validated in-memory thumbnail cache entries against `(size, mtime_ms)`.
+- **Dependencies**: Updated `gpui-kit` to `1.1.0` and refreshed compatible crate dependencies (`notify`, `thiserror`, `uuid`, and transitive crates); updated Nix `fenix` and `rust-analyzer-src` inputs in `flake.lock`.
+
+### Fixed
+
+- **Identity-first reconciliation**: Verified managed entries by OS file ID ownership and content/structure fingerprints (`size` + `quick_hash` + `content_hash` / `DirSignature`) instead of trusting `rel_path` alone. Removed blind path matching before L2/L3 tracking so deleting `2` and renaming `3 → 2` (or swapping two managed files) preserves each file's identity and tags, and prevents `missing` entries from resurrecting onto unrelated files. Atomic in-place saves remain preserved via a fallback only for previously `present` entries whose path is unclaimed.
+- **Present/missing coexistence and media metadata swaps**: Kept `present` and `missing` entries separated in directory browsing, queries, and undo path-conflict checks, and renamed `local_media_meta` via a two-phase temporary sentinel during multi-file moves so swaps do not overwrite each other's metadata. Recomputed fingerprints on `relink_missing`.
+- **Watcher, rescan, and thumbnail invalidation**: Invalidated thumbnail and media caches on filesystem events, reconciles, renames, moves, and deletes; prevented stale in-flight scans from consuming a pending reconcile; and triggered recovery reconciliation when new files appear while `missing` entries exist.
+- **Nix flake packaging**: Added `pkgs.sqlite` to `buildInputs` and disabled rustc's bundled `rust-lld` (`-C linker-features=-lld`) so dynamic libraries receive Nix store `RUNPATH` entries.
+
 ## [0.2.0] - 2026-12-24
 
 Runtime dark/light theme system, integrated titlebar and UI redesign, media lightbox, inline editing, settings popover, and query/batch tagging upgrades.
