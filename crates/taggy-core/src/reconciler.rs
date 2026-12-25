@@ -278,10 +278,96 @@ fn build_os_id_owner_map(managed: &[DbEntry]) -> HashMap<OsFileId, EntryId> {
     map
 }
 
+fn file_matches_entry_fingerprint(abs: &Path, size: u64, db: &DbEntry) -> bool {
+    if db.size != Some(size) {
+        return false;
+    }
+    let Some(ref db_qh) = db.quick_hash else {
+        return false;
+    };
+    let Ok(disk_qh) = compute_quick_hash(abs) else {
+        return false;
+    };
+    if &disk_qh != db_qh {
+        return false;
+    }
+    if let Some(ref db_ch) = db.content_hash {
+        let Ok(disk_ch) = compute_full_hash(abs) else {
+            return false;
+        };
+        if &disk_ch != db_ch {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_another_managed_file(
+    abs: &Path,
+    size: u64,
+    self_id: EntryId,
+    managed: &[DbEntry],
+) -> bool {
+    let candidates: Vec<&DbEntry> = managed
+        .iter()
+        .filter(|other| {
+            other.id != self_id
+                && other.kind == EntryKind::File
+                && other.size == Some(size)
+                && other.quick_hash.is_some()
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let Ok(disk_qh) = compute_quick_hash(abs) else {
+        return false;
+    };
+    let mut disk_ch: Option<Option<String>> = None;
+    for other in candidates {
+        if other.quick_hash.as_deref() != Some(disk_qh.as_str()) {
+            continue;
+        }
+        if let Some(ref other_ch) = other.content_hash {
+            let actual_ch = disk_ch.get_or_insert_with(|| compute_full_hash(abs).ok());
+            if actual_ch.as_deref() != Some(other_ch.as_str()) {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn is_reused_os_id_collision(
+    root: &Path,
+    db: &DbEntry,
+    si: usize,
+    scanned: &[ScannedItem],
+    input: &MissingReconcileInput,
+) -> bool {
+    if input.in_place_fallback_ids.contains(&db.id) && scanned[si].rel_path == db.rel_path {
+        return true;
+    }
+    if db.kind == EntryKind::File {
+        let abs = join_rel_path(root, &scanned[si].rel_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+            let sz = meta.len();
+            if !file_matches_entry_fingerprint(&abs, sz, db)
+                && matches_another_managed_file(&abs, sz, db.id, &input.missing)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn check_entry_on_disk(
     root: &Path,
     config: &WorkspaceConfig,
     db: &DbEntry,
+    managed: &[DbEntry],
     known_os_id_owner: &HashMap<OsFileId, EntryId>,
 ) -> EntryDiskCheck {
     let abs = join_rel_path(root, &db.rel_path);
@@ -315,8 +401,19 @@ fn check_entry_on_disk(
 
     let changed_meta = db.size != size || db.mtime_ms != mtime_ms;
 
-    // Exact OS file ID match confirms this is the same physical file/directory.
-    if db.os_id.is_some() && fid.as_ref() == db.os_id.as_ref() {
+    // Exact OS file ID match confirms this is the same physical file/directory,
+    // guarding against Linux/POSIX inode reuse when metadata changed and the
+    // disk file actually matches another managed entry's content fingerprint.
+    if db.os_id.is_some() && fid.as_ref() == db.os_id.as_ref() && db.status == EntryStatus::Present
+    {
+        if changed_meta
+            && db.kind == EntryKind::File
+            && let Some(sz) = size
+            && !file_matches_entry_fingerprint(&abs, sz, db)
+            && matches_another_managed_file(&abs, sz, db.id, managed)
+        {
+            return EntryDiskCheck::IdentityMismatch;
+        }
         return EntryDiskCheck::ConfirmedIntact {
             size,
             mtime_ms,
@@ -339,32 +436,17 @@ fn check_entry_on_disk(
     // or metadata changed without an OS file ID.
     match db.kind {
         EntryKind::File => {
-            if db.size != size {
-                return EntryDiskCheck::IdentityMismatch;
-            }
-            let Some(ref db_qh) = db.quick_hash else {
-                return EntryDiskCheck::IdentityMismatch;
-            };
-            let Ok(disk_qh) = compute_quick_hash(&abs) else {
-                return EntryDiskCheck::IdentityMismatch;
-            };
-            if &disk_qh != db_qh {
-                return EntryDiskCheck::IdentityMismatch;
-            }
-            if let Some(ref db_ch) = db.content_hash {
-                let Ok(disk_ch) = compute_full_hash(&abs) else {
-                    return EntryDiskCheck::IdentityMismatch;
+            if let Some(sz) = size
+                && file_matches_entry_fingerprint(&abs, sz, db)
+            {
+                return EntryDiskCheck::ConfirmedIntact {
+                    size,
+                    mtime_ms,
+                    os_id: fid,
+                    changed_meta,
                 };
-                if &disk_ch != db_ch {
-                    return EntryDiskCheck::IdentityMismatch;
-                }
             }
-            EntryDiskCheck::ConfirmedIntact {
-                size,
-                mtime_ms,
-                os_id: fid,
-                changed_meta,
-            }
+            EntryDiskCheck::IdentityMismatch
         }
         EntryKind::Dir => {
             if let Some(ref sig_json) = db.dir_sig
@@ -417,32 +499,37 @@ impl Workspace {
         let now_ms = current_wall_ms();
         let mut patch = DomainPatch::default();
 
-        for db in managed {
-            let (size, mtime_ms, fid, changed) =
-                match check_entry_on_disk(&self.root, &self.config, &db, &known_os_id_owner) {
-                    EntryDiskCheck::Absent => {
-                        if db.status == EntryStatus::Missing {
-                            report.known_missing_ids.push(db.id);
-                        } else {
-                            report.newly_missing_ids.push(db.id);
-                        }
-                        continue;
+        for db in &managed {
+            let (size, mtime_ms, fid, changed) = match check_entry_on_disk(
+                &self.root,
+                &self.config,
+                db,
+                &managed,
+                &known_os_id_owner,
+            ) {
+                EntryDiskCheck::Absent => {
+                    if db.status == EntryStatus::Missing {
+                        report.known_missing_ids.push(db.id);
+                    } else {
+                        report.newly_missing_ids.push(db.id);
                     }
-                    EntryDiskCheck::IdentityMismatch => {
-                        if db.status == EntryStatus::Missing {
-                            report.known_missing_ids.push(db.id);
-                        } else {
-                            report.identity_mismatch_ids.push(db.id);
-                        }
-                        continue;
+                    continue;
+                }
+                EntryDiskCheck::IdentityMismatch => {
+                    if db.status == EntryStatus::Missing {
+                        report.known_missing_ids.push(db.id);
+                    } else {
+                        report.identity_mismatch_ids.push(db.id);
                     }
-                    EntryDiskCheck::ConfirmedIntact {
-                        size,
-                        mtime_ms,
-                        os_id,
-                        changed_meta,
-                    } => (size, mtime_ms, os_id, changed_meta),
-                };
+                    continue;
+                }
+                EntryDiskCheck::ConfirmedIntact {
+                    size,
+                    mtime_ms,
+                    os_id,
+                    changed_meta,
+                } => (size, mtime_ms, os_id, changed_meta),
+            };
 
             let abs = join_rel_path(&self.root, &db.rel_path);
 
@@ -592,26 +679,26 @@ impl Workspace {
         let mut missing: Vec<DbEntry> = Vec::new();
         let mut in_place_fallback_ids: HashSet<EntryId> = HashSet::new();
 
-        for m in managed {
-            match check_entry_on_disk(&self.root, &self.config, &m, &known_os_id_owner) {
+        for m in &managed {
+            match check_entry_on_disk(&self.root, &self.config, m, &managed, &known_os_id_owner) {
                 EntryDiskCheck::ConfirmedIntact { .. } => {
                     if m.status == EntryStatus::Present {
-                        present_paths.insert(m.rel_path);
+                        present_paths.insert(m.rel_path.clone());
                     } else if include_known_missing {
-                        missing.push(m);
+                        missing.push(m.clone());
                     }
                 }
                 EntryDiskCheck::IdentityMismatch => {
                     if m.status == EntryStatus::Present {
                         in_place_fallback_ids.insert(m.id);
-                        missing.push(m);
+                        missing.push(m.clone());
                     } else if include_known_missing {
-                        missing.push(m);
+                        missing.push(m.clone());
                     }
                 }
                 EntryDiskCheck::Absent => {
                     if include_known_missing || m.status == EntryStatus::Present {
-                        missing.push(m);
+                        missing.push(m.clone());
                     }
                 }
             }
@@ -1002,6 +1089,7 @@ pub fn plan_reconcile_missing(
                     let abs = join_rel_path(root, &scanned[si].rel_path);
                     if let Ok(actual) = OsFileId::from_path(&abs)
                         && &actual == oid
+                        && !is_reused_os_id_collision(root, db, si, scanned, input)
                     {
                         matched_scan.insert(si);
                         matched_db.insert(db.id);
@@ -1012,7 +1100,10 @@ pub fn plan_reconcile_missing(
             }
         } else if let Some(cands) = by_full_os_id.get(oid) {
             for &si in cands {
-                if matched_scan.contains(&si) || scanned[si].kind != db.kind {
+                if matched_scan.contains(&si)
+                    || scanned[si].kind != db.kind
+                    || is_reused_os_id_collision(root, db, si, scanned, input)
+                {
                     continue;
                 }
                 matched_scan.insert(si);
@@ -1902,5 +1993,43 @@ mod tests {
         assert_eq!(out.items[0].status, EntryStatus::Present);
         assert_eq!(out.items[1].entry_id, Some(e2));
         assert_eq!(out.items[1].status, EntryStatus::Missing);
+    }
+
+    #[test]
+    fn reused_os_file_id_does_not_steal_l3_content_match() {
+        for target_name in ["2.png", "4.png"] {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join("2.png"), b"old-two-content-bytes").unwrap();
+            std::fs::write(dir.path().join("3.png"), b"three-content-newer-payload").unwrap();
+
+            let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+            let t2 = ws.ensure_tag_path("tag2").unwrap();
+            let t3 = ws.ensure_tag_path("tag3").unwrap();
+            let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
+            let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+
+            // Simulate Linux inode reuse: delete 2.png, copy 3.png -> target, delete 3.png,
+            // and assign target's OS file ID to e2.
+            std::fs::remove_file(dir.path().join("2.png")).unwrap();
+            let target_abs = dir.path().join(target_name);
+            std::fs::copy(dir.path().join("3.png"), &target_abs).unwrap();
+            std::fs::remove_file(dir.path().join("3.png")).unwrap();
+
+            let reused_fid = OsFileId::from_path(&target_abs).unwrap();
+            set_local_file_id(ws.conn(), e2, &reused_fid, current_wall_ms()).unwrap();
+
+            let rep = ws.reconcile().unwrap();
+            assert_eq!(rep.moved_l2, 0, "target={target_name}");
+            assert_eq!(rep.moved_l3, 1, "target={target_name}");
+            assert_eq!(rep.marked_missing, 1, "target={target_name}");
+
+            assert_eq!(ws.state().entries[&e3].rel_path, target_name);
+            assert_eq!(ws.state().entries[&e3].status, EntryStatus::Present);
+            assert_eq!(ws.entry_explicit_tags(e3), vec![t3]);
+
+            assert_eq!(ws.state().entries[&e2].rel_path, "2.png");
+            assert_eq!(ws.state().entries[&e2].status, EntryStatus::Missing);
+            assert_eq!(ws.entry_explicit_tags(e2), vec![t2]);
+        }
     }
 }
