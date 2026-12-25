@@ -139,13 +139,11 @@ fn init_connection(conn: &Connection) -> Result<()> {
 /// 0.1.0 is the first authoritative SQLite release (`DB_VERSION = 3`), so no in-place
 /// upgrades are defined yet; unknown older versions fail safely instead of dropping data.
 fn upgrade_schema(_conn: &Connection, from_version: i32) -> Result<()> {
-    match from_version {
-        // Future migrations go here (e.g. `3 => migrate_v3_to_v4(conn)?`).
-        _ => Err(TaggyError::UnsupportedDatabaseVersion {
-            db_version: from_version,
-            app_version: DB_VERSION,
-        }),
-    }
+    // Future migrations go here (e.g. `match from_version { 3 => migrate_v3_to_v4(conn)?, ... }`).
+    Err(TaggyError::UnsupportedDatabaseVersion {
+        db_version: from_version,
+        app_version: DB_VERSION,
+    })
 }
 
 // -------------------------------------------------------------------------
