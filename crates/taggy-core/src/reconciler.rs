@@ -7,8 +7,8 @@ use rayon::prelude::*;
 
 use crate::config::WorkspaceConfig;
 use crate::db::{
-    current_wall_ms, delete_local_file_id, get_local_file_id_row, load_local_file_ids,
-    rename_media_meta, set_local_file_id,
+    current_wall_ms, delete_local_file_id, delete_media_meta, get_local_file_id_row,
+    load_local_file_ids, rename_media_meta, set_local_file_id,
 };
 use crate::domain::{DomainPatch, EntryKind, EntryStatus};
 use crate::error::{Result, TaggyError};
@@ -25,14 +25,25 @@ use crate::workspace::Workspace;
 pub struct VerifyReport {
     /// Managed entries previously `present` that are now absent on disk.
     pub newly_missing_ids: Vec<EntryId>,
-    /// Managed entries already marked `missing` that remain absent on disk.
+    /// Managed entries already marked `missing` that remain absent or unmatched on disk.
     pub known_missing_ids: Vec<EntryId>,
+    /// Managed entries previously `present` whose path still exists on disk but whose
+    /// OS file ID or content/structure fingerprint no longer matches.
+    pub identity_mismatch_ids: Vec<EntryId>,
     /// Managed entries whose quick/full hash or directory signature needs background refresh.
     pub stale_hashes: Vec<(EntryId, EntryKind, String)>,
     pub restored_present: usize,
     pub case_updated: usize,
     /// Managed entries whose `size` or `mtime_ms` changed and was persisted to SQLite.
     pub metadata_updated: usize,
+}
+
+impl VerifyReport {
+    pub fn needs_reconcile(&self, include_known: bool) -> bool {
+        !self.newly_missing_ids.is_empty()
+            || !self.identity_mismatch_ids.is_empty()
+            || (include_known && !self.known_missing_ids.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +110,10 @@ pub fn compute_entry_fingerprints(
 pub struct MissingReconcileInput {
     missing: Vec<DbEntry>,
     present_paths: HashSet<String>,
+    /// Entry IDs that had an identity mismatch at their own path while previously `present`.
+    /// Only these entries may fall back to an in-place update after L2/L3 matching if their
+    /// original path remains unmatched on disk (preserving atomic-save tag continuity).
+    in_place_fallback_ids: HashSet<EntryId>,
     config: WorkspaceConfig,
 }
 
@@ -119,16 +134,28 @@ struct PlannedMove {
     is_l3: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PlannedInPlaceUpdate {
+    entry_id: EntryId,
+    kind: EntryKind,
+    rel_path: String,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    os_id: Option<OsFileId>,
+}
+
 /// Precomputed L2/L3 reconciliation plan safe to produce off the UI thread.
 #[derive(Debug, Clone, Default)]
 pub struct ReconcilePlan {
     moves: Vec<PlannedMove>,
+    in_place_updates: Vec<PlannedInPlaceUpdate>,
     unmatched_missing_ids: Vec<(EntryId, EntryStatus)>,
 }
 
 impl ReconcilePlan {
     pub fn is_empty(&self) -> bool {
         self.moves.is_empty()
+            && self.in_place_updates.is_empty()
             && self
                 .unmatched_missing_ids
                 .iter()
@@ -142,6 +169,9 @@ pub struct ReconcileReport {
     pub moved_l3: usize,
     pub marked_missing: usize,
     pub refreshed_hashes: usize,
+    pub stale_hashes: Vec<(EntryId, EntryKind, String)>,
+    pub moved_paths: Vec<(String, String)>,
+    pub in_place_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,10 +250,160 @@ fn path_affinity_score(old_rel: &str, new_rel: &str) -> (u8, u8, usize) {
     (same_parent, same_name, common_prefix)
 }
 
+enum EntryDiskCheck {
+    Absent,
+    ConfirmedIntact {
+        size: Option<u64>,
+        mtime_ms: Option<i64>,
+        os_id: Option<OsFileId>,
+        changed_meta: bool,
+    },
+    IdentityMismatch,
+}
+
+fn dir_signatures_match(db_sig: &DirSignature, disk_sig: &DirSignature) -> bool {
+    let (sim, inter) = db_sig.similarity(disk_sig);
+    sim >= 0.8
+        && (inter >= 2
+            || (inter == 1 && db_sig.children.len() == 1 && disk_sig.children.len() == 1))
+}
+
+fn build_os_id_owner_map(managed: &[DbEntry]) -> HashMap<OsFileId, EntryId> {
+    let mut map = HashMap::new();
+    for db in managed {
+        if let Some(ref oid) = db.os_id {
+            map.insert(oid.clone(), db.id);
+        }
+    }
+    map
+}
+
+fn check_entry_on_disk(
+    root: &Path,
+    config: &WorkspaceConfig,
+    db: &DbEntry,
+    known_os_id_owner: &HashMap<OsFileId, EntryId>,
+) -> EntryDiskCheck {
+    let abs = join_rel_path(root, &db.rel_path);
+    let meta = std::fs::symlink_metadata(&abs).ok();
+    let matches_kind = meta.as_ref().is_some_and(|m| {
+        !m.file_type().is_symlink()
+            && match db.kind {
+                EntryKind::Dir => m.is_dir(),
+                EntryKind::File => m.is_file(),
+            }
+    });
+    if !matches_kind {
+        return EntryDiskCheck::Absent;
+    }
+
+    let meta = meta.unwrap();
+    let size = if db.kind == EntryKind::File {
+        Some(meta.len())
+    } else {
+        None
+    };
+    let mtime_ms = meta_mtime_ms(&meta);
+    let fid = os_id_from_meta(&abs, &meta);
+
+    if let Some(ref f) = fid
+        && let Some(&owner) = known_os_id_owner.get(f)
+        && owner != db.id
+    {
+        return EntryDiskCheck::IdentityMismatch;
+    }
+
+    let changed_meta = db.size != size || db.mtime_ms != mtime_ms;
+
+    // Exact OS file ID match confirms this is the same physical file/directory.
+    if db.os_id.is_some() && fid.as_ref() == db.os_id.as_ref() {
+        return EntryDiskCheck::ConfirmedIntact {
+            size,
+            mtime_ms,
+            os_id: fid,
+            changed_meta,
+        };
+    }
+
+    // O(1) fast path for already-present entries lacking an OS file ID match when size & mtime match.
+    if db.status == EntryStatus::Present && (db.os_id.is_none() || fid.is_none()) && !changed_meta {
+        return EntryDiskCheck::ConfirmedIntact {
+            size,
+            mtime_ms,
+            os_id: fid,
+            changed_meta: false,
+        };
+    }
+
+    // Verify content/structure fingerprint when OS file ID changed, entry was missing,
+    // or metadata changed without an OS file ID.
+    match db.kind {
+        EntryKind::File => {
+            if db.size != size {
+                return EntryDiskCheck::IdentityMismatch;
+            }
+            let Some(ref db_qh) = db.quick_hash else {
+                return EntryDiskCheck::IdentityMismatch;
+            };
+            let Ok(disk_qh) = compute_quick_hash(&abs) else {
+                return EntryDiskCheck::IdentityMismatch;
+            };
+            if &disk_qh != db_qh {
+                return EntryDiskCheck::IdentityMismatch;
+            }
+            if let Some(ref db_ch) = db.content_hash {
+                let Ok(disk_ch) = compute_full_hash(&abs) else {
+                    return EntryDiskCheck::IdentityMismatch;
+                };
+                if &disk_ch != db_ch {
+                    return EntryDiskCheck::IdentityMismatch;
+                }
+            }
+            EntryDiskCheck::ConfirmedIntact {
+                size,
+                mtime_ms,
+                os_id: fid,
+                changed_meta,
+            }
+        }
+        EntryKind::Dir => {
+            if let Some(ref sig_json) = db.dir_sig
+                && let Ok(db_sig) = DirSignature::from_json(sig_json)
+                && !db_sig.children.is_empty()
+            {
+                let Ok(disk_sig) = DirSignature::from_dir(&abs, config) else {
+                    return EntryDiskCheck::IdentityMismatch;
+                };
+                if dir_signatures_match(&db_sig, &disk_sig) {
+                    return EntryDiskCheck::ConfirmedIntact {
+                        size,
+                        mtime_ms,
+                        os_id: fid,
+                        changed_meta,
+                    };
+                }
+                return EntryDiskCheck::IdentityMismatch;
+            }
+            if db.status == EntryStatus::Missing {
+                return EntryDiskCheck::IdentityMismatch;
+            }
+            if db.os_id.is_some() && fid.is_some() && db.os_id.as_ref() != fid.as_ref() {
+                return EntryDiskCheck::IdentityMismatch;
+            }
+            EntryDiskCheck::ConfirmedIntact {
+                size,
+                mtime_ms,
+                os_id: fid,
+                changed_meta,
+            }
+        }
+    }
+}
+
 impl Workspace {
-    /// Stage 1 (O(managed), zero full-disk scan, zero file hashing):
-    /// `symlink_metadata` only managed entries at their recorded paths and persist
-    /// any `size`/`mtime_ms`/case/restored updates to SQLite.
+    /// Stage 1 (O(managed), zero full-disk scan):
+    /// Verify managed entries at their recorded paths by OS file ID and (when needed)
+    /// content/structure fingerprint, persisting intact metadata/case/restored updates.
     /// Does not push to or clear the Undo/Redo stack.
     pub fn verify_managed(&mut self) -> Result<VerifyReport> {
         let mut report = VerifyReport::default();
@@ -233,37 +413,38 @@ impl Workspace {
             return Ok(report);
         }
 
+        let known_os_id_owner = build_os_id_owner_map(&managed);
         let now_ms = current_wall_ms();
         let mut patch = DomainPatch::default();
 
         for db in managed {
-            let abs = join_rel_path(&self.root, &db.rel_path);
-            let meta = std::fs::symlink_metadata(&abs).ok();
-            let matches_kind = meta.as_ref().is_some_and(|m| {
-                !m.file_type().is_symlink()
-                    && match db.kind {
-                        EntryKind::Dir => m.is_dir(),
-                        EntryKind::File => m.is_file(),
+            let (size, mtime_ms, fid, changed) =
+                match check_entry_on_disk(&self.root, &self.config, &db, &known_os_id_owner) {
+                    EntryDiskCheck::Absent => {
+                        if db.status == EntryStatus::Missing {
+                            report.known_missing_ids.push(db.id);
+                        } else {
+                            report.newly_missing_ids.push(db.id);
+                        }
+                        continue;
                     }
-            });
+                    EntryDiskCheck::IdentityMismatch => {
+                        if db.status == EntryStatus::Missing {
+                            report.known_missing_ids.push(db.id);
+                        } else {
+                            report.identity_mismatch_ids.push(db.id);
+                        }
+                        continue;
+                    }
+                    EntryDiskCheck::ConfirmedIntact {
+                        size,
+                        mtime_ms,
+                        os_id,
+                        changed_meta,
+                    } => (size, mtime_ms, os_id, changed_meta),
+                };
 
-            if !matches_kind {
-                if db.status == EntryStatus::Missing {
-                    report.known_missing_ids.push(db.id);
-                } else {
-                    report.newly_missing_ids.push(db.id);
-                }
-                continue;
-            }
-
-            let meta = meta.unwrap();
-            let size = if db.kind == EntryKind::File {
-                Some(meta.len())
-            } else {
-                None
-            };
-            let mtime_ms = meta_mtime_ms(&meta);
-            let fid = os_id_from_meta(&abs, &meta);
+            let abs = join_rel_path(&self.root, &db.rel_path);
 
             #[cfg_attr(
                 not(any(target_os = "macos", target_os = "windows")),
@@ -284,13 +465,14 @@ impl Workspace {
                 rel_or_status_changed = true;
                 report.case_updated += 1;
             }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let _ = abs;
 
             if db.status == EntryStatus::Missing {
                 rel_or_status_changed = true;
                 report.restored_present += 1;
             }
 
-            let changed = db.size != size || db.mtime_ms != mtime_ms;
             if changed || rel_or_status_changed {
                 let mut updated = self.state.entries[&db.id].clone();
                 updated.rel_path = effective_rel.clone();
@@ -305,6 +487,9 @@ impl Workspace {
 
             if let Some(ref f) = fid
                 && db.os_id.as_ref() != Some(f)
+                && !known_os_id_owner
+                    .get(f)
+                    .is_some_and(|&owner| owner != db.id)
             {
                 let _ = set_local_file_id(&self.conn, db.id, f, now_ms);
             }
@@ -357,7 +542,7 @@ impl Workspace {
         Ok(updated_count)
     }
 
-    /// Prepare a snapshot of missing managed entries by reusing the missing IDs
+    /// Prepare a snapshot of missing/mismatched managed entries by reusing the IDs
     /// returned by `verify_managed`, avoiding a second full `symlink_metadata` pass.
     pub fn prepare_reconcile_missing_from_verify(
         &self,
@@ -367,13 +552,20 @@ impl Workspace {
         let managed = load_managed_entries(self)?;
         let newly_missing: HashSet<EntryId> = verify.newly_missing_ids.iter().copied().collect();
         let known_missing: HashSet<EntryId> = verify.known_missing_ids.iter().copied().collect();
+        let identity_mismatch: HashSet<EntryId> =
+            verify.identity_mismatch_ids.iter().copied().collect();
         let mut present_paths: HashSet<String> = HashSet::new();
         let mut missing: Vec<DbEntry> = Vec::new();
+        let mut in_place_fallback_ids: HashSet<EntryId> = HashSet::new();
 
         for m in managed {
             let is_newly_missing = newly_missing.contains(&m.id);
             let is_known_missing = known_missing.contains(&m.id);
-            if is_newly_missing || (include_known_missing && is_known_missing) {
+            let is_mismatch = identity_mismatch.contains(&m.id);
+            if is_mismatch {
+                in_place_fallback_ids.insert(m.id);
+                missing.push(m);
+            } else if is_newly_missing || (include_known_missing && is_known_missing) {
                 missing.push(m);
             } else if !is_known_missing && m.status == EntryStatus::Present {
                 present_paths.insert(m.rel_path);
@@ -383,39 +575,52 @@ impl Workspace {
         Ok(MissingReconcileInput {
             missing,
             present_paths,
+            in_place_fallback_ids,
             config: self.config.clone(),
         })
     }
 
-    /// Prepare a snapshot of missing managed entries for off-thread L2/L3 planning.
+    /// Prepare a snapshot of missing/mismatched managed entries for off-thread L2/L3 planning.
     /// Prefer `prepare_reconcile_missing_from_verify` when a fresh `VerifyReport` is available.
     pub fn prepare_reconcile_missing(
         &self,
         include_known_missing: bool,
     ) -> Result<MissingReconcileInput> {
         let managed = load_managed_entries(self)?;
+        let known_os_id_owner = build_os_id_owner_map(&managed);
         let mut present_paths: HashSet<String> = HashSet::new();
         let mut missing: Vec<DbEntry> = Vec::new();
+        let mut in_place_fallback_ids: HashSet<EntryId> = HashSet::new();
 
         for m in managed {
-            let abs = join_rel_path(&self.root, &m.rel_path);
-            let exists_matching = std::fs::symlink_metadata(&abs).ok().is_some_and(|meta| {
-                !meta.file_type().is_symlink()
-                    && match m.kind {
-                        EntryKind::Dir => meta.is_dir(),
-                        EntryKind::File => meta.is_file(),
+            match check_entry_on_disk(&self.root, &self.config, &m, &known_os_id_owner) {
+                EntryDiskCheck::ConfirmedIntact { .. } => {
+                    if m.status == EntryStatus::Present {
+                        present_paths.insert(m.rel_path);
+                    } else if include_known_missing {
+                        missing.push(m);
                     }
-            });
-            if exists_matching && m.status == EntryStatus::Present {
-                present_paths.insert(m.rel_path);
-            } else if include_known_missing || m.status == EntryStatus::Present {
-                missing.push(m);
+                }
+                EntryDiskCheck::IdentityMismatch => {
+                    if m.status == EntryStatus::Present {
+                        in_place_fallback_ids.insert(m.id);
+                        missing.push(m);
+                    } else if include_known_missing {
+                        missing.push(m);
+                    }
+                }
+                EntryDiskCheck::Absent => {
+                    if include_known_missing || m.status == EntryStatus::Present {
+                        missing.push(m);
+                    }
+                }
             }
         }
 
         Ok(MissingReconcileInput {
             missing,
             present_paths,
+            in_place_fallback_ids,
             config: self.config.clone(),
         })
     }
@@ -431,12 +636,45 @@ impl Workspace {
         let mut patch = DomainPatch::default();
         let now_ms = current_wall_ms();
 
+        // Use two-phase temporary sentinel renames when multiple moves occur so swaps
+        // (e.g. `2 <-> 3`) never clobber each other's cached `local_media_meta`.
+        let rename_pairs: Vec<(EntryId, &str, &str)> = plan
+            .moves
+            .iter()
+            .filter(|mv| mv.old_rel_path != mv.new_rel_path)
+            .map(|mv| {
+                (
+                    mv.entry_id,
+                    mv.old_rel_path.as_str(),
+                    mv.new_rel_path.as_str(),
+                )
+            })
+            .collect();
+        if rename_pairs.len() == 1 {
+            let (_, old_rel, new_rel) = rename_pairs[0];
+            let _ = rename_media_meta(&self.conn, old_rel, new_rel);
+        } else if rename_pairs.len() > 1 {
+            let sentinels: Vec<String> = rename_pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (eid, _, _))| format!("__taggy_mv__:{eid}:{i}"))
+                .collect();
+            for ((_, old_rel, _), sentinel) in rename_pairs.iter().zip(&sentinels) {
+                let _ = rename_media_meta(&self.conn, old_rel, sentinel);
+            }
+            for (sentinel, (_, _, new_rel)) in sentinels.iter().zip(&rename_pairs) {
+                let _ = rename_media_meta(&self.conn, sentinel, new_rel);
+            }
+        }
+
         for mv in plan.moves {
             if let Some(ref f) = mv.os_id {
                 let _ = set_local_file_id(&self.conn, mv.entry_id, f, now_ms);
             }
             if mv.old_rel_path != mv.new_rel_path {
-                let _ = rename_media_meta(&self.conn, &mv.old_rel_path, &mv.new_rel_path);
+                report
+                    .moved_paths
+                    .push((mv.old_rel_path, mv.new_rel_path.clone()));
             }
             if let Some(entry_state) = self.state.entries.get(&mv.entry_id) {
                 let mut next = entry_state.clone();
@@ -451,6 +689,24 @@ impl Workspace {
             } else {
                 report.moved_l2 += 1;
             }
+        }
+
+        for upd in plan.in_place_updates {
+            if let Some(ref f) = upd.os_id {
+                let _ = set_local_file_id(&self.conn, upd.entry_id, f, now_ms);
+            }
+            let _ = delete_media_meta(&self.conn, &upd.rel_path);
+            if let Some(entry_state) = self.state.entries.get(&upd.entry_id) {
+                let mut next = entry_state.clone();
+                next.size = upd.size;
+                next.mtime_ms = upd.mtime_ms;
+                next.status = EntryStatus::Present;
+                patch.record_entry(&self.state, upd.entry_id, Some(next));
+            }
+            report.in_place_paths.push(upd.rel_path.clone());
+            report
+                .stale_hashes
+                .push((upd.entry_id, upd.kind, upd.rel_path));
         }
 
         for (eid, status) in plan.unmatched_missing_ids {
@@ -484,16 +740,17 @@ impl Workspace {
     }
 
     /// Synchronous two-stage reconcile: fast-paths when all managed entries are intact,
-    /// falling back to the parallel `rayon` scan only if any managed entry is missing.
+    /// falling back to the parallel `rayon` scan only if any managed entry is missing
+    /// or has an identity mismatch.
     pub fn reconcile(&mut self) -> Result<ReconcileReport> {
         let vr = self.verify_managed()?;
-        let refreshed_hashes = if !vr.stale_hashes.is_empty() {
+        let mut refreshed_hashes = if !vr.stale_hashes.is_empty() {
             let fps = compute_entry_fingerprints(&self.root, &self.config, &vr.stale_hashes);
             self.apply_computed_fingerprints(&fps)?
         } else {
             0
         };
-        if vr.newly_missing_ids.is_empty() && vr.known_missing_ids.is_empty() {
+        if !vr.needs_reconcile(true) {
             return Ok(ReconcileReport {
                 refreshed_hashes,
                 ..Default::default()
@@ -507,6 +764,10 @@ impl Workspace {
             let plan = plan_reconcile_missing(&self.root, &input, &scanned);
             self.apply_reconcile_plan(plan)?
         };
+        if !rep.stale_hashes.is_empty() {
+            let fps = compute_entry_fingerprints(&self.root, &self.config, &rep.stale_hashes);
+            refreshed_hashes += self.apply_computed_fingerprints(&fps)?;
+        }
         rep.refreshed_hashes = refreshed_hashes;
         Ok(rep)
     }
@@ -600,13 +861,38 @@ impl Workspace {
         if let Some(ref fid) = os_id {
             let _ = set_local_file_id(&self.conn, missing_entry_id, fid, current_wall_ms());
         }
+        const SYNC_FULL_HASH_MAX_BYTES: u64 = 1024 * 1024;
+        let (quick_hash, content_hash, dir_sig) = if meta.is_file() {
+            let qh = compute_quick_hash(&abs).ok();
+            let ch = if meta.len() <= self.config.eager_hash_max_bytes
+                && meta.len() <= SYNC_FULL_HASH_MAX_BYTES
+            {
+                compute_full_hash(&abs).ok()
+            } else {
+                None
+            };
+            (qh, ch, None)
+        } else {
+            let ds = DirSignature::from_dir(&abs, &self.config)
+                .ok()
+                .and_then(|s| s.to_json().ok());
+            (None, None, ds)
+        };
         let Some(entry_state) = self.state.entries.get(&missing_entry_id) else {
             return Err(TaggyError::EntryNotFound(missing_entry_id));
         };
         let mut next = entry_state.clone();
+        next.kind = if meta.is_dir() {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
         next.rel_path = target_rel;
         next.size = size;
         next.mtime_ms = mtime_ms;
+        next.quick_hash = quick_hash;
+        next.content_hash = content_hash;
+        next.dir_sig = dir_sig;
         next.status = EntryStatus::Present;
         let mut patch = DomainPatch::default();
         patch.record_entry(&self.state, missing_entry_id, Some(next));
@@ -699,16 +985,9 @@ pub fn plan_reconcile_missing(
     let mut l2_moves: Vec<(DbEntry, usize)> = Vec::new();
 
     // Pass 2: L2 OS File ID match (O(1) lookup).
+    // Never blindly match by rel_path alone, otherwise a renamed/replaced file at the
+    // same path steals the missing/mismatched entry's identity and tags.
     for db in &input.missing {
-        if let Some(&si) = by_path.get(db.rel_path.as_str())
-            && !matched_scan.contains(&si)
-            && scanned[si].kind == db.kind
-        {
-            matched_scan.insert(si);
-            matched_db.insert(db.id);
-            l2_moves.push((db.clone(), si));
-            continue;
-        }
         let Some(ref oid) = db.os_id else { continue };
         let target_ino = oid
             .file_id
@@ -775,6 +1054,45 @@ pub fn plan_reconcile_missing(
         remaining_missing.retain(|m| !l3_ids.contains(&m.id));
     }
 
+    // Pass 4: in-place atomic-save fallback ONLY for previously-present entries that
+    // suffered an identity mismatch at their own path AND whose original path was not
+    // claimed by any other entry in Pass 2/3.
+    let mut in_place_updates: Vec<PlannedInPlaceUpdate> = Vec::new();
+    if !remaining_missing.is_empty() && !input.in_place_fallback_ids.is_empty() {
+        let mut fallback_matched: HashSet<EntryId> = HashSet::new();
+        for db in &remaining_missing {
+            if !input.in_place_fallback_ids.contains(&db.id) {
+                continue;
+            }
+            if let Some(&si) = by_path.get(db.rel_path.as_str())
+                && !matched_scan.contains(&si)
+                && scanned[si].kind == db.kind
+            {
+                matched_scan.insert(si);
+                fallback_matched.insert(db.id);
+                let item = &scanned[si];
+                let abs = join_rel_path(root, &item.rel_path);
+                let meta = std::fs::symlink_metadata(&abs).ok();
+                let size = if item.kind == EntryKind::File {
+                    meta.as_ref().map(|m| m.len())
+                } else {
+                    None
+                };
+                let mtime_ms = meta.as_ref().and_then(meta_mtime_ms);
+                let os_id = meta.as_ref().and_then(|m| os_id_from_meta(&abs, m));
+                in_place_updates.push(PlannedInPlaceUpdate {
+                    entry_id: db.id,
+                    kind: db.kind,
+                    rel_path: item.rel_path.clone(),
+                    size,
+                    mtime_ms,
+                    os_id,
+                });
+            }
+        }
+        remaining_missing.retain(|m| !fallback_matched.contains(&m.id));
+    }
+
     let mut moves = Vec::with_capacity(l2_moves.len() + l3_moves.len());
     for (db, si, is_l3) in l2_moves
         .into_iter()
@@ -809,6 +1127,7 @@ pub fn plan_reconcile_missing(
 
     ReconcilePlan {
         moves,
+        in_place_updates,
         unmatched_missing_ids,
     }
 }
@@ -1291,5 +1610,297 @@ mod tests {
             .unwrap();
         assert_eq!(input_incl.missing.len(), 1);
         assert_eq!(input_incl.missing[0].id, e_gone);
+    }
+
+    #[test]
+    fn delete_2_and_rename_3_to_2_tracks_3_by_identity_when_both_managed() {
+        // Variant A: L2 rename
+        {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join("1.png"), b"content-one-111").unwrap();
+            std::fs::write(dir.path().join("2.png"), b"content-two-22222").unwrap();
+            std::fs::write(dir.path().join("3.png"), b"content-three-3333333").unwrap();
+
+            let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+            let t1 = ws.ensure_tag_path("tag1").unwrap();
+            let t2 = ws.ensure_tag_path("tag2").unwrap();
+            let t3 = ws.ensure_tag_path("tag3").unwrap();
+            let e1 = ws.tag_path("1.png", EntryKind::File, t1).unwrap();
+            let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
+            let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+
+            std::fs::remove_file(dir.path().join("2.png")).unwrap();
+            std::fs::rename(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
+
+            let rep = ws.reconcile().unwrap();
+            assert_eq!(rep.moved_l2, 1);
+            assert_eq!(rep.marked_missing, 1);
+
+            assert_eq!(ws.state().entries[&e1].rel_path, "1.png");
+            assert_eq!(ws.state().entries[&e1].status, EntryStatus::Present);
+            assert_eq!(ws.entry_explicit_tags(e1), vec![t1]);
+
+            assert_eq!(ws.state().entries[&e3].rel_path, "2.png");
+            assert_eq!(ws.state().entries[&e3].status, EntryStatus::Present);
+            assert_eq!(ws.entry_explicit_tags(e3), vec![t3]);
+
+            assert_eq!(ws.state().entries[&e2].rel_path, "2.png");
+            assert_eq!(ws.state().entries[&e2].status, EntryStatus::Missing);
+            assert_eq!(ws.entry_explicit_tags(e2), vec![t2]);
+        }
+
+        // Variant B: L3 copy + delete
+        {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join("1.png"), b"content-one-111").unwrap();
+            std::fs::write(dir.path().join("2.png"), b"content-two-22222").unwrap();
+            std::fs::write(dir.path().join("3.png"), b"content-three-3333333").unwrap();
+
+            let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+            let t1 = ws.ensure_tag_path("tag1").unwrap();
+            let t2 = ws.ensure_tag_path("tag2").unwrap();
+            let t3 = ws.ensure_tag_path("tag3").unwrap();
+            let _e1 = ws.tag_path("1.png", EntryKind::File, t1).unwrap();
+            let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
+            let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+
+            std::fs::remove_file(dir.path().join("2.png")).unwrap();
+            std::fs::copy(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
+            std::fs::remove_file(dir.path().join("3.png")).unwrap();
+
+            let rep = ws.reconcile().unwrap();
+            assert_eq!(rep.moved_l3, 1);
+            assert_eq!(rep.marked_missing, 1);
+
+            assert_eq!(ws.state().entries[&e3].rel_path, "2.png");
+            assert_eq!(ws.state().entries[&e3].status, EntryStatus::Present);
+            assert_eq!(ws.entry_explicit_tags(e3), vec![t3]);
+
+            assert_eq!(ws.state().entries[&e2].rel_path, "2.png");
+            assert_eq!(ws.state().entries[&e2].status, EntryStatus::Missing);
+            assert_eq!(ws.entry_explicit_tags(e2), vec![t2]);
+        }
+    }
+
+    #[test]
+    fn delete_2_and_rename_3_to_2_when_2_was_already_missing() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("2.png"), b"old-two-bytes").unwrap();
+        std::fs::write(dir.path().join("3.png"), b"three-bytes-different").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t2 = ws.ensure_tag_path("old2").unwrap();
+        let t3 = ws.ensure_tag_path("keep3").unwrap();
+        let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
+        let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+
+        // First delete 2 and reconcile so 2 is already marked Missing.
+        std::fs::remove_file(dir.path().join("2.png")).unwrap();
+        let r1 = ws.reconcile().unwrap();
+        assert_eq!(r1.marked_missing, 1);
+        assert_eq!(ws.state().entries[&e2].status, EntryStatus::Missing);
+
+        // Now rename 3 -> 2 and reconcile again.
+        std::fs::rename(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
+        let r2 = ws.reconcile().unwrap();
+        assert_eq!(r2.moved_l2, 1);
+        assert_eq!(r2.marked_missing, 0);
+
+        assert_eq!(ws.state().entries[&e3].rel_path, "2.png");
+        assert_eq!(ws.state().entries[&e3].status, EntryStatus::Present);
+        assert_eq!(ws.entry_explicit_tags(e3), vec![t3]);
+
+        assert_eq!(ws.state().entries[&e2].rel_path, "2.png");
+        assert_eq!(ws.state().entries[&e2].status, EntryStatus::Missing);
+        assert_eq!(ws.entry_explicit_tags(e2), vec![t2]);
+    }
+
+    #[test]
+    fn delete_2_and_rename_3_to_2_when_2_untagged_and_3_tagged() {
+        // Rename (L2)
+        {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join("1.png"), b"one").unwrap();
+            std::fs::write(dir.path().join("2.png"), b"two-untagged").unwrap();
+            std::fs::write(dir.path().join("3.png"), b"three-tagged-payload").unwrap();
+
+            let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+            let t = ws.ensure_tag_path("fav").unwrap();
+            let e1 = ws.tag_path("1.png", EntryKind::File, t).unwrap();
+            let e3 = ws.tag_path("3.png", EntryKind::File, t).unwrap();
+
+            std::fs::remove_file(dir.path().join("2.png")).unwrap();
+            std::fs::rename(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
+
+            let rep = ws.reconcile().unwrap();
+            assert_eq!(rep.moved_l2, 1);
+            assert_eq!(rep.marked_missing, 0);
+            assert_eq!(ws.missing_count(), 0);
+            assert_eq!(ws.state().entries[&e1].rel_path, "1.png");
+            assert_eq!(ws.state().entries[&e3].rel_path, "2.png");
+            assert_eq!(ws.entry_explicit_tags(e3), vec![t]);
+        }
+
+        // Copy + delete (L3)
+        {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join("1.png"), b"one").unwrap();
+            std::fs::write(dir.path().join("2.png"), b"two-untagged").unwrap();
+            std::fs::write(dir.path().join("3.png"), b"three-tagged-payload").unwrap();
+
+            let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+            let t = ws.ensure_tag_path("fav").unwrap();
+            let _e1 = ws.tag_path("1.png", EntryKind::File, t).unwrap();
+            let e3 = ws.tag_path("3.png", EntryKind::File, t).unwrap();
+
+            std::fs::remove_file(dir.path().join("2.png")).unwrap();
+            std::fs::copy(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
+            std::fs::remove_file(dir.path().join("3.png")).unwrap();
+
+            let rep = ws.reconcile().unwrap();
+            assert_eq!(rep.moved_l3, 1);
+            assert_eq!(rep.marked_missing, 0);
+            assert_eq!(ws.missing_count(), 0);
+            assert_eq!(ws.state().entries[&e3].rel_path, "2.png");
+            assert_eq!(ws.entry_explicit_tags(e3), vec![t]);
+        }
+    }
+
+    #[test]
+    fn swap_two_managed_files_preserves_each_files_tags() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("2.png"), b"payload-two-222").unwrap();
+        std::fs::write(dir.path().join("3.png"), b"payload-three-333333").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t2 = ws.ensure_tag_path("two").unwrap();
+        let t3 = ws.ensure_tag_path("three").unwrap();
+        let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
+        let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+
+        ws.upsert_media_meta(&[
+            (
+                "2.png".into(),
+                crate::db::MediaMeta {
+                    size: 15,
+                    mtime_ms: 100,
+                    width: Some(200),
+                    height: Some(100),
+                    duration_ms: None,
+                },
+            ),
+            (
+                "3.png".into(),
+                crate::db::MediaMeta {
+                    size: 20,
+                    mtime_ms: 200,
+                    width: Some(300),
+                    height: Some(400),
+                    duration_ms: None,
+                },
+            ),
+        ])
+        .unwrap();
+
+        std::fs::rename(dir.path().join("2.png"), dir.path().join("tmp.png")).unwrap();
+        std::fs::rename(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
+        std::fs::rename(dir.path().join("tmp.png"), dir.path().join("3.png")).unwrap();
+
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 2);
+        assert_eq!(rep.marked_missing, 0);
+        assert_eq!(ws.missing_count(), 0);
+
+        assert_eq!(ws.state().entries[&e2].rel_path, "3.png");
+        assert_eq!(ws.entry_explicit_tags(e2), vec![t2]);
+        assert_eq!(ws.state().entries[&e3].rel_path, "2.png");
+        assert_eq!(ws.entry_explicit_tags(e3), vec![t3]);
+
+        assert_eq!(
+            ws.get_media_meta("3.png").unwrap().unwrap().width,
+            Some(200)
+        );
+        assert_eq!(
+            ws.get_media_meta("2.png").unwrap().unwrap().width,
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn missing_entry_does_not_resurrect_onto_unrelated_file_at_same_path() {
+        let dir = tempdir().unwrap();
+        let original = b"original-content-alpha";
+        std::fs::write(dir.path().join("2.png"), original).unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t = ws.ensure_tag_path("orig").unwrap();
+        let e = ws.tag_path("2.png", EntryKind::File, t).unwrap();
+
+        std::fs::remove_file(dir.path().join("2.png")).unwrap();
+        ws.reconcile().unwrap();
+        assert_eq!(ws.state().entries[&e].status, EntryStatus::Missing);
+
+        // Place a completely different file at 2.png.
+        std::fs::write(dir.path().join("2.png"), b"unrelated-content-beta-xyz").unwrap();
+        let vr = ws.verify_managed().unwrap();
+        assert_eq!(vr.restored_present, 0);
+        assert_eq!(vr.known_missing_ids, vec![e]);
+
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 0);
+        assert_eq!(rep.moved_l3, 0);
+        assert_eq!(ws.state().entries[&e].status, EntryStatus::Missing);
+
+        // Now restore the exact original content at 2.png; entry should restore cleanly.
+        std::fs::write(dir.path().join("2.png"), original).unwrap();
+        let vr2 = ws.verify_managed().unwrap();
+        assert_eq!(vr2.restored_present, 1);
+        assert_eq!(ws.state().entries[&e].status, EntryStatus::Present);
+        assert_eq!(ws.entry_explicit_tags(e), vec![t]);
+    }
+
+    #[test]
+    fn read_dir_merged_and_query_keep_present_and_missing_separate_at_same_path() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("2.png"), b"old-two-content").unwrap();
+        std::fs::write(dir.path().join("3.png"), b"three-content-newer").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t2 = ws.ensure_tag_path("old2").unwrap();
+        let t3 = ws.ensure_tag_path("tag3").unwrap();
+        let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
+        let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+
+        std::fs::remove_file(dir.path().join("2.png")).unwrap();
+        std::fs::rename(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
+        ws.reconcile().unwrap();
+
+        // read_dir_merged must return both Present (e3) and Missing (e2) at "2.png".
+        let browsed = ws
+            .read_dir_merged(None, crate::query::SortOrder::NameAsc)
+            .unwrap();
+        assert_eq!(browsed.len(), 2);
+        assert_eq!(browsed[0].rel_path, "2.png");
+        assert_eq!(browsed[0].entry_id, Some(e3));
+        assert_eq!(browsed[0].status, EntryStatus::Present);
+        assert_eq!(browsed[0].explicit_tags, vec![t3]);
+        assert_eq!(browsed[1].rel_path, "2.png");
+        assert_eq!(browsed[1].entry_id, Some(e2));
+        assert_eq!(browsed[1].status, EntryStatus::Missing);
+        assert_eq!(browsed[1].explicit_tags, vec![t2]);
+
+        // eval_query_output with a scanned disk list must also emit both Present and Missing.
+        let scanned = vec![ScannedItem {
+            rel_path: "2.png".into(),
+            kind: EntryKind::File,
+            ino: None,
+        }];
+        let q = crate::query::QuerySpec::all().with_term(crate::query::Term::Text("2.png".into()));
+        let out = ws.eval_query_output(&q, &scanned, &HashMap::new(), &HashMap::new());
+        assert_eq!(out.items.len(), 2);
+        assert_eq!(out.items[0].entry_id, Some(e3));
+        assert_eq!(out.items[0].status, EntryStatus::Present);
+        assert_eq!(out.items[1].entry_id, Some(e2));
+        assert_eq!(out.items[1].status, EntryStatus::Missing);
     }
 }
