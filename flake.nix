@@ -46,7 +46,12 @@
             buildInputs = [
               pkgs.fontconfig
               pkgs.freetype
+              pkgs.sqlite
             ] ++ runtimeLibs;
+
+            # Use Nixpkgs' ld-wrapper instead of rustc's bundled rust-lld so
+            # dynamically linked libraries get Nix store RUNPATH entries.
+            RUSTFLAGS = "-C linker-features=-lld";
 
             cargoBuildFlags = [
               "-p"
