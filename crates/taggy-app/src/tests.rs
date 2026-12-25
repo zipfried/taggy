@@ -2365,3 +2365,109 @@ fn hovering_tag_pill_and_expanded_divider_does_not_panic_prepaint(cx: &mut TestA
         });
     }
 }
+
+#[gpui_kit::test]
+fn thumbnail_cache_validates_meta_invalidates_and_tracks_renamed_content(cx: &mut TestAppContext) {
+    use crate::state::CachedThumb;
+
+    // 1. Unit check on PreviewState::get_thumb / invalidate_path / invalidate_all_thumbs.
+    let mut ps = crate::state::PreviewState::default();
+    let p_old = std::path::PathBuf::from("old_thumb.png");
+    ps.thumb_paths.insert(
+        "2.png".into(),
+        CachedThumb {
+            path: p_old.clone(),
+            size: 100,
+            mtime_ms: 1000,
+        },
+    );
+    assert_eq!(ps.get_thumb("2.png", Some(100), Some(1000)), Some(p_old));
+    assert_eq!(ps.get_thumb("2.png", Some(200), Some(1000)), None);
+    assert_eq!(ps.get_thumb("2.png", Some(100), Some(2000)), None);
+
+    ps.invalidate_path("2.png");
+    assert_eq!(ps.get_thumb("2.png", Some(100), Some(1000)), None);
+
+    // 2. End-to-end: delete 2.png, rename 3.png -> 2.png, ensure reconcile_now invalidates stale
+    //    cache and request_thumbnails_for_slice generates/reuses content-addressed thumbnail for 3.
+    let dir = tempdir().unwrap();
+    let img2 = dir.path().join("2.png");
+    let img3 = dir.path().join("3.png");
+    let mut rgb2 = image::RgbImage::new(8, 8);
+    for px in rgb2.pixels_mut() {
+        *px = image::Rgb([255, 0, 0]);
+    }
+    rgb2.save(&img2).unwrap();
+
+    let mut rgb3 = image::RgbImage::new(16, 12);
+    for (x, y, px) in rgb3.enumerate_pixels_mut() {
+        *px = image::Rgb([0, (x * 10) as u8, (y * 15) as u8]);
+    }
+    rgb3.save(&img3).unwrap();
+
+    let qh3 = taggy_core::compute_quick_hash(&img3).unwrap();
+    let expected_thumb3 = taggy_core::workspace_fs::thumbs_dir(&dir.path().canonicalize().unwrap())
+        .join(format!("th_{qh3}.png"));
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        let ws = app.workspace.as_mut().unwrap();
+        let t2 = ws.ensure_tag_path("two").unwrap();
+        let t3 = ws.ensure_tag_path("three").unwrap();
+        ws.tag_path("2.png", taggy_core::EntryKind::File, t2)
+            .unwrap();
+        ws.tag_path("3.png", taggy_core::EntryKind::File, t3)
+            .unwrap();
+        app.refresh_all(cx);
+        app.preview.thumb_paths.insert(
+            "2.png".into(),
+            CachedThumb {
+                path: std::path::PathBuf::from("stale_old_2.png"),
+                size: 1,
+                mtime_ms: 1,
+            },
+        );
+    });
+
+    // Replace 2.png with renamed 3.png.
+    std::fs::remove_file(&img2).unwrap();
+    std::fs::rename(&img3, &img2).unwrap();
+
+    app.update(cx, |app, cx| {
+        app.reconcile_now(cx);
+        assert!(app.preview.thumb_paths.is_empty());
+    });
+    cx.run_until_parked();
+
+    app.update(cx, |app, cx| {
+        let len = app.items.len();
+        assert_eq!(len, 2);
+        app.request_thumbnails_for_slice(0..len, cx);
+    });
+    cx.run_until_parked();
+
+    app.update(cx, |app, _| {
+        let present = app
+            .items
+            .iter()
+            .find(|i| i.rel_path == "2.png" && i.status == taggy_core::EntryStatus::Present)
+            .expect("present 2.png (renamed from 3.png)");
+        let missing = app
+            .items
+            .iter()
+            .find(|i| i.rel_path == "2.png" && i.status == taggy_core::EntryStatus::Missing)
+            .expect("missing 2.png (original 2.png)");
+        let ws = app.workspace.as_ref().unwrap();
+        let t3 = ws.resolve_tag_path("three").unwrap().unwrap();
+        let t2 = ws.resolve_tag_path("two").unwrap().unwrap();
+        assert_eq!(present.explicit_tags, vec![t3]);
+        assert_eq!(missing.explicit_tags, vec![t2]);
+        assert_eq!(
+            app.preview
+                .get_thumb("2.png", present.size, present.mtime_ms),
+            Some(expected_thumb3.clone())
+        );
+        assert!(expected_thumb3.is_file());
+    });
+}

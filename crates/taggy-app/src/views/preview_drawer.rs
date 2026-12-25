@@ -1000,7 +1000,7 @@ fn render_multi_select_inspector(
         .iter()
         .take(4)
         .map(|it| {
-            let thumb = app.preview.thumb_paths.get(&it.rel_path).cloned();
+            let thumb = app.preview.get_thumb(&it.rel_path, it.size, it.mtime_ms);
             let is_dir = it.kind == EntryKind::Dir;
             (thumb, is_dir)
         })

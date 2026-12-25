@@ -46,6 +46,16 @@ impl IndexStore {
         self.media_meta_cache.clear();
     }
 
+    pub fn invalidate_media_caches(&mut self, rel: &str) {
+        let prefix = format!("{rel}/");
+        self.meta_cache
+            .retain(|k, _| k != rel && !k.starts_with(&prefix));
+        self.media_dims_cache
+            .retain(|k, _| k != rel && !k.starts_with(&prefix));
+        self.media_meta_cache
+            .retain(|k, _| k != rel && !k.starts_with(&prefix));
+    }
+
     pub fn set_media_meta_cache(&mut self, cache: MediaMetaCache) {
         self.media_dims_cache = cache
             .iter()

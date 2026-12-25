@@ -1096,8 +1096,11 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                     let name = taggy_core::path::rel_name(&rel)
                                                         .to_string();
                                                     let is_dir = item.kind == EntryKind::Dir;
-                                                    let thumb =
-                                                        this.preview.thumb_paths.get(&rel).cloned();
+                                                    let thumb = this.preview.get_thumb(
+                                                        &rel,
+                                                        item.size,
+                                                        item.mtime_ms,
+                                                    );
                                                     let has_thumb = thumb.is_some();
                                                     let is_pending = !has_thumb
                                                         && this

@@ -14,9 +14,9 @@ use rayon::prelude::*;
 use taggy_core::{
     BrowseItem, DeleteTagMode, DirScope, EntryId, EntryKind, EntryStatus, MediaDimsRow, QuerySpec,
     ScannedItem, SortOrder, TagCounts, TagId, TagRecord, TaggyError, Term, VerifyReport,
-    WatchEvent, Workspace, WorkspaceWatcher, compute_entry_fingerprints, path::join_rel_path,
-    plan_reconcile_missing, scan_workspace_parallel, workspace_fs::is_workspace_root,
-    workspace_fs::thumbs_dir,
+    WatchEvent, Workspace, WorkspaceWatcher, compute_entry_fingerprints, compute_quick_hash,
+    path::join_rel_path, plan_reconcile_missing, scan_workspace_parallel,
+    workspace_fs::is_workspace_root, workspace_fs::thumbs_dir,
 };
 
 use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs};
@@ -87,11 +87,18 @@ impl Default for LightboxState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedThumb {
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime_ms: i64,
+}
+
 pub struct PreviewState {
     pub open: bool,
     pub rel_path: Option<String>,
     pub data: Option<PreviewData>,
-    pub thumb_paths: HashMap<String, PathBuf>,
+    pub thumb_paths: HashMap<String, CachedThumb>,
     pub pending_thumbs: HashSet<String>,
     pub failed_thumbs: HashSet<String>,
     thumb_cancel: Arc<AtomicBool>,
@@ -138,6 +145,48 @@ impl PreviewState {
         self.thumb_cancel = Arc::new(AtomicBool::new(false));
         self.thumb_epoch += 1;
         self.pending_thumbs.clear();
+    }
+
+    pub fn get_thumb(
+        &self,
+        rel: &str,
+        size: Option<u64>,
+        mtime_ms: Option<i64>,
+    ) -> Option<PathBuf> {
+        let cached = self.thumb_paths.get(rel)?;
+        if let (Some(sz), Some(mt)) = (size, mtime_ms)
+            && (cached.size != sz || cached.mtime_ms != mt)
+        {
+            return None;
+        }
+        Some(cached.path.clone())
+    }
+
+    pub fn invalidate_path(&mut self, rel: &str) {
+        let prefix = format!("{rel}/");
+        self.thumb_paths
+            .retain(|k, _| k != rel && !k.starts_with(&prefix));
+        self.pending_thumbs
+            .retain(|k| k != rel && !k.starts_with(&prefix));
+        self.failed_thumbs
+            .retain(|k| k != rel && !k.starts_with(&prefix));
+        if self
+            .rel_path
+            .as_deref()
+            .is_some_and(|p| p == rel || p.starts_with(&prefix))
+        {
+            self.data = None;
+        }
+    }
+
+    pub fn invalidate_all_thumbs(&mut self) {
+        self.thumb_paths.clear();
+        self.pending_thumbs.clear();
+        self.failed_thumbs.clear();
+        self.thumb_cancel.store(true, Ordering::Relaxed);
+        self.thumb_cancel = Arc::new(AtomicBool::new(false));
+        self.thumb_epoch += 1;
+        self.data = None;
     }
 }
 
@@ -782,6 +831,17 @@ impl TaggyApp {
                     match ws.rename_path(&old_rel, &trimmed) {
                         Ok(new_rel) => {
                             self.index.rename(&old_rel, &new_rel);
+                            self.preview.invalidate_path(&old_rel);
+                            self.preview.invalidate_path(&new_rel);
+                            let old_prefix = format!("{old_rel}/");
+                            if self
+                                .preview
+                                .rel_path
+                                .as_deref()
+                                .is_some_and(|p| p == old_rel || p.starts_with(&old_prefix))
+                            {
+                                self.preview.rel_path = None;
+                            }
                             self.reload_active_dir_children();
                             self.refresh_all(cx);
                         }
@@ -1129,7 +1189,7 @@ impl TaggyApp {
         self.index.set_media_meta_cache(media_meta_cache);
         self.recent.push(&root);
         self.uninitialized_dir = None;
-        self.pending_reconcile_missing = !verify.newly_missing_ids.is_empty();
+        self.pending_reconcile_missing = verify.needs_reconcile(false);
         self.reconcile_include_known = false;
         let stale_hashes = verify.stale_hashes.clone();
         self.last_verify = if self.pending_reconcile_missing {
@@ -1378,39 +1438,53 @@ impl TaggyApp {
                         if app.watcher_epoch != epoch {
                             return false;
                         }
-                        let touched_managed = if let Some(ws) = &app.workspace {
+                        let mut has_missing_entries = false;
+                        let mut touched_managed = false;
+                        if let Some(ws) = &app.workspace {
+                            has_missing_entries = ws.missing_count() > 0;
                             let managed = &ws.state().present_path_to_entry;
-                            patches.iter().any(|p| {
+                            touched_managed = patches.iter().any(|p| {
                                 let rel = match p {
                                     crate::state_index::FsPatch::Upsert { rel_path, .. }
                                     | crate::state_index::FsPatch::Remove { rel_path } => rel_path,
                                 };
                                 managed.contains_key(rel)
-                            })
-                        } else {
-                            false
-                        };
+                            });
+                        }
+                        let has_upsert = patches
+                            .iter()
+                            .any(|p| matches!(p, crate::state_index::FsPatch::Upsert { .. }));
+                        for p in &patches {
+                            let rel = match p {
+                                crate::state_index::FsPatch::Upsert { rel_path, .. }
+                                | crate::state_index::FsPatch::Remove { rel_path } => rel_path,
+                            };
+                            app.preview.invalidate_path(rel);
+                        }
                         let invalidated = app.index.apply_fs_patches(patches);
-                        let mut need_verify = touched_managed;
+                        let mut need_verify =
+                            touched_managed || (has_missing_entries && has_upsert);
                         if let Some(ws) = &app.workspace {
                             let managed = &ws.state().present_path_to_entry;
                             for rel in &invalidated {
                                 let _ = ws.delete_media_meta(rel);
+                                app.preview.invalidate_path(rel);
                                 if managed.contains_key(rel) {
                                     need_verify = true;
                                 }
                             }
                         }
+                        let include_known = has_missing_entries && has_upsert;
                         let mut stale_hashes = Vec::new();
                         let mut need_scan = false;
                         if need_verify
                             && let Some(ws) = &mut app.workspace
                             && let Ok(v) = ws.verify_managed()
                         {
-                            need_scan = !v.newly_missing_ids.is_empty();
+                            need_scan = v.needs_reconcile(include_known);
                             stale_hashes = v.stale_hashes.clone();
                             if need_scan {
-                                app.last_verify = Some(v);
+                                app.last_verify = if app.scanning { None } else { Some(v) };
                             }
                         }
                         app.reload_active_dir_children();
@@ -1420,7 +1494,7 @@ impl TaggyApp {
                         }
                         if need_scan {
                             app.pending_reconcile_missing = true;
-                            app.reconcile_include_known = false;
+                            app.reconcile_include_known |= include_known;
                             app.spawn_background_scan(cx);
                         }
                         cx.notify();
@@ -1497,7 +1571,11 @@ impl TaggyApp {
                 app.scanning = false;
                 app.index.replace_scanned(scanned, pos);
 
-                if app.pending_reconcile_missing {
+                if app.rescan_requested {
+                    app.rescan_requested = false;
+                    app.last_verify = None;
+                    app.spawn_background_scan(cx);
+                } else if app.pending_reconcile_missing {
                     let include_known = app.reconcile_include_known;
                     let verify = app.last_verify.take();
                     app.pending_reconcile_missing = false;
@@ -1506,10 +1584,6 @@ impl TaggyApp {
                     app.spawn_background_reconcile(scanned_arc, include_known, verify, cx);
                 } else if !app.is_browse_mode(cx) {
                     app.refresh_items(cx);
-                }
-                if app.rescan_requested {
-                    app.rescan_requested = false;
-                    app.spawn_background_scan(cx);
                 }
                 cx.notify();
             });
@@ -1549,9 +1623,21 @@ impl TaggyApp {
                 if app.reconcile_epoch != epoch {
                     return;
                 }
+                let mut stale_hashes = Vec::new();
                 if let Some(ws) = &mut app.workspace {
                     match ws.apply_reconcile_plan(plan) {
                         Ok(rep) => {
+                            for (old_rel, new_rel) in &rep.moved_paths {
+                                app.preview.invalidate_path(old_rel);
+                                app.preview.invalidate_path(new_rel);
+                                app.index.invalidate_media_caches(old_rel);
+                                app.index.invalidate_media_caches(new_rel);
+                            }
+                            for rel in &rep.in_place_paths {
+                                app.preview.invalidate_path(rel);
+                                app.index.invalidate_media_caches(rel);
+                            }
+                            stale_hashes = rep.stale_hashes;
                             let changes = rep.moved_l2 + rep.moved_l3 + rep.marked_missing;
                             if changes > 0 {
                                 app.set_flash(
@@ -1566,6 +1652,10 @@ impl TaggyApp {
                         }
                     }
                 }
+                if !stale_hashes.is_empty() {
+                    app.spawn_fingerprint_job(stale_hashes, cx);
+                }
+                app.reload_active_dir_children();
                 app.refresh_all(cx);
                 app.sync_watcher_dirs();
                 cx.notify();
@@ -1579,11 +1669,10 @@ impl TaggyApp {
             return;
         };
         let verify = ws.verify_managed().unwrap_or_default();
-        self.pending_reconcile_missing =
-            !verify.newly_missing_ids.is_empty() || !verify.known_missing_ids.is_empty();
+        self.pending_reconcile_missing = verify.needs_reconcile(true);
         self.reconcile_include_known = true;
         let stale_hashes = verify.stale_hashes.clone();
-        self.last_verify = if self.pending_reconcile_missing {
+        self.last_verify = if self.pending_reconcile_missing && !self.scanning {
             Some(verify)
         } else {
             None
@@ -1591,9 +1680,10 @@ impl TaggyApp {
         if !stale_hashes.is_empty() {
             self.spawn_fingerprint_job(stale_hashes, cx);
         }
+        self.index.meta_cache.clear();
         self.reload_active_dir_children();
+        self.preview.invalidate_all_thumbs();
         self.refresh_all(cx);
-        self.preview.failed_thumbs.clear();
         self.sync_watcher_dirs();
         self.spawn_background_scan(cx);
         cx.notify();
@@ -1804,7 +1894,7 @@ impl TaggyApp {
             return;
         }
         let focused_rel = self.focused_item().map(|i| i.rel_path.as_str());
-        if self.preview.rel_path.as_deref() != focused_rel {
+        if self.preview.rel_path.as_deref() != focused_rel || self.preview.data.is_none() {
             self.refresh_preview(cx);
         }
     }
@@ -2647,7 +2737,10 @@ impl TaggyApp {
             }
             let pkind = PreviewKind::classify(&item.rel_path, item.kind == EntryKind::Dir);
             if !matches!(pkind, PreviewKind::Image | PreviewKind::Video)
-                || self.preview.thumb_paths.contains_key(&item.rel_path)
+                || self
+                    .preview
+                    .get_thumb(&item.rel_path, item.size, item.mtime_ms)
+                    .is_some()
                 || self.preview.pending_thumbs.contains(&item.rel_path)
                 || self.preview.failed_thumbs.contains(&item.rel_path)
             {
@@ -2694,15 +2787,23 @@ impl TaggyApp {
                                 Err(_) => (job.size.unwrap_or(0), job.mtime.unwrap_or(0)),
                             },
                         };
-                        let hash = fnv1a_64(&job.rel);
-                        let key = format!("{hash}_{sz}_{mt}");
+                        let key = match compute_quick_hash(&job.abs) {
+                            Ok(qh) => match job.kind {
+                                PreviewKind::Video => format!("vt_{qh}"),
+                                _ => format!("th_{qh}"),
+                            },
+                            Err(_) => {
+                                let hash = fnv1a_64(&job.rel);
+                                format!("{hash}_{sz}_{mt}")
+                            }
+                        };
                         let thumb = match job.kind {
                             PreviewKind::Video => {
                                 ensure_video_thumbnail(&root, &job.abs, &key, 256)
                             }
                             _ => ensure_thumbnail(&root, &job.abs, &key),
                         };
-                        out.push((job.rel, thumb));
+                        out.push((job.rel, sz, mt, thumb));
                     }
                     out
                 })
@@ -2715,10 +2816,17 @@ impl TaggyApp {
                     app.preview.thumb_paths.clear();
                 }
                 let mut changed = false;
-                for (rel, thumb) in results {
+                for (rel, sz, mt, thumb) in results {
                     app.preview.pending_thumbs.remove(&rel);
                     if let Some(p) = thumb {
-                        app.preview.thumb_paths.insert(rel, p);
+                        app.preview.thumb_paths.insert(
+                            rel,
+                            CachedThumb {
+                                path: p,
+                                size: sz,
+                                mtime_ms: mt,
+                            },
+                        );
                         changed = true;
                     } else {
                         app.preview.failed_thumbs.insert(rel);
@@ -2891,6 +2999,8 @@ impl TaggyApp {
         if trashed > 0 || purged > 0 {
             for rel in &removed_paths {
                 self.index.remove(rel);
+                self.index.invalidate_media_caches(rel);
+                self.preview.invalidate_path(rel);
             }
             self.reconcile_now(cx);
             self.refresh_all(cx);
@@ -3310,6 +3420,17 @@ impl TaggyApp {
         if !moved.is_empty() {
             for (old_rel, new_rel) in &moved {
                 self.index.rename(old_rel, new_rel);
+                self.preview.invalidate_path(old_rel);
+                self.preview.invalidate_path(new_rel);
+                let old_prefix = format!("{old_rel}/");
+                if self
+                    .preview
+                    .rel_path
+                    .as_deref()
+                    .is_some_and(|p| p == old_rel || p.starts_with(&old_prefix))
+                {
+                    self.preview.rel_path = None;
+                }
             }
             self.reload_active_dir_children();
             self.refresh_all(cx);
