@@ -297,11 +297,12 @@ impl Workspace {
                 (after, before)
             };
             if let (None, Some(target_e)) = (from, to)
-                && let Some(conflict) = self
-                    .state
-                    .entries
-                    .values()
-                    .find(|e| e.id != eid && e.rel_path == target_e.rel_path)
+                && target_e.status == EntryStatus::Present
+                && let Some(conflict) = self.state.entries.values().find(|e| {
+                    e.id != eid
+                        && e.status == EntryStatus::Present
+                        && e.rel_path == target_e.rel_path
+                })
             {
                 return Err(TaggyError::InvalidPath(format!(
                     "path already managed by another entry: {}",
@@ -1539,25 +1540,28 @@ impl Workspace {
             None => self.root.clone(),
         };
 
-        let mut managed_here: HashMap<String, BrowseItem> = HashMap::new();
+        let mut present_here: HashMap<String, BrowseItem> = HashMap::new();
+        let mut missing_here: Vec<BrowseItem> = Vec::new();
         for e in self.state.entries.values() {
             if rel_parent(&e.rel_path) == norm_dir.as_deref() {
                 let status = self
                     .state
                     .entry_status(e.id)
                     .unwrap_or(EntryStatus::Missing);
-                managed_here.insert(
-                    e.rel_path.clone(),
-                    BrowseItem {
-                        entry_id: Some(e.id),
-                        kind: e.kind,
-                        rel_path: e.rel_path.clone(),
-                        size: e.size,
-                        mtime_ms: e.mtime_ms,
-                        status,
-                        explicit_tags: self.state.active_entry_tags(e.id).to_vec(),
-                    },
-                );
+                let item = BrowseItem {
+                    entry_id: Some(e.id),
+                    kind: e.kind,
+                    rel_path: e.rel_path.clone(),
+                    size: e.size,
+                    mtime_ms: e.mtime_ms,
+                    status,
+                    explicit_tags: self.state.active_entry_tags(e.id).to_vec(),
+                };
+                if status == EntryStatus::Missing {
+                    missing_here.push(item);
+                } else {
+                    present_here.insert(e.rel_path.clone(), item);
+                }
             }
         }
 
@@ -1603,7 +1607,7 @@ impl Workspace {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as i64);
 
-                if let Some(mut bi) = managed_here.remove(&rel_path) {
+                if let Some(mut bi) = present_here.remove(&rel_path) {
                     bi.kind = kind;
                     bi.size = size;
                     bi.mtime_ms = mtime_ms;
@@ -1623,11 +1627,7 @@ impl Workspace {
             }
         }
 
-        for (_, bi) in managed_here {
-            if bi.status == EntryStatus::Missing {
-                items.push(bi);
-            }
-        }
+        items.extend(missing_here);
 
         sort_browse_items(&mut items, sort);
         Ok(items)
@@ -1792,37 +1792,59 @@ impl Workspace {
 pub fn sort_browse_items(items: &mut [BrowseItem], sort: SortOrder) {
     match sort {
         SortOrder::NameAsc => items.sort_by(|a, b| {
-            (a.kind == EntryKind::File, a.rel_path.to_lowercase())
-                .cmp(&(b.kind == EntryKind::File, b.rel_path.to_lowercase()))
+            (
+                a.kind == EntryKind::File,
+                a.rel_path.to_lowercase(),
+                a.status == EntryStatus::Missing,
+                a.entry_id,
+            )
+                .cmp(&(
+                    b.kind == EntryKind::File,
+                    b.rel_path.to_lowercase(),
+                    b.status == EntryStatus::Missing,
+                    b.entry_id,
+                ))
         }),
         SortOrder::NameDesc => items.sort_by(|a, b| {
             (
                 a.kind == EntryKind::File,
                 std::cmp::Reverse(a.rel_path.to_lowercase()),
+                a.status == EntryStatus::Missing,
+                a.entry_id,
             )
                 .cmp(&(
                     b.kind == EntryKind::File,
                     std::cmp::Reverse(b.rel_path.to_lowercase()),
+                    b.status == EntryStatus::Missing,
+                    b.entry_id,
                 ))
         }),
         SortOrder::SizeDesc => items.sort_by(|a, b| {
             (
                 std::cmp::Reverse(a.size.unwrap_or(0)),
                 a.rel_path.to_lowercase(),
+                a.status == EntryStatus::Missing,
+                a.entry_id,
             )
                 .cmp(&(
                     std::cmp::Reverse(b.size.unwrap_or(0)),
                     b.rel_path.to_lowercase(),
+                    b.status == EntryStatus::Missing,
+                    b.entry_id,
                 ))
         }),
         SortOrder::ModifiedDesc => items.sort_by(|a, b| {
             (
                 std::cmp::Reverse(a.mtime_ms.unwrap_or(0)),
                 a.rel_path.to_lowercase(),
+                a.status == EntryStatus::Missing,
+                a.entry_id,
             )
                 .cmp(&(
                     std::cmp::Reverse(b.mtime_ms.unwrap_or(0)),
                     b.rel_path.to_lowercase(),
+                    b.status == EntryStatus::Missing,
+                    b.entry_id,
                 ))
         }),
     }

@@ -6,7 +6,7 @@ use rayon::prelude::*;
 
 use crate::domain::{EntryKind, EntryStatus};
 use crate::error::Result;
-use crate::id::TagId;
+use crate::id::{EntryId, TagId};
 use crate::path::join_rel_path;
 use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::{BrowseItem, MediaDimsCache, Workspace, sort_browse_items};
@@ -804,7 +804,7 @@ impl Workspace {
             return finalize_query_output(out, spec.sort, &spec.warnings);
         }
 
-        let mut seen_paths = HashSet::new();
+        let mut seen_entry_ids: HashSet<EntryId> = HashSet::new();
         if !disk_items.is_empty() {
             for item in disk_items {
                 if !matches_dir_scope(&item.rel_path, scope) {
@@ -839,7 +839,9 @@ impl Workspace {
                     mtime_ms,
                     dims,
                 ) {
-                    seen_paths.insert(item.rel_path.clone());
+                    if let Some(eid) = managed_id {
+                        seen_entry_ids.insert(eid);
+                    }
                     out.push(BrowseItem {
                         entry_id: managed_id,
                         kind: item.kind,
@@ -876,7 +878,9 @@ impl Workspace {
                     bi.mtime_ms,
                     dims,
                 ) {
-                    seen_paths.insert(bi.rel_path.clone());
+                    if let Some(eid) = bi.entry_id {
+                        seen_entry_ids.insert(eid);
+                    }
                     out.push(bi);
                 }
             }
@@ -891,7 +895,7 @@ impl Workspace {
                     .state
                     .entry_status(e.id)
                     .unwrap_or(EntryStatus::Missing);
-                if status != EntryStatus::Missing || seen_paths.contains(&e.rel_path) {
+                if status != EntryStatus::Missing || seen_entry_ids.contains(&e.id) {
                     continue;
                 }
                 let explicit = self.state.active_entry_tags(e.id);

@@ -11,7 +11,7 @@ use crate::id::{EntryId, TagId};
 use crate::os_id::OsFileId;
 use crate::workspace::{MediaDimsCache, MediaDimsRow};
 
-pub const DB_VERSION: i32 = 3;
+pub const DB_VERSION: i32 = 4;
 pub const MAX_RECENT_TAGS: usize = 50;
 
 const SCHEMA_SQL: &str = r#"
@@ -27,7 +27,7 @@ CREATE INDEX IF NOT EXISTS idx_tags_parent ON tags(parent_id);
 
 CREATE TABLE IF NOT EXISTS entries (
     id           TEXT PRIMARY KEY,
-    rel_path     TEXT NOT NULL UNIQUE,
+    rel_path     TEXT NOT NULL,
     kind         TEXT NOT NULL,
     status       TEXT NOT NULL,
     size         INTEGER,
@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS entries (
     content_hash TEXT,
     dir_sig_json TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_entries_rel_path ON entries(rel_path);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_present_rel_path ON entries(rel_path) WHERE status = 'present';
 CREATE INDEX IF NOT EXISTS idx_entries_status ON entries(status);
 CREATE INDEX IF NOT EXISTS idx_entries_quick_hash ON entries(quick_hash);
 CREATE INDEX IF NOT EXISTS idx_entries_content_hash ON entries(content_hash);
@@ -136,14 +138,48 @@ fn init_connection(conn: &Connection) -> Result<()> {
 }
 
 /// Incremental schema upgrade hook for older database versions (`0 < version < DB_VERSION`).
-/// 0.1.0 is the first authoritative SQLite release (`DB_VERSION = 3`), so no in-place
-/// upgrades are defined yet; unknown older versions fail safely instead of dropping data.
-fn upgrade_schema(_conn: &Connection, from_version: i32) -> Result<()> {
-    // Future migrations go here (e.g. `match from_version { 3 => migrate_v3_to_v4(conn)?, ... }`).
-    Err(TaggyError::UnsupportedDatabaseVersion {
-        db_version: from_version,
-        app_version: DB_VERSION,
-    })
+fn upgrade_schema(conn: &Connection, from_version: i32) -> Result<()> {
+    match from_version {
+        3 => migrate_v3_to_v4(conn),
+        _ => Err(TaggyError::UnsupportedDatabaseVersion {
+            db_version: from_version,
+            app_version: DB_VERSION,
+        }),
+    }
+}
+
+/// Migrate schema v3 -> v4: replace table-level `UNIQUE(rel_path)` on `entries`
+/// with a partial unique index `WHERE status = 'present'` so a `Present` entry
+/// and a `Missing` entry can coexist at the same relative path.
+fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let res = (|| -> Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE entries_v4 (
+                id           TEXT PRIMARY KEY,
+                rel_path     TEXT NOT NULL,
+                kind         TEXT NOT NULL,
+                status       TEXT NOT NULL,
+                size         INTEGER,
+                mtime_ms     INTEGER,
+                quick_hash   TEXT,
+                content_hash TEXT,
+                dir_sig_json TEXT
+            );
+            INSERT INTO entries_v4 (id, rel_path, kind, status, size, mtime_ms, quick_hash, content_hash, dir_sig_json)
+            SELECT id, rel_path, kind, status, size, mtime_ms, quick_hash, content_hash, dir_sig_json
+            FROM entries;
+            DROP TABLE entries;
+            ALTER TABLE entries_v4 RENAME TO entries;",
+        )?;
+        tx.execute_batch(SCHEMA_SQL)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {DB_VERSION};"))?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    res
 }
 
 // -------------------------------------------------------------------------
@@ -998,5 +1034,81 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tag_count, 2);
+    }
+
+    #[test]
+    fn upgrades_v3_database_to_v4_preserving_entries_and_tags() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE tags (
+                 id         TEXT PRIMARY KEY,
+                 name       TEXT NOT NULL,
+                 parent_id  TEXT,
+                 color      TEXT,
+                 is_divider INTEGER NOT NULL DEFAULT 0,
+                 sort_order INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE entries (
+                 id           TEXT PRIMARY KEY,
+                 rel_path     TEXT NOT NULL UNIQUE,
+                 kind         TEXT NOT NULL,
+                 status       TEXT NOT NULL,
+                 size         INTEGER,
+                 mtime_ms     INTEGER,
+                 quick_hash   TEXT,
+                 content_hash TEXT,
+                 dir_sig_json TEXT
+             );
+             CREATE TABLE entry_tags (
+                 entry_id TEXT NOT NULL,
+                 tag_id   TEXT NOT NULL,
+                 PRIMARY KEY (entry_id, tag_id),
+                 FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE,
+                 FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+             );
+             INSERT INTO tags (id, name) VALUES ('t1', 'fav');
+             INSERT INTO entries (id, rel_path, kind, status, size, mtime_ms)
+             VALUES ('e1', '2.png', 'file', 'missing', 10, 100);
+             INSERT INTO entry_tags (entry_id, tag_id) VALUES ('e1', 't1');
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+
+        init_connection(&conn).unwrap();
+
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, DB_VERSION);
+        let fk: i32 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+
+        let tag_links: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry_tags WHERE entry_id = 'e1' AND tag_id = 't1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tag_links, 1);
+
+        // A present entry can now coexist with a missing entry at the same rel_path.
+        conn.execute(
+            "INSERT INTO entries (id, rel_path, kind, status, size, mtime_ms)
+             VALUES ('e2', '2.png', 'file', 'present', 20, 200)",
+            [],
+        )
+        .unwrap();
+
+        // Two present entries at the same rel_path must still be rejected.
+        let dup_present = conn.execute(
+            "INSERT INTO entries (id, rel_path, kind, status, size, mtime_ms)
+             VALUES ('e3', '2.png', 'file', 'present', 30, 300)",
+            [],
+        );
+        assert!(dup_present.is_err());
     }
 }
