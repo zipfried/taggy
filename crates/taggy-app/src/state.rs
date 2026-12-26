@@ -106,6 +106,7 @@ pub struct AppRuntimeConfig {
     pub async_browse: bool,
     pub enable_watcher: bool,
     pub auto_open_recent: bool,
+    pub persist_user_config: bool,
     pub sync_probe_threshold: usize,
 }
 
@@ -116,6 +117,7 @@ impl AppRuntimeConfig {
             async_browse: true,
             enable_watcher: true,
             auto_open_recent: true,
+            persist_user_config: true,
             sync_probe_threshold: 0,
         }
     }
@@ -127,6 +129,7 @@ impl AppRuntimeConfig {
             async_browse: false,
             enable_watcher: false,
             auto_open_recent: false,
+            persist_user_config: false,
             sync_probe_threshold: 64,
         }
     }
@@ -518,7 +521,11 @@ impl TaggyApp {
         let color_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
         let ignore_patterns_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(".git, node_modules, …"));
-        let ui_prefs = UiPrefs::load();
+        let ui_prefs = if runtime.persist_user_config {
+            UiPrefs::load()
+        } else {
+            UiPrefs::default()
+        };
 
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -630,7 +637,7 @@ impl TaggyApp {
                     .timer(Duration::from_millis(400))
                     .await;
                 let _ = this.update(cx, |app, _| {
-                    if app.bounds_save_epoch == epoch {
+                    if app.bounds_save_epoch == epoch && app.runtime.persist_user_config {
                         app.ui_prefs.save();
                     }
                 });
@@ -666,6 +673,11 @@ impl TaggyApp {
             ..Default::default()
         };
 
+        let recent = if runtime.persist_user_config {
+            RecentWorkspaces::load()
+        } else {
+            RecentWorkspaces::default()
+        };
         let mut app = Self {
             runtime,
             workspace: None,
@@ -673,7 +685,7 @@ impl TaggyApp {
             opening_workspace: false,
             open_epoch: 0,
             watcher: None,
-            recent: RecentWorkspaces::load(),
+            recent,
             ui_prefs: ui_prefs.clone(),
             bounds_save_epoch: 0,
 
@@ -822,7 +834,9 @@ impl TaggyApp {
         self.ui_prefs.grid_cell_w = self.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
         self.ui_prefs.grid_cover = self.grid_cover;
         self.ui_prefs.theme = self.theme_pref;
-        self.ui_prefs.save();
+        if self.runtime.persist_user_config {
+            self.ui_prefs.save();
+        }
     }
 
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1443,7 +1457,8 @@ impl TaggyApp {
         let root = ws.root().to_path_buf();
         self.opening_workspace = false;
         self.index.set_media_meta_cache(media_meta_cache);
-        self.recent.push(&root);
+        self.recent
+            .push_with_save(&root, self.runtime.persist_user_config);
         self.uninitialized_dir = None;
         self.pending_reconcile_missing = verify.needs_reconcile(false);
         self.reconcile_include_known = false;
@@ -1577,7 +1592,8 @@ impl TaggyApp {
     }
 
     pub fn remove_recent_workspace(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.recent.remove(path);
+        self.recent
+            .remove_with_save(path, self.runtime.persist_user_config);
         cx.notify();
     }
 
@@ -1588,7 +1604,8 @@ impl TaggyApp {
         match Workspace::init_and_open(&dir) {
             Ok(ws) => {
                 let root = ws.root().to_path_buf();
-                self.recent.push(&root);
+                self.recent
+                    .push_with_save(&root, self.runtime.persist_user_config);
                 self.uninitialized_dir = None;
                 self.pending_reconcile_missing = false;
                 self.last_verify = None;

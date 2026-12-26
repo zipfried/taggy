@@ -123,19 +123,31 @@ impl RecentWorkspaces {
         }
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, root: &Path) {
+        self.push_with_save(root, true);
+    }
+
+    pub fn push_with_save(&mut self, root: &Path, persist: bool) {
         let canonical =
             dunce::canonicalize(root).unwrap_or_else(|_| dunce::simplified(root).to_path_buf());
         self.recent.retain(|p| p != &canonical);
         self.recent.insert(0, canonical);
         self.recent.truncate(MAX_RECENT);
-        self.save();
+        if persist {
+            self.save();
+        }
     }
 
+    #[cfg(test)]
     pub fn remove(&mut self, root: &Path) {
+        self.remove_with_save(root, true);
+    }
+
+    pub fn remove_with_save(&mut self, root: &Path, persist: bool) {
         let before = self.recent.len();
         self.recent.retain(|p| p != root);
-        if self.recent.len() != before {
+        if persist && self.recent.len() != before {
             self.save();
         }
     }

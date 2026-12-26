@@ -2566,6 +2566,7 @@ fn thumbnail_pool_bounds_concurrency_and_drops_stale_off_viewport_jobs(cx: &mut 
         app.init_current_dir(cx);
         app.refresh_all(cx);
         assert_eq!(app.items.len(), 10);
+        assert_eq!(app.sort_order, taggy_core::SortOrder::NameAsc);
         // Restrict pool to 2 workers to make queueing deterministic.
         app.preview.max_thumb_workers = 2;
 
@@ -2714,7 +2715,9 @@ fn refresh_preview_uses_ram_media_meta_cache_first_and_debounces_rapid_navigatio
                 dimensions,
                 ..
             }) => {
-                assert_eq!(poster.as_deref(), Some(cached_poster.as_path()));
+                let expected_poster =
+                    thumbs_dir(app.workspace.as_ref().unwrap().root()).join(format!("{key}.jpg"));
+                assert_eq!(poster.as_deref(), Some(expected_poster.as_path()));
                 assert_eq!(*duration_secs, Some(45.0));
                 assert_eq!(*dimensions, Some((1920, 1080)));
             }
@@ -3035,6 +3038,7 @@ fn async_pipeline_open_scan_browse_watch_patch_and_reconcile(cx: &mut TestAppCon
     let runtime = AppRuntimeConfig {
         enable_watcher: false,
         auto_open_recent: false,
+        persist_user_config: false,
         ..AppRuntimeConfig::production()
     };
     let app = setup_with_runtime(cx, None, runtime);
@@ -3100,6 +3104,7 @@ fn async_open_surfaces_workspace_lock_error_and_recovers_after_unlock(cx: &mut T
     let runtime = AppRuntimeConfig {
         enable_watcher: false,
         auto_open_recent: false,
+        persist_user_config: false,
         ..AppRuntimeConfig::production()
     };
     let app = setup_with_runtime(cx, Some(root.clone()), runtime);
@@ -3159,6 +3164,7 @@ fn watcher_rescan_needed_recovers_managed_state_and_throttles_bursts(cx: &mut Te
     let runtime = AppRuntimeConfig {
         enable_watcher: false,
         auto_open_recent: false,
+        persist_user_config: false,
         ..AppRuntimeConfig::production()
     };
     let app = setup_with_runtime(cx, Some(root.clone()), runtime);
@@ -3255,6 +3261,7 @@ fn runtime_config_defaults_and_watcher_start_failure_surfaces_warning(cx: &mut T
     assert!(prod.async_browse);
     assert!(prod.enable_watcher);
     assert!(prod.auto_open_recent);
+    assert!(prod.persist_user_config);
     assert_eq!(prod.sync_probe_threshold, 0);
 
     let test_cfg = AppRuntimeConfig::sync_for_tests();
@@ -3262,6 +3269,7 @@ fn runtime_config_defaults_and_watcher_start_failure_surfaces_warning(cx: &mut T
     assert!(!test_cfg.async_browse);
     assert!(!test_cfg.enable_watcher);
     assert!(!test_cfg.auto_open_recent);
+    assert!(!test_cfg.persist_user_config);
     assert_eq!(test_cfg.sync_probe_threshold, 64);
 
     // Verify watcher startup failure surfaces a clear Warning toast instead of failing silently.
@@ -3276,6 +3284,7 @@ fn runtime_config_defaults_and_watcher_start_failure_surfaces_warning(cx: &mut T
         AppRuntimeConfig {
             enable_watcher: false,
             auto_open_recent: false,
+            persist_user_config: false,
             ..AppRuntimeConfig::production()
         },
     );
