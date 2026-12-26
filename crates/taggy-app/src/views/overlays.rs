@@ -1499,10 +1499,7 @@ pub fn render_context_menu(
                         this.close_context_menu(cx);
                         if let Some(ws) = &this.workspace {
                             let abs = join_rel_path(ws.root(), &rel_reveal);
-                            if let Err(err) = crate::platform::reveal_path_on_disk(&abs) {
-                                this.set_flash(FlashSeverity::Error, err, cx);
-                                cx.notify();
-                            }
+                            this.reveal_path_in_file_manager(abs, cx);
                         }
                     }),
                 ))

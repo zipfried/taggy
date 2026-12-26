@@ -502,10 +502,12 @@ impl VerifyInput {
 enum PlannedVerifyEntry {
     Absent {
         id: EntryId,
+        old_rel: String,
         was_missing: bool,
     },
     IdentityMismatch {
         id: EntryId,
+        old_rel: String,
         was_missing: bool,
     },
     ConfirmedIntact {
@@ -548,12 +550,14 @@ pub fn plan_verify_managed(input: &VerifyInput) -> VerifyPlan {
             EntryDiskCheck::Absent => {
                 entries.push(PlannedVerifyEntry::Absent {
                     id: db.id,
+                    old_rel: db.rel_path.clone(),
                     was_missing: db.status == EntryStatus::Missing,
                 });
             }
             EntryDiskCheck::IdentityMismatch => {
                 entries.push(PlannedVerifyEntry::IdentityMismatch {
                     id: db.id,
+                    old_rel: db.rel_path.clone(),
                     was_missing: db.status == EntryStatus::Missing,
                 });
             }
@@ -647,8 +651,17 @@ impl Workspace {
 
         for item in plan.entries {
             match item {
-                PlannedVerifyEntry::Absent { id, was_missing } => {
-                    if !self.state.entries.contains_key(&id) {
+                PlannedVerifyEntry::Absent {
+                    id,
+                    old_rel,
+                    was_missing,
+                } => {
+                    let Some(current) = self.state.entries.get(&id) else {
+                        continue;
+                    };
+                    if current.rel_path != old_rel
+                        || (current.status == EntryStatus::Missing) != was_missing
+                    {
                         continue;
                     }
                     if was_missing {
@@ -657,8 +670,17 @@ impl Workspace {
                         report.newly_missing_ids.push(id);
                     }
                 }
-                PlannedVerifyEntry::IdentityMismatch { id, was_missing } => {
-                    if !self.state.entries.contains_key(&id) {
+                PlannedVerifyEntry::IdentityMismatch {
+                    id,
+                    old_rel,
+                    was_missing,
+                } => {
+                    let Some(current) = self.state.entries.get(&id) else {
+                        continue;
+                    };
+                    if current.rel_path != old_rel
+                        || (current.status == EntryStatus::Missing) != was_missing
+                    {
                         continue;
                     }
                     if was_missing {
@@ -2599,5 +2621,52 @@ mod tests {
         assert_eq!(rep2.moved_l3, 1);
         assert_eq!(ws.state().entries[&eid].status, EntryStatus::Present);
         assert_eq!(ws.state().entries[&eid].rel_path, "dir_b/original.bin");
+    }
+
+    #[test]
+    fn apply_verify_plan_skips_absent_and_mismatch_for_renamed_entries() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace_fs::init_workspace(root).unwrap();
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(root.join("c.txt"), b"charlie").unwrap();
+
+        let mut ws = Workspace::open(root).unwrap();
+        let tag = ws.ensure_tag_path("docs").unwrap();
+        let eid_a = ws.tag_path("a.txt", EntryKind::File, tag).unwrap();
+        let eid_c = ws.tag_path("c.txt", EntryKind::File, tag).unwrap();
+        // Populate os_id/quick_hash for c.txt so replacing c.txt triggers IdentityMismatch.
+        ws.reconcile().unwrap();
+
+        // Snapshot before in-app renames (simulating prepare_verify_managed before async I/O).
+        let input = ws.prepare_verify_managed().unwrap();
+
+        // Rename a.txt -> b.txt (leaves old path absent).
+        ws.rename_path("a.txt", "b.txt").unwrap();
+        // Rename c.txt -> d.txt and place an unrelated file at c.txt (triggers IdentityMismatch).
+        ws.rename_path("c.txt", "d.txt").unwrap();
+        std::fs::write(root.join("c.txt"), b"completely different replacement file").unwrap();
+
+        // Off-thread plan sees old "a.txt" as Absent and old "c.txt" as IdentityMismatch.
+        let plan = plan_verify_managed(&input);
+        assert!(plan.entries.iter().any(|e| matches!(
+            e,
+            PlannedVerifyEntry::Absent { id, old_rel, was_missing: false }
+                if *id == eid_a && old_rel == "a.txt"
+        )));
+        assert!(plan.entries.iter().any(|e| matches!(
+            e,
+            PlannedVerifyEntry::IdentityMismatch { id, old_rel, was_missing: false }
+                if *id == eid_c && old_rel == "c.txt"
+        )));
+
+        // Committing the stale plan must skip both renamed entries.
+        let report = ws.apply_verify_plan(plan).unwrap();
+        assert!(report.newly_missing_ids.is_empty());
+        assert!(report.identity_mismatch_ids.is_empty());
+        assert_eq!(ws.state().entries[&eid_a].status, EntryStatus::Present);
+        assert_eq!(ws.state().entries[&eid_a].rel_path, "b.txt");
+        assert_eq!(ws.state().entries[&eid_c].status, EntryStatus::Present);
+        assert_eq!(ws.state().entries[&eid_c].rel_path, "d.txt");
     }
 }

@@ -3098,6 +3098,7 @@ impl TaggyApp {
             return;
         };
         let root = ws.root().to_path_buf();
+        let open_epoch = self.open_epoch;
         let abs = join_rel_path(&root, &item.rel_path);
         let is_dir = item.kind == EntryKind::Dir;
         let kind = PreviewKind::classify(&item.rel_path, is_dir);
@@ -3157,7 +3158,9 @@ impl TaggyApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if let Some(meta) = result.probed_meta {
+                if app.open_epoch == open_epoch
+                    && let Some(meta) = result.probed_meta
+                {
                     app.index.upsert_media_meta_entry(rel_check.clone(), meta);
                     if let Some(ws) = &mut app.workspace
                         && let Err(err) = ws.upsert_media_meta(&[(rel_check.clone(), meta)])
@@ -3165,7 +3168,8 @@ impl TaggyApp {
                         crate::logging::warn(format!("upsert_media_meta failed: {err}"));
                     }
                 }
-                if app.preview.preview_epoch == epoch
+                if app.open_epoch == open_epoch
+                    && app.preview.preview_epoch == epoch
                     && app.preview.rel_path.as_deref() == Some(rel_check.as_str())
                 {
                     app.preview.data = Some(result.data);
@@ -3336,27 +3340,27 @@ impl TaggyApp {
                 let _ = this.update(cx, |app, cx| {
                     app.preview.active_thumb_workers =
                         app.preview.active_thumb_workers.saturating_sub(1);
-                    app.preview.in_flight_thumbs.remove(&rel_for_done);
-                    app.preview.pending_thumbs.remove(&rel_for_done);
 
-                    if app.preview.thumb_epoch == epoch
-                        && let Some((sz, mt, thumb, cancelled)) = outcome
-                    {
-                        if let Some(p) = thumb {
-                            app.preview.thumb_paths.insert(
-                                rel_for_done,
-                                CachedThumb {
-                                    path: p,
-                                    size: sz,
-                                    mtime_ms: mt,
-                                },
-                            );
-                            if app.preview.thumb_eviction_counter.record_and_should_evict() {
-                                app.spawn_thumbs_eviction(evict_root, cx);
+                    if app.preview.thumb_epoch == epoch {
+                        app.preview.in_flight_thumbs.remove(&rel_for_done);
+                        app.preview.pending_thumbs.remove(&rel_for_done);
+                        if let Some((sz, mt, thumb, cancelled)) = outcome {
+                            if let Some(p) = thumb {
+                                app.preview.thumb_paths.insert(
+                                    rel_for_done,
+                                    CachedThumb {
+                                        path: p,
+                                        size: sz,
+                                        mtime_ms: mt,
+                                    },
+                                );
+                                if app.preview.thumb_eviction_counter.record_and_should_evict() {
+                                    app.spawn_thumbs_eviction(evict_root, cx);
+                                }
+                                cx.notify();
+                            } else if !cancelled {
+                                app.preview.failed_thumbs.insert(rel_for_done);
                             }
-                            cx.notify();
-                        } else if !cancelled {
-                            app.preview.failed_thumbs.insert(rel_for_done);
                         }
                     }
 
@@ -3682,19 +3686,7 @@ impl TaggyApp {
         cx.notify();
     }
 
-    pub fn reveal_selected_in_file_manager(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.focused_item().cloned() else {
-            return;
-        };
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        if item.status == EntryStatus::Missing {
-            self.set_flash(FlashSeverity::Warn, "cannot reveal missing file", cx);
-            cx.notify();
-            return;
-        }
-        let abs = join_rel_path(ws.root(), &item.rel_path);
+    pub fn reveal_path_in_file_manager(&mut self, abs: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -3709,6 +3701,22 @@ impl TaggyApp {
             }
         })
         .detach();
+    }
+
+    pub fn reveal_selected_in_file_manager(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.focused_item().cloned() else {
+            return;
+        };
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        if item.status == EntryStatus::Missing {
+            self.set_flash(FlashSeverity::Warn, "cannot reveal missing file", cx);
+            cx.notify();
+            return;
+        }
+        let abs = join_rel_path(ws.root(), &item.rel_path);
+        self.reveal_path_in_file_manager(abs, cx);
     }
 
     // -------------------------------------------------------------------------

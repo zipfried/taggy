@@ -168,6 +168,8 @@ impl IndexStore {
         if self.path_index.is_empty() || old_rel == new_rel {
             return;
         }
+        let _ = Arc::make_mut(&mut self.path_index);
+        self.flush_pending_patches();
         let old_prefix = format!("{old_rel}/");
         let items = Arc::make_mut(&mut self.path_index);
         let mut updates: Vec<(usize, String, String)> = Vec::new();
@@ -191,6 +193,8 @@ impl IndexStore {
         if self.path_index.is_empty() {
             return;
         }
+        let _ = Arc::make_mut(&mut self.path_index);
+        self.flush_pending_patches();
         let prefix = format!("{rel}/");
         let mut to_remove: Vec<usize> = self
             .path_index
@@ -648,5 +652,60 @@ mod tests {
         let mut rels: Vec<&str> = store.items().iter().map(|i| i.rel_path.as_str()).collect();
         rels.sort_unstable();
         assert_eq!(rels, vec!["dir", "dir/a.png", "dir/c.png"]);
+    }
+
+    #[test]
+    fn rename_and_remove_flush_pending_patches_before_mutating() {
+        let mut store = IndexStore::default();
+        let (items, pos) = scanned(&[
+            ("old", EntryKind::Dir),
+            ("old/existing.png", EntryKind::File),
+            ("temp", EntryKind::Dir),
+        ]);
+        store.replace_scanned(items, pos);
+
+        // Hold snapshot so incoming watcher patch buffers in pending_patches.
+        let snapshot = store.arc();
+        store.apply_fs_patches(vec![FsPatch::Upsert {
+            rel_path: "old/buffered.png".into(),
+            kind: EntryKind::File,
+            ino: None,
+            meta: None,
+        }]);
+        assert_eq!(store.pending_patch_count(), 1);
+
+        // Rename flushes buffered patch first so `old/buffered.png` becomes `new/buffered.png`.
+        store.rename("old", "new");
+        assert_eq!(store.pending_patch_count(), 0);
+        assert_eq!(store.direct_child_count("old"), 0);
+        assert_eq!(store.direct_child_count("new"), 2);
+        assert_eq!(snapshot.len(), 3);
+        let mut rels: Vec<&str> = store.items().iter().map(|i| i.rel_path.as_str()).collect();
+        rels.sort_unstable();
+        assert_eq!(
+            rels,
+            vec!["new", "new/buffered.png", "new/existing.png", "temp"]
+        );
+        drop(snapshot);
+        assert!(!store.flush_pending_patches());
+
+        // Hold snapshot again, buffer an upsert under `temp/`, then remove `temp`.
+        let snapshot2 = store.arc();
+        store.apply_fs_patches(vec![FsPatch::Upsert {
+            rel_path: "temp/ephemeral.png".into(),
+            kind: EntryKind::File,
+            ino: None,
+            meta: None,
+        }]);
+        assert_eq!(store.pending_patch_count(), 1);
+
+        store.remove("temp");
+        assert_eq!(store.pending_patch_count(), 0);
+        assert_eq!(store.direct_child_count("temp"), 0);
+        let mut rels: Vec<&str> = store.items().iter().map(|i| i.rel_path.as_str()).collect();
+        rels.sort_unstable();
+        assert_eq!(rels, vec!["new", "new/buffered.png", "new/existing.png"]);
+        drop(snapshot2);
+        assert!(!store.flush_pending_patches());
     }
 }

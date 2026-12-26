@@ -101,14 +101,15 @@ pub struct Workspace {
     pub(crate) load_diagnostics: LoadDiagnostics,
     pub(crate) last_data_version: i64,
     // Declared AFTER `conn` so SQLite closes before the advisory lock file is released.
+    #[allow(dead_code)]
     lock_file: File,
 }
 
 impl Drop for Workspace {
     fn drop(&mut self) {
         // Best-effort WAL checkpoint on clean close so synced/git workspaces see a clean main DB.
+        // `lock_file` is declared after `conn` so SQLite closes before the advisory lock releases.
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let _ = self.lock_file.unlock();
     }
 }
 
