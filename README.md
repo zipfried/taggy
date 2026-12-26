@@ -15,7 +15,7 @@
 ---
 
 > [!CAUTION]
-> **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.4.1`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
+> **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.4.2`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
 
 ## Overview
 
@@ -88,6 +88,7 @@ Combine plain text, tags, and structured filters in the search bar (space-separa
 | `date:7d` / `date:2026` | Filter by modification time |
 | `res:>=1920x1080` / `res:4k` | Filter by image resolution |
 | `orientation:landscape` | Filter by image orientation (`portrait`, `landscape`, `square`) |
+| `dur:<30s` / `dur:1m..5m` | Filter by video duration (`ms`, `s`, `m`, `h`, or `mm:ss` / `hh:mm:ss`) |
 | `type:file` / `type:dir` | Filter by entry kind |
 | `untagged` | Show entries with no tags |
 | `status:missing` | Show tracked entries missing from disk |

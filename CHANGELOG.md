@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-26
+
+Video duration filtering, direct ascending/descending sorting, lightbox metadata, interactive grid zoom scrubbing, settings diagnostics/cache controls, OS integration metadata, and codebase modularization. Stays on SQLite schema v5 (fully compatible with `0.4.0`/`0.4.1` workspaces).
+
+### Added
+
+- **`dur:` / `duration:` video duration query filter**: Supports comparators (`<`, `<=`, `>`, `>=`), exact values, and `..` ranges using `ms`/`s`/`m`/`h` (including decimals and compound values like `1m30s`) and colon notation (`mm:ss`, `hh:mm:ss`). Backed by existing `local_media_meta.duration_ms` with background `ffprobe` probing when `ffprobe` is installed (gracefully skips when absent without writing empty rows).
+- **Lightbox header media info**: Displays quiet muted image dimensions (`{w} × {h}`) and video dimensions/duration (`{w} × {h} · mm:ss` or `h:mm:ss`) next to the index counter in the lightbox header.
+- **Interactive statusbar zoom scrubber**: Click or drag the 56px statusbar zoom track to adjust grid thumbnail size smoothly (double-click to reset; tooltip shows current pixel size; persists UI preferences on mouse-up only).
+- **Settings popover diagnostics & thumbnail cache controls**: Added a collapsed-by-default **Media tools** row (async detection of `ffmpeg`, `ffprobe`, `ffmpegthumbnailer`, `magick`, `djxl`, plus `sips`/`qlmanage` on macOS, with summary count and expandable per-tool status), async thumbnail cache usage display with a safety-guarded **Clear** action (strictly scoped to `.taggy/local/thumbs/`), and preservation/display of custom non-preset `eager_hash_mb` values.
+- **OS integration metadata & CI `ffmpeg`**: Added Windows `VERSIONINFO` (synced to `Cargo.toml`) and a merged `taggy.manifest` (`longPathAware`, `PerMonitorV2, PerMonitor`, preserving `gpui`'s `SegmentHeap` and Common-Controls v6, applied via `mt.exe` on release builds), Linux `.desktop` `MimeType=inode/directory;`, macOS `Info.plist` `LSApplicationCategoryType` and `public.folder` `CFBundleDocumentTypes`, and `ffmpeg` in Ubuntu CI for real synthetic video thumbnail/probe/query tests.
+
+### Changed
+
+- **Direct ascending/descending sorting for Name, Size, and Modified**: Extended `SortOrder` to 6 variants (`NameAsc`/`NameDesc`, `SizeAsc`/`SizeDesc`, `ModifiedAsc`/`ModifiedDesc`) with `Option`-aware comparisons keeping directories/missing entries cleanly separated from 0-byte files and negative timestamps. List column headers and the inline Grid statusbar sort strip (`Name`, `Size`, `Date`) now toggle direction directly with `↑`/`↓` on the active column, replacing the cycling `A-Z`/`Z-A`/`Size`/`Date` button.
+- **Query quick-filter chips**: Added `dur:` to the search bar quick-filter chips.
+
+### Refactored
+
+- **Codebase modularization**: Split oversized monoliths in `taggy-core` (`db`, `query`, `reconciler`, `workspace`) and `taggy-app` (`state`, `preview`, `views/{overlays,file_list,sidebar,preview_drawer}`) into cohesive submodules with zero behavior change, centralized inline SVG icon constants into `views/icons.rs`, and moved the global `TAG_DRAG_ACTIVE` static onto `TaggyApp.dragging_tag`.
+
 ## [0.4.1] - 2026-12-26
 
 Cross-platform path handling, L2 inode-reuse reconciliation hardening, and CI test reliability fixes.
