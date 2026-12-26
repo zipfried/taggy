@@ -19,7 +19,6 @@ use crate::theme::{ThemePalette, palette, rgba_f, tag_color_for};
 
 use super::components::{tag_pill, text_tooltip};
 
-const AUTO_AUDITION_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>"#;
 const EXPAND_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>"#;
 
 pub fn render_preview_drawer(
@@ -89,21 +88,9 @@ pub fn render_preview_drawer(
         );
     };
 
-    let auto_audition = app.preview.auto_audition;
     let preview_data = app.preview.data.clone();
     let preview_rel_path = app.preview.rel_path.clone();
     let mono_font = cx.theme().mono_font_family.clone();
-
-    let is_audio_playing = match &preview_data {
-        Some(PreviewData::Audio { path, .. }) => app.preview.audio_player.is_playing(path),
-        _ => false,
-    };
-    let audio_progress = if is_audio_playing {
-        app.preview.audio_player.progress()
-    } else {
-        None
-    };
-    let can_seek = app.preview.audio_player.can_seek();
 
     let tag_paths = app.tag_paths.clone();
     let tag_has_parent: HashMap<_, _> = app
@@ -509,256 +496,6 @@ pub fn render_preview_drawer(
                                                 })),
                                         ),
                                 ),
-                                PreviewData::Audio {
-                                    path,
-                                    duration_secs,
-                                    sample_rate,
-                                    channels,
-                                    peaks,
-                                } => {
-                                    let play_path = path.clone();
-                                    let duration_ms = (duration_secs * 1000.0).max(0.0) as u64;
-                                    let duration_ms_opt = (duration_ms > 0).then_some(duration_ms);
-                                    let bar_count = peaks.len().max(1);
-                                    let seek_enabled = can_seek && duration_ms > 0;
-                                    body.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .p_2()
-                                            .rounded(px(6.0))
-                                            .bg(p.canvas)
-                                            .border_1()
-                                            .border_color(p.border_hairline)
-                                            // 48-bar seekable waveform
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .h(px(56.0))
-                                                    .gap(px(1.5))
-                                                    .children(peaks.into_iter().enumerate().map(
-                                                        |(i, peak)| {
-                                                            let h = (peak * 52.0).max(3.0);
-                                                            let frac = i as f32 / bar_count as f32;
-                                                            let is_played = is_audio_playing
-                                                                && audio_progress
-                                                                    .map(|prog| frac <= prog)
-                                                                    .unwrap_or(true);
-                                                            let seek_path = path.clone();
-                                                            let offset_ms = (((i as f32 + 0.5)
-                                                                / bar_count as f32)
-                                                                * duration_ms as f32)
-                                                                as u64;
-                                                            let bar_group = SharedString::from(
-                                                                format!("wf-grp-{i}"),
-                                                            );
-                                                            let seek_tip = format!(
-                                                                "Seek to {}",
-                                                                format_duration(
-                                                                    offset_ms as f32 / 1000.0
-                                                                )
-                                                            );
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "wf-bar-{i}"
-                                                                )))
-                                                                .group(bar_group.clone())
-                                                                .flex_1()
-                                                                .h_full()
-                                                                .flex()
-                                                                .items_center()
-                                                                .when(seek_enabled, |el| {
-                                                                    el.cursor_pointer()
-                                                                        .tooltip(text_tooltip(
-                                                                            seek_tip,
-                                                                        ))
-                                                                        .on_click(cx.listener(
-                                                                            move |this, _, _, cx| {
-                                                                                this.seek_audio(
-                                                                                    seek_path
-                                                                                        .clone(),
-                                                                                    offset_ms,
-                                                                                    duration_ms_opt,
-                                                                                    cx,
-                                                                                );
-                                                                            },
-                                                                        ))
-                                                                })
-                                                                .child(
-                                                                    div()
-                                                                        .w_full()
-                                                                        .h(px(h))
-                                                                        .rounded(px(1.0))
-                                                                        .bg(if is_played {
-                                                                            p.accent
-                                                                        } else {
-                                                                            p.text_muted
-                                                                                .opacity(0.65)
-                                                                        })
-                                                                        .when(
-                                                                            seek_enabled,
-                                                                            |bar| {
-                                                                                bar.group_hover(
-                                                                                    bar_group,
-                                                                                    move |s| {
-                                                                                        s.bg(
-                                                                                            if is_played {
-                                                                                                p.text_primary
-                                                                                            } else {
-                                                                                                p.accent
-                                                                                            },
-                                                                                        )
-                                                                                    },
-                                                                                )
-                                                                            },
-                                                                        ),
-                                                                )
-                                                        },
-                                                    )),
-                                            )
-                                            // Single-line transport: [▶/⏸] 0:01 / 0:02  44k · 2ch  [icon]
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .id("btn-audio-toggle")
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .flex_shrink_0()
-                                                            .w(px(24.0))
-                                                            .h(px(24.0))
-                                                            .rounded(px(4.0))
-                                                            .cursor_pointer()
-                                                            .bg(if is_audio_playing {
-                                                                p.accent_subtle
-                                                            } else {
-                                                                p.control
-                                                            })
-                                                            .text_color(if is_audio_playing {
-                                                                p.accent
-                                                            } else {
-                                                                p.text_primary
-                                                            })
-                                                            .hover(move |s| s.bg(p.control_hover))
-                                                            .tooltip(text_tooltip(
-                                                                if is_audio_playing {
-                                                                    "Pause"
-                                                                } else {
-                                                                    "Play"
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                Icon::new(if is_audio_playing {
-                                                                    IconName::Pause
-                                                                } else {
-                                                                    IconName::Play
-                                                                })
-                                                                .with_size(Size::XSmall),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if this
-                                                                        .preview
-                                                                        .audio_player
-                                                                        .is_playing(&play_path)
-                                                                    {
-                                                                        this.stop_audio(cx);
-                                                                    } else {
-                                                                        this.play_audio_with_duration(
-                                                                            play_path.clone(),
-                                                                            duration_ms_opt,
-                                                                            cx,
-                                                                        );
-                                                                    }
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .font_family(mono_font.clone())
-                                                            .text_size(px(11.0))
-                                                            .text_color(p.text_muted)
-                                                            .child(
-                                                                if let Some(prog) = audio_progress {
-                                                                    format!(
-                                                                        "{} / {}  {}k · {}ch",
-                                                                        format_duration(
-                                                                            duration_secs * prog
-                                                                        ),
-                                                                        format_duration(
-                                                                            duration_secs
-                                                                        ),
-                                                                        sample_rate / 1000,
-                                                                        channels
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "{}  {}k · {}ch",
-                                                                        format_duration(
-                                                                            duration_secs
-                                                                        ),
-                                                                        sample_rate / 1000,
-                                                                        channels
-                                                                    )
-                                                                },
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("btn-auto-audition")
-                                                            .flex_shrink_0()
-                                                            .w(px(22.0))
-                                                            .h(px(22.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .rounded(px(4.0))
-                                                            .cursor_pointer()
-                                                            .bg(if auto_audition {
-                                                                p.accent_subtle
-                                                            } else {
-                                                                p.control
-                                                            })
-                                                            .text_color(if auto_audition {
-                                                                p.accent
-                                                            } else {
-                                                                p.text_muted
-                                                            })
-                                                            .hover(move |s| {
-                                                                s.bg(p.control_hover)
-                                                                    .text_color(p.text_primary)
-                                                            })
-                                                            .tooltip(text_tooltip(
-                                                                if auto_audition {
-                                                                    "Auto-audition: On"
-                                                                } else {
-                                                                    "Auto-audition: Off"
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                Icon::default()
-                                                                    .data(AUTO_AUDITION_SVG)
-                                                                    .with_size(Size::XSmall),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.toggle_auto_audition(cx);
-                                                                },
-                                                            )),
-                                                    ),
-                                            ),
-                                    )
-                                }
                                 PreviewData::MetaOnly => body,
                             })
                         })
@@ -945,12 +682,14 @@ pub fn render_preview_drawer(
                                                     })
                                                     .tooltip(text_tooltip(dir.clone()))
                                                     .child(dir)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.set_active_dir(
-                                                            Some(dir_click.clone()),
-                                                            cx,
-                                                        );
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.set_active_dir(
+                                                                Some(dir_click.clone()),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                             ),
                                     )
                                 })

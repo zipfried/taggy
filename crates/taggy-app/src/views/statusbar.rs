@@ -395,8 +395,8 @@ pub fn render_toast(app: &TaggyApp, cx: &mut Context<TaggyApp>) -> Option<gpui_k
 }
 
 /// Expanded Settings popover anchored above the bottom-right Settings button.
-/// Manages Theme (System / Dark / Light), Audio auto-audition, and workspace
-/// `.taggy/config.toml` (`ignore_patterns` and `eager_hash_max_bytes`).
+/// Manages Theme (System / Dark / Light) and workspace `.taggy/config.toml`
+/// (`ignore_patterns` and `eager_hash_max_bytes`).
 pub fn render_settings_popover(
     app: &TaggyApp,
     cx: &mut Context<TaggyApp>,
@@ -406,7 +406,6 @@ pub fn render_settings_popover(
     }
     let p = palette(cx);
     let theme_pref = app.theme_pref;
-    let auto_audition = app.preview.auto_audition;
     let has_ws = app.workspace.is_some();
     let hash_mb = app.eager_hash_mb;
 
@@ -518,37 +517,6 @@ pub fn render_settings_popover(
                                         ),
                                     ),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id("settings-auto-audition")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .h(px(26.0))
-                            .px_2()
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .bg(p.control)
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .text_size(px(12.0))
-                            .text_color(p.text_primary)
-                            .hover(move |s| s.bg(p.control_hover))
-                            .child("Auto-play audio")
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(if auto_audition {
-                                        p.accent
-                                    } else {
-                                        p.text_muted
-                                    })
-                                    .child(if auto_audition { "On" } else { "Off" }),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_auto_audition(cx);
-                            })),
                     )
                     .when(has_ws, |el| {
                         el.child(

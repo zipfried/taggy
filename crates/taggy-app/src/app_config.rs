@@ -153,8 +153,6 @@ pub struct UiPrefs {
     pub view_mode: String,
     #[serde(default = "default_sort_order")]
     pub sort_order: String,
-    #[serde(default)]
-    pub auto_audition: bool,
     #[serde(default = "default_grid_cell_w")]
     pub grid_cell_w: f32,
     #[serde(default)]
@@ -177,7 +175,6 @@ impl Default for UiPrefs {
             preview_width: default_preview_width(),
             view_mode: default_view_mode(),
             sort_order: default_sort_order(),
-            auto_audition: false,
             grid_cell_w: default_grid_cell_w(),
             grid_cover: false,
             theme: ThemePreference::default(),
@@ -248,7 +245,6 @@ mod ui_prefs_tests {
             preview_width: 340.0,
             view_mode: "grid".to_string(),
             sort_order: "date".to_string(),
-            auto_audition: true,
             grid_cell_w: 208.0,
             grid_cover: true,
             theme: ThemePreference::Light,
@@ -270,7 +266,6 @@ mod ui_prefs_tests {
         assert_eq!(decoded.preview_width, 296.0);
         assert_eq!(decoded.view_mode, "list");
         assert_eq!(decoded.sort_order, "name");
-        assert!(!decoded.auto_audition);
         assert!(!decoded.grid_cover);
         assert_eq!(decoded.theme, ThemePreference::System);
         assert_eq!(decoded.window_x, None);
@@ -290,7 +285,6 @@ mod ui_prefs_tests {
             window_w: Some(1280.0),
             sidebar_mode: "dirs".to_string(),
             view_mode: "grid".to_string(),
-            auto_audition: true,
             ..UiPrefs::default()
         };
         prefs.save_to(&path);

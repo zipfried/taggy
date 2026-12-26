@@ -27,8 +27,8 @@ use crate::model::{
     shortest_display_tag_path,
 };
 use crate::preview::{
-    AudioPlayer, DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, PreviewData, PreviewKind,
-    ensure_thumbnail, ensure_video_thumbnail, evict_thumbs_cache_if_needed, fnv1a_64,
+    DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, PreviewData, PreviewKind, ensure_thumbnail,
+    ensure_video_thumbnail, evict_thumbs_cache_if_needed, fnv1a_64,
     load_lightbox_image_in_workspace, load_preview_in_workspace, probe_image_dimensions,
 };
 use crate::state_index::{IndexStore, compute_fs_patches};
@@ -103,9 +103,6 @@ pub struct PreviewState {
     pub failed_thumbs: HashSet<String>,
     thumb_cancel: Arc<AtomicBool>,
     thumb_epoch: usize,
-    pub audio_player: AudioPlayer,
-    pub auto_audition: bool,
-    play_epoch: usize,
 }
 
 impl Default for PreviewState {
@@ -119,9 +116,6 @@ impl Default for PreviewState {
             failed_thumbs: HashSet::new(),
             thumb_cancel: Arc::new(AtomicBool::new(false)),
             thumb_epoch: 0,
-            audio_player: AudioPlayer::default(),
-            auto_audition: false,
-            play_epoch: 0,
         }
     }
 }
@@ -136,8 +130,6 @@ impl PreviewState {
         self.thumb_cancel.store(true, Ordering::Relaxed);
         self.thumb_cancel = Arc::new(AtomicBool::new(false));
         self.thumb_epoch += 1;
-        self.play_epoch += 1;
-        self.audio_player.stop();
     }
 
     pub fn cancel_pending_thumbs(&mut self) {
@@ -444,7 +436,6 @@ impl TaggyApp {
         };
         let preview = PreviewState {
             open: ui_prefs.preview_open,
-            auto_audition: ui_prefs.auto_audition,
             ..Default::default()
         };
 
@@ -596,7 +587,6 @@ impl TaggyApp {
             SortOrder::SizeDesc => "size".to_string(),
             SortOrder::ModifiedDesc => "date".to_string(),
         };
-        self.ui_prefs.auto_audition = self.preview.auto_audition;
         self.ui_prefs.grid_cell_w = self.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
         self.ui_prefs.grid_cover = self.grid_cover;
         self.ui_prefs.theme = self.theme_pref;
@@ -2454,9 +2444,9 @@ impl TaggyApp {
     }
 
     /// Decoupled Space key:
-    /// - Audio: play/pause directly (never locks out Inspector toggle via Ctrl+I / i).
     /// - Image / Video / Text: toggle in-app Lightbox.
     /// - Folder: navigate inside.
+    /// - Audio / Other: no-op (use Enter to open externally).
     pub fn handle_space_key(&mut self, cx: &mut Context<Self>) {
         if self.lightbox.open {
             self.close_lightbox(cx);
@@ -2473,153 +2463,10 @@ impl TaggyApp {
             return;
         }
         match PreviewKind::classify(&item.rel_path, false) {
-            PreviewKind::Audio => {
-                if let Some(ws) = &self.workspace {
-                    let abs = join_rel_path(ws.root(), &item.rel_path);
-                    if self.preview.audio_player.is_playing(&abs) {
-                        self.stop_audio(cx);
-                    } else {
-                        let dur_ms = self
-                            .index
-                            .media_meta_cache
-                            .get(&item.rel_path)
-                            .and_then(|m| m.duration_ms)
-                            .or_else(|| match &self.preview.data {
-                                Some(PreviewData::Audio {
-                                    path,
-                                    duration_secs,
-                                    ..
-                                }) if path == &abs => Some((*duration_secs * 1000.0) as u64),
-                                _ => None,
-                            });
-                        self.play_audio_with_duration(abs, dur_ms, cx);
-                    }
-                }
-            }
             PreviewKind::Image | PreviewKind::Video | PreviewKind::Text => {
                 self.open_lightbox(cx);
             }
-            PreviewKind::Dir | PreviewKind::Other => {}
-        }
-    }
-
-    fn spawn_audio_watchers(
-        &mut self,
-        path: PathBuf,
-        done_rx: async_channel::Receiver<()>,
-        epoch: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let done_path = path.clone();
-        cx.spawn(async move |this, cx| {
-            let _ = done_rx.recv().await;
-            let _ = this.update(cx, |app, cx| {
-                if app.preview.play_epoch == epoch {
-                    app.preview.audio_player.clear_finished(&done_path);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        if app.preview.play_epoch != epoch
-                            || !app.preview.audio_player.is_playing(&path)
-                        {
-                            return false;
-                        }
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    pub fn play_audio_with_duration(
-        &mut self,
-        path: PathBuf,
-        duration_ms: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        self.preview.play_epoch += 1;
-        let epoch = self.preview.play_epoch;
-        if let Some(done_rx) = self
-            .preview
-            .audio_player
-            .play_with_duration(&path, duration_ms)
-        {
-            self.spawn_audio_watchers(path, done_rx, epoch, cx);
-        } else {
-            self.set_flash(
-                FlashSeverity::Warn,
-                "audio playback unavailable (install ffplay for non-WAV formats)",
-                cx,
-            );
-        }
-        cx.notify();
-    }
-
-    pub fn seek_audio(
-        &mut self,
-        path: PathBuf,
-        offset_ms: u64,
-        duration_ms: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.preview.audio_player.can_seek() && offset_ms > 0 {
-            self.set_flash(
-                FlashSeverity::Warn,
-                "seeking unavailable (install ffplay)",
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-        self.preview.audio_player.set_duration_ms(duration_ms);
-        self.preview.play_epoch += 1;
-        let epoch = self.preview.play_epoch;
-        if let Some(done_rx) = self.preview.audio_player.seek_to(&path, offset_ms) {
-            self.preview.audio_player.set_duration_ms(duration_ms);
-            self.spawn_audio_watchers(path, done_rx, epoch, cx);
-        } else {
-            self.set_flash(FlashSeverity::Warn, "unable to seek audio", cx);
-        }
-        cx.notify();
-    }
-
-    pub fn stop_audio(&mut self, cx: &mut Context<Self>) {
-        self.preview.play_epoch += 1;
-        self.preview.audio_player.stop();
-        cx.notify();
-    }
-
-    pub fn toggle_auto_audition(&mut self, cx: &mut Context<Self>) {
-        self.preview.auto_audition = !self.preview.auto_audition;
-        self.save_ui_prefs();
-        if !self.preview.auto_audition {
-            self.stop_audio(cx);
-        } else if let Some(PreviewData::Audio {
-            ref path,
-            duration_secs,
-            ..
-        }) = self.preview.data
-        {
-            let p = path.clone();
-            let dur_ms = Some((duration_secs * 1000.0) as u64);
-            self.play_audio_with_duration(p, dur_ms, cx);
-        } else {
-            cx.notify();
+            PreviewKind::Audio | PreviewKind::Dir | PreviewKind::Other => {}
         }
     }
 
@@ -2627,8 +2474,6 @@ impl TaggyApp {
         let Some(item) = self.focused_item().cloned() else {
             self.preview.rel_path = None;
             self.preview.data = None;
-            self.preview.play_epoch += 1;
-            self.preview.audio_player.stop();
             return;
         };
         let Some(ws) = &self.workspace else {
@@ -2638,15 +2483,6 @@ impl TaggyApp {
         let abs = join_rel_path(&root, &item.rel_path);
         let is_dir = item.kind == EntryKind::Dir;
         let kind = PreviewKind::classify(&item.rel_path, is_dir);
-
-        if self.preview.auto_audition {
-            if kind == PreviewKind::Audio && item.status == EntryStatus::Present {
-                self.play_audio_with_duration(abs.clone(), None, cx);
-            } else {
-                self.preview.play_epoch += 1;
-                self.preview.audio_player.stop();
-            }
-        }
 
         if !self.preview.open && !self.lightbox.open {
             return;
@@ -2671,7 +2507,6 @@ impl TaggyApp {
         } else {
             None
         };
-        let auto_audition = self.preview.auto_audition;
         // Clear previous preview so preview_drawer renders its loading state while loading async.
         self.preview.data = None;
         cx.spawn(async move |this, cx| {
@@ -2689,20 +2524,7 @@ impl TaggyApp {
                     }
                 }
                 if app.preview.rel_path.as_deref() == Some(rel_check.as_str()) {
-                    let data = result.data;
-                    if let PreviewData::Audio {
-                        ref path,
-                        duration_secs,
-                        ..
-                    } = data
-                        && auto_audition
-                        && app.preview.audio_player.is_playing(path)
-                    {
-                        app.preview
-                            .audio_player
-                            .set_duration_ms(Some((duration_secs * 1000.0) as u64));
-                    }
-                    app.preview.data = Some(data);
+                    app.preview.data = Some(result.data);
                     cx.notify();
                 }
             });

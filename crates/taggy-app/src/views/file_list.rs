@@ -1113,7 +1113,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                         preview_kind == PreviewKind::Video;
                                                     let is_audio =
                                                         preview_kind == PreviewKind::Audio;
-                                                    let duration_badge = if is_video || is_audio {
+                                                    let duration_badge = if is_video {
                                                         this.index
                                                             .media_meta_cache
                                                             .get(&rel)

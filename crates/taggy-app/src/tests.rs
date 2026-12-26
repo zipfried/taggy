@@ -1396,7 +1396,7 @@ fn query_warnings_propagate_to_status_flash(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
+fn space_key_behavior(cx: &mut TestAppContext) {
     let dir = tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("kick.wav"), b"not-real-wav").unwrap();
@@ -1420,7 +1420,7 @@ fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
         app.handle_space_key(cx);
         assert!(!app.lightbox.open);
 
-        // Audio file: Space controls playback without opening/locking Inspector.
+        // Audio file: Space is a no-op (Enter opens externally).
         let kick_idx = app
             .items
             .iter()
@@ -1430,7 +1430,6 @@ fn audio_aware_space_key_behavior(cx: &mut TestAppContext) {
         app.handle_space_key(cx);
         assert!(!app.lightbox.open);
         assert!(!app.preview.open);
-        app.stop_audio(cx);
 
         // Folder: Space navigates into folder.
         let sub_idx = app.items.iter().position(|i| i.rel_path == "sub").unwrap();

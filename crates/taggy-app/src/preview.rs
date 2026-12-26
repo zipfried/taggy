@@ -3,21 +3,14 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, Once, OnceLock, mpsc};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use image::GenericImageView;
-use symphonia::core::codecs::audio::AudioDecoderOptions;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Timestamp;
 use taggy_core::workspace_fs::thumbs_dir;
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 16 * 1024;
-const WAVEFORM_BARS: usize = 48;
 const THUMB_MAX_DIM: u32 = 256;
 const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const PREVIEW_IMAGE_MAX_DIM: u32 = 1024;
@@ -256,13 +249,6 @@ pub enum PreviewData {
         snippet: String,
         truncated: bool,
     },
-    Audio {
-        path: PathBuf,
-        duration_secs: f32,
-        sample_rate: u32,
-        channels: u16,
-        peaks: Vec<f32>,
-    },
     MetaOnly,
 }
 
@@ -446,11 +432,7 @@ pub fn load_preview_in_workspace(
             data: load_text_preview(abs_path).unwrap_or(PreviewData::MetaOnly),
             probed_meta: None,
         },
-        PreviewKind::Audio => PreviewLoadResult {
-            data: load_audio_preview(abs_path).unwrap_or(PreviewData::MetaOnly),
-            probed_meta: None,
-        },
-        PreviewKind::Dir | PreviewKind::Other => PreviewLoadResult {
+        PreviewKind::Audio | PreviewKind::Dir | PreviewKind::Other => PreviewLoadResult {
             data: PreviewData::MetaOnly,
             probed_meta: None,
         },
@@ -522,186 +504,6 @@ pub fn load_text_preview(abs_path: &Path) -> Option<PreviewData> {
     let snippet = String::from_utf8_lossy(&buf).into_owned();
     let truncated = meta_len > MAX_TEXT_PREVIEW_BYTES as u64;
     Some(PreviewData::Text { snippet, truncated })
-}
-
-pub fn load_audio_preview(abs_path: &Path) -> Option<PreviewData> {
-    let file = File::open(abs_path).ok()?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-    let mut hint = Hint::new();
-    if let Some(ext) = abs_path.extension().and_then(|s| s.to_str()) {
-        hint.with_extension(ext);
-    }
-
-    let mut format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .ok()?;
-
-    let track = format.default_track(TrackType::Audio)?;
-    let track_id = track.id;
-    let audio_params = track.codec_params.as_ref()?.audio()?;
-    let sample_rate = audio_params.sample_rate.unwrap_or(44_100);
-    let channels = audio_params
-        .channels
-        .as_ref()
-        .map(|c| c.count() as u16)
-        .unwrap_or(1);
-    let n_frames_hint = track.num_frames;
-
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
-        .ok()?;
-
-    let mut bar_peaks = vec![0.0_f32; WAVEFORM_BARS];
-    let mut sample_buf: Vec<f32> = Vec::new();
-    let mut total_frames: u64 = 0;
-
-    const SEEK_THRESHOLD_FRAMES: u64 = 1_500_000; // ~30s at 48kHz
-    const MAX_PACKETS: usize = 4_096;
-
-    if let Some(expected_frames) = n_frames_hint
-        && expected_frames > SEEK_THRESHOLD_FRAMES
-    {
-        // Fast seek-sampling for long audio files: probe 48 evenly spaced positions.
-        for (b, bar) in bar_peaks.iter_mut().enumerate() {
-            let ts = ((expected_frames as f64) * (b as f64 + 0.5) / (WAVEFORM_BARS as f64)) as i64;
-            if format
-                .seek(
-                    SeekMode::Coarse,
-                    SeekTo::Timestamp {
-                        ts: Timestamp::new(ts),
-                        track_id,
-                    },
-                )
-                .is_err()
-            {
-                continue;
-            }
-            decoder.reset();
-            let mut local_peak = 0.0_f32;
-            for _ in 0..2 {
-                let Ok(Some(packet)) = format.next_packet() else {
-                    break;
-                };
-                if packet.track_id != track_id {
-                    continue;
-                }
-                let Ok(decoded) = decoder.decode(&packet) else {
-                    continue;
-                };
-                let ch = decoded.spec().channels().count().max(1);
-                decoded.copy_to_vec_interleaved(&mut sample_buf);
-                let mut i = 0;
-                while i < sample_buf.len() {
-                    let v = sample_buf[i].abs();
-                    if v > local_peak {
-                        local_peak = v;
-                    }
-                    i += ch;
-                }
-            }
-            *bar = local_peak;
-        }
-        total_frames = expected_frames;
-    } else if let Some(expected_frames) = n_frames_hint.filter(|&f| f > 0) {
-        // Streaming bucketed decode directly into the 48 waveform bars.
-        let mut packets = 0usize;
-        while packets < MAX_PACKETS {
-            let Ok(Some(packet)) = format.next_packet() else {
-                break;
-            };
-            if packet.track_id != track_id {
-                continue;
-            }
-            packets += 1;
-            let Ok(decoded) = decoder.decode(&packet) else {
-                continue;
-            };
-            let frames = decoded.frames() as u64;
-            let bar_idx = (((total_frames + frames / 2) as f64 / expected_frames as f64)
-                * WAVEFORM_BARS as f64) as usize;
-            let bar_idx = bar_idx.min(WAVEFORM_BARS - 1);
-            total_frames += frames;
-
-            let ch = decoded.spec().channels().count().max(1);
-            decoded.copy_to_vec_interleaved(&mut sample_buf);
-            let mut local_peak = 0.0_f32;
-            let mut i = 0;
-            while i < sample_buf.len() {
-                let v = sample_buf[i].abs();
-                if v > local_peak {
-                    local_peak = v;
-                }
-                i += ch;
-            }
-            if local_peak > bar_peaks[bar_idx] {
-                bar_peaks[bar_idx] = local_peak;
-            }
-        }
-    } else {
-        // Unknown total length: collect per-packet peaks up to MAX_PACKETS and resample.
-        let mut packet_peaks: Vec<f32> = Vec::new();
-        while packet_peaks.len() < MAX_PACKETS {
-            let Ok(Some(packet)) = format.next_packet() else {
-                break;
-            };
-            if packet.track_id != track_id {
-                continue;
-            }
-            let Ok(decoded) = decoder.decode(&packet) else {
-                continue;
-            };
-            total_frames += decoded.frames() as u64;
-            let ch = decoded.spec().channels().count().max(1);
-            decoded.copy_to_vec_interleaved(&mut sample_buf);
-            let mut local_peak = 0.0_f32;
-            let mut i = 0;
-            while i < sample_buf.len() {
-                let v = sample_buf[i].abs();
-                if v > local_peak {
-                    local_peak = v;
-                }
-                i += ch;
-            }
-            packet_peaks.push(local_peak);
-        }
-        if !packet_peaks.is_empty() {
-            let bucket = (packet_peaks.len() as f32 / WAVEFORM_BARS as f32).max(1.0);
-            for (b, peak) in bar_peaks.iter_mut().enumerate() {
-                let start = (b as f32 * bucket) as usize;
-                let end = (((b + 1) as f32 * bucket) as usize).min(packet_peaks.len());
-                if start < end {
-                    *peak = packet_peaks[start..end]
-                        .iter()
-                        .copied()
-                        .fold(0.0_f32, f32::max);
-                }
-            }
-        }
-    }
-
-    let max_peak = bar_peaks.iter().copied().fold(0.0_f32, f32::max);
-    if max_peak > 0.0001 {
-        for p in &mut bar_peaks {
-            *p = (*p / max_peak).clamp(0.05, 1.0);
-        }
-    }
-
-    let final_frames = n_frames_hint.unwrap_or(total_frames).max(total_frames);
-    let duration_secs = final_frames as f32 / sample_rate.max(1) as f32;
-
-    Some(PreviewData::Audio {
-        path: abs_path.to_path_buf(),
-        duration_secs,
-        sample_rate,
-        channels,
-        peaks: bar_peaks,
-    })
 }
 
 /// Generate (or reuse cached) 256×256 PNG thumbnail under `.taggy/local/thumbs/<cache_key>.png`.
@@ -999,240 +801,6 @@ pub fn format_duration(secs: f32) -> String {
     format!("{m:02}:{rem:02}")
 }
 
-/// Lightweight cross-platform non-blocking audio audition player using system playback tools
-/// (avoids native C audio library build requirements like ALSA/pkg-config).
-/// Spawns a waiter thread only while audio is actively playing, emitting completion on an
-/// `async_channel::Receiver<()>` so the UI resets Play/Pause automatically with zero idle polling.
-#[derive(Default)]
-pub struct AudioPlayer {
-    stop_tx: Option<mpsc::Sender<()>>,
-    playing_path: Option<PathBuf>,
-    started_at: Option<Instant>,
-    start_offset_ms: u64,
-    duration_ms: Option<u64>,
-}
-
-impl AudioPlayer {
-    pub fn play_with_duration(
-        &mut self,
-        path: &Path,
-        duration_ms: Option<u64>,
-    ) -> Option<async_channel::Receiver<()>> {
-        self.play_internal(path, 0, duration_ms)
-    }
-
-    pub fn set_duration_ms(&mut self, duration_ms: Option<u64>) {
-        self.duration_ms = duration_ms;
-    }
-
-    pub fn can_seek(&self) -> bool {
-        tool_available("ffplay")
-    }
-
-    pub fn seek_to(&mut self, path: &Path, offset_ms: u64) -> Option<async_channel::Receiver<()>> {
-        if offset_ms > 0 && !tool_available("ffplay") {
-            return None;
-        }
-        let duration_ms = if self.playing_path.as_deref() == Some(path) {
-            self.duration_ms
-        } else {
-            None
-        };
-        let clamped_offset = duration_ms.map_or(offset_ms, |d| offset_ms.min(d));
-        self.play_internal(path, clamped_offset, duration_ms)
-    }
-
-    fn play_internal(
-        &mut self,
-        path: &Path,
-        offset_ms: u64,
-        duration_ms: Option<u64>,
-    ) -> Option<async_channel::Receiver<()>> {
-        self.stop();
-        // Avoid spawning external audio processes and OS waiter threads inside GPUI tests.
-        if cfg!(test) {
-            return None;
-        }
-        let mut child = spawn_player_from(path, offset_ms)?;
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
-        self.stop_tx = Some(stop_tx);
-        self.playing_path = Some(path.to_path_buf());
-        self.started_at = Some(Instant::now());
-        self.start_offset_ms = offset_ms;
-        self.duration_ms = duration_ms;
-
-        std::thread::spawn(move || {
-            loop {
-                match stop_rx.recv_timeout(Duration::from_millis(80)) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if !matches!(child.try_wait(), Ok(None)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = done_tx.send_blocking(());
-        });
-
-        Some(done_rx)
-    }
-
-    pub fn position_ms(&self) -> Option<u64> {
-        self.stop_tx.as_ref()?;
-        let elapsed = self.started_at?.elapsed().as_millis() as u64;
-        let pos = self.start_offset_ms.saturating_add(elapsed);
-        Some(match self.duration_ms {
-            Some(dur) => pos.min(dur),
-            None => pos,
-        })
-    }
-
-    pub fn progress(&self) -> Option<f32> {
-        let dur = self.duration_ms.filter(|&d| d > 0)?;
-        let pos = self.position_ms()?;
-        Some((pos as f32 / dur as f32).clamp(0.0, 1.0))
-    }
-
-    pub fn stop(&mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
-        }
-        self.playing_path = None;
-        self.started_at = None;
-        self.start_offset_ms = 0;
-        self.duration_ms = None;
-    }
-
-    pub fn clear_finished(&mut self, path: &Path) {
-        if self.playing_path.as_deref() == Some(path) {
-            self.stop_tx = None;
-            self.playing_path = None;
-            self.started_at = None;
-            self.start_offset_ms = 0;
-            self.duration_ms = None;
-        }
-    }
-
-    pub fn is_playing(&self, path: &Path) -> bool {
-        self.stop_tx.is_some() && self.playing_path.as_deref() == Some(path)
-    }
-}
-
-impl Drop for AudioPlayer {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn spawn_player_from(path: &Path, offset_ms: u64) -> Option<Child> {
-    if offset_ms == 0 {
-        return spawn_player(path);
-    }
-    if !tool_available("ffplay") {
-        return None;
-    }
-    let ss = format!("{:.3}", offset_ms as f64 / 1000.0);
-    hidden_command("ffplay")
-        .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", &ss])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()
-}
-
-fn spawn_player(path: &Path) -> Option<Child> {
-    #[cfg(target_os = "macos")]
-    {
-        if !tool_available("afplay") {
-            return None;
-        }
-        return hidden_command("afplay")
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_lowercase)
-            .unwrap_or_default();
-        let tools: &[&str] = if ext == "wav" {
-            &["pw-play", "paplay", "aplay"]
-        } else {
-            &["pw-play", "paplay"]
-        };
-        for &bin in tools {
-            if tool_available(bin)
-                && let Ok(c) = hidden_command(bin)
-                    .arg(path)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            {
-                return Some(c);
-            }
-        }
-        if !tool_available("ffplay") {
-            return None;
-        }
-        hidden_command("ffplay")
-            .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if tool_available("ffplay")
-            && let Ok(c) = hidden_command("ffplay")
-                .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
-                .arg(path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-        {
-            return Some(c);
-        }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_lowercase)
-            .unwrap_or_default();
-        if ext == "wav" {
-            let escaped = path.display().to_string().replace('\'', "''");
-            return hidden_command("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()"),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok();
-        }
-        None
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = path;
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,49 +983,6 @@ mod tests {
     }
 
     #[test]
-    fn symphonia_extracts_waveform_from_synthetic_wav() {
-        let dir = tempdir().unwrap();
-        let wav = dir.path().join("tone.wav");
-        let sample_rate: u32 = 8_000;
-        let num_samples: u32 = 800; // 0.1s
-        let data_len = num_samples * 2;
-        let mut bytes = Vec::with_capacity(44 + data_len as usize);
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16_u32.to_le_bytes()); // PCM chunk size
-        bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM format
-        bytes.extend_from_slice(&1_u16.to_le_bytes()); // mono
-        bytes.extend_from_slice(&sample_rate.to_le_bytes());
-        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-        bytes.extend_from_slice(&2_u16.to_le_bytes());
-        bytes.extend_from_slice(&16_u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&data_len.to_le_bytes());
-        for i in 0..num_samples {
-            let s = ((i as f32 * 0.25).sin() * 16000.0) as i16;
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        std::fs::write(&wav, &bytes).unwrap();
-
-        match load_audio_preview(&wav).unwrap() {
-            PreviewData::Audio {
-                sample_rate: sr,
-                channels,
-                peaks,
-                duration_secs,
-                ..
-            } => {
-                assert_eq!(sr, 8_000);
-                assert_eq!(channels, 1);
-                assert_eq!(peaks.len(), WAVEFORM_BARS);
-                assert!(duration_secs > 0.05);
-            }
-            _ => panic!("expected audio preview"),
-        }
-    }
-
-    #[test]
     fn run_command_with_timeout_captures_output() {
         #[cfg(windows)]
         let mut cmd = hidden_command("cmd");
@@ -1529,39 +1054,5 @@ mod tests {
 
         // Missing directory: safe no-op.
         evict_thumbs_cache_if_needed(&dir.path().join("does-not-exist"), 10, 1);
-    }
-
-    #[test]
-    fn audio_player_progress_and_position_tracking() {
-        let mut player = AudioPlayer::default();
-        assert_eq!(player.position_ms(), None);
-        assert_eq!(player.progress(), None);
-
-        let (tx, _rx) = mpsc::channel();
-        player.stop_tx = Some(tx);
-        player.playing_path = Some(PathBuf::from("test.wav"));
-        player.started_at = Some(Instant::now() - Duration::from_millis(500));
-        player.start_offset_ms = 1_000;
-        player.duration_ms = Some(4_000);
-
-        let pos = player.position_ms().unwrap();
-        assert!((1_450..=4_000).contains(&pos), "unexpected pos: {pos}");
-        let prog = player.progress().unwrap();
-        assert!((0.35..=1.0).contains(&prog), "unexpected progress: {prog}");
-
-        // Clamps to duration_ms / 1.0 when elapsed exceeds duration.
-        player.start_offset_ms = 10_000;
-        assert_eq!(player.position_ms(), Some(4_000));
-        assert_eq!(player.progress(), Some(1.0));
-
-        // Unknown duration gives position_ms but None progress.
-        player.duration_ms = None;
-        assert!(player.position_ms().is_some());
-        assert_eq!(player.progress(), None);
-
-        // Stopping clears tracking state.
-        player.stop();
-        assert_eq!(player.position_ms(), None);
-        assert_eq!(player.progress(), None);
     }
 }

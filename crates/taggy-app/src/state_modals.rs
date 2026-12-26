@@ -618,8 +618,7 @@ impl TaggyApp {
             | CommandId::ToggleSidebar
             | CommandId::SetTagsSidebar
             | CommandId::SetFoldersSidebar
-            | CommandId::ToggleInspector
-            | CommandId::ToggleAutoAudition => has_ws,
+            | CommandId::ToggleInspector => has_ws,
             CommandId::ToggleRecursiveFolder => has_ws && self.active_dir.is_some(),
             CommandId::ToggleGridFit
             | CommandId::GridZoomIn
@@ -811,7 +810,6 @@ impl TaggyApp {
                     self.open_lightbox(cx);
                 }
             }
-            CommandId::ToggleAutoAudition => self.toggle_auto_audition(cx),
             CommandId::ToggleRecursiveFolder => self.toggle_dir_recursive(cx),
             CommandId::ToggleGridFit => self.toggle_grid_fit(cx),
             CommandId::GridZoomIn => self.zoom_grid(crate::theme::GRID_ZOOM_STEP, cx),
@@ -869,7 +867,6 @@ pub enum CommandId {
     SetFoldersSidebar,
     ToggleInspector,
     ToggleLightbox,
-    ToggleAutoAudition,
     ToggleRecursiveFolder,
     ToggleGridFit,
     GridZoomIn,
@@ -1022,11 +1019,6 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
         id: CommandId::ToggleLightbox,
         label: "Toggle Lightbox",
         shortcut: Some("Space"),
-    },
-    CommandItem {
-        id: CommandId::ToggleAutoAudition,
-        label: "Toggle Auto-Audition",
-        shortcut: None,
     },
     CommandItem {
         id: CommandId::ToggleRecursiveFolder,
