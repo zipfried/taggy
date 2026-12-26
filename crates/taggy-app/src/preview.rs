@@ -26,7 +26,6 @@ const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 const STALE_TEMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 pub const DEFAULT_THUMBS_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_THUMBS_MAX_FILES: usize = 2_000;
-#[allow(dead_code)] // Wired by Wave 2b (state.rs).
 pub const THUMBS_EVICT_INTERVAL: usize = 200;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -57,11 +56,9 @@ impl Drop for TempFileGuard {
 
 /// Tracks generated thumbnails so callers (e.g. `state.rs`) can schedule periodic
 /// cache eviction every `THUMBS_EVICT_INTERVAL` (~200) thumbnails.
-#[allow(dead_code)] // Wired by Wave 2b (state.rs).
 #[derive(Debug, Default)]
 pub struct ThumbEvictionCounter(AtomicUsize);
 
-#[allow(dead_code)] // Wired by Wave 2b (state.rs).
 impl ThumbEvictionCounter {
     pub const fn new() -> Self {
         Self(AtomicUsize::new(0))
@@ -79,6 +76,7 @@ impl ThumbEvictionCounter {
     }
 
     /// Increment the counter and run `evict_thumbs_cache_if_needed` when due.
+    #[allow(dead_code)]
     pub fn record_and_maybe_evict(
         &self,
         thumbs_dir: &Path,

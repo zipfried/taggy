@@ -648,7 +648,9 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
                                                         .iter()
                                                         .map(|(_, r, k)| {
                                                             (
-                                                                join_rel_path(root, r),
+                                                                crate::platform::display_path(
+                                                                    &join_rel_path(root, r),
+                                                                ),
                                                                 *k == EntryKind::Dir,
                                                             )
                                                         })
@@ -1263,8 +1265,10 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                                             .iter()
                                                                             .map(|(_, r, k)| {
                                                                                 (
-                                                                                    join_rel_path(
-                                                                                        root, r,
+                                                                                    crate::platform::display_path(
+                                                                                        &join_rel_path(
+                                                                                            root, r,
+                                                                                        ),
                                                                                     ),
                                                                                     *k == EntryKind::Dir,
                                                                                 )

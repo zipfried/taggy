@@ -1616,26 +1616,17 @@ impl Workspace {
     // Lazy Directory Browsing & Path-Based Operations
     // -------------------------------------------------------------------------
 
-    /// Single-level `read_dir` on `dir_rel` (or workspace root when `None`),
-    /// merged with tags for any managed entries directly inside that directory.
-    pub fn read_dir_merged(
+    /// Merge pre-scanned directory entries with in-memory `DomainState` tags & missing records.
+    pub fn merge_dir_entries(
         &self,
-        dir_rel: Option<&str>,
+        norm_dir: Option<&str>,
+        raw_entries: Vec<RawDirEntry>,
         sort: SortOrder,
-    ) -> Result<Vec<BrowseItem>> {
-        let norm_dir = match dir_rel.filter(|d| !d.trim().is_empty()) {
-            Some(d) => Some(normalize_rel_str(d)?),
-            None => None,
-        };
-        let abs_dir = match &norm_dir {
-            Some(d) => join_rel_path(&self.root, d),
-            None => self.root.clone(),
-        };
-
+    ) -> Vec<BrowseItem> {
         let mut present_here: HashMap<String, BrowseItem> = HashMap::new();
         let mut missing_here: Vec<BrowseItem> = Vec::new();
         for e in self.state.entries.values() {
-            if rel_parent(&e.rel_path) == norm_dir.as_deref() {
+            if rel_parent(&e.rel_path) == norm_dir {
                 let status = self
                     .state
                     .entry_status(e.id)
@@ -1657,72 +1648,41 @@ impl Workspace {
             }
         }
 
-        let mut items = Vec::new();
-        if abs_dir.is_dir() {
-            for entry in std::fs::read_dir(&abs_dir)? {
-                let Ok(entry) = entry else { continue };
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name == TAGGY_DIR || self.config.should_ignore_name(&name) {
-                    continue;
-                }
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let kind = if ft.is_dir() {
-                    if is_nested_workspace_dir(&self.root, &path) {
-                        continue;
-                    }
-                    EntryKind::Dir
-                } else if ft.is_file() {
-                    EntryKind::File
-                } else {
-                    continue;
-                };
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                let Ok(rel_path) = normalize_rel_path(&self.root, &path) else {
-                    continue;
-                };
-                let size = if kind == EntryKind::File {
-                    Some(meta.len())
-                } else {
-                    None
-                };
-                let mtime_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64);
-
-                if let Some(mut bi) = present_here.remove(&rel_path) {
-                    bi.kind = kind;
-                    bi.size = size;
-                    bi.mtime_ms = mtime_ms;
-                    bi.status = EntryStatus::Present;
-                    items.push(bi);
-                } else {
-                    items.push(BrowseItem {
-                        entry_id: None,
-                        kind,
-                        rel_path,
-                        size,
-                        mtime_ms,
-                        status: EntryStatus::Present,
-                        explicit_tags: Vec::new(),
-                    });
-                }
+        let mut items = Vec::with_capacity(raw_entries.len() + missing_here.len());
+        for raw in raw_entries {
+            if let Some(mut bi) = present_here.remove(&raw.rel_path) {
+                bi.kind = raw.kind;
+                bi.size = raw.size;
+                bi.mtime_ms = raw.mtime_ms;
+                bi.status = EntryStatus::Present;
+                items.push(bi);
+            } else {
+                items.push(BrowseItem {
+                    entry_id: None,
+                    kind: raw.kind,
+                    rel_path: raw.rel_path,
+                    size: raw.size,
+                    mtime_ms: raw.mtime_ms,
+                    status: EntryStatus::Present,
+                    explicit_tags: Vec::new(),
+                });
             }
         }
 
         items.extend(missing_here);
-
         sort_browse_items(&mut items, sort);
-        Ok(items)
+        items
+    }
+
+    /// Single-level `read_dir` on `dir_rel` (or workspace root when `None`),
+    /// merged with tags for any managed entries directly inside that directory.
+    pub fn read_dir_merged(
+        &self,
+        dir_rel: Option<&str>,
+        sort: SortOrder,
+    ) -> Result<Vec<BrowseItem>> {
+        let (norm_dir, raw) = read_dir_raw(&self.root, &self.config, dir_rel)?;
+        Ok(self.merge_dir_entries(norm_dir.as_deref(), raw, sort))
     }
 
     pub fn list_child_dirs(&self, parent_rel: Option<&str>) -> Result<Vec<String>> {
@@ -1759,24 +1719,7 @@ impl Workspace {
 
     /// Quickly check whether `rel_path` contains at least one visible subdirectory.
     pub fn dir_has_child_dirs(&self, rel_path: &str) -> bool {
-        let Ok(norm) = normalize_rel_str(rel_path) else {
-            return false;
-        };
-        let abs = join_rel_path(&self.root, &norm);
-        let Ok(rd) = std::fs::read_dir(&abs) else {
-            return false;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == TAGGY_DIR || self.config.should_ignore_name(&name) {
-                continue;
-            }
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() && !is_nested_workspace_dir(&self.root, &entry.path()) {
-                return true;
-            }
-        }
-        false
+        dir_has_child_dirs_on_disk(&self.root, &self.config, rel_path)
     }
 
     pub fn rename_path(&mut self, rel_path: &str, new_name: &str) -> Result<String> {
@@ -1898,6 +1841,146 @@ impl Workspace {
             })
             .collect()
     }
+}
+
+/// Single-level filesystem entry scanned off-thread for merging into `BrowseItem`s.
+#[derive(Debug, Clone)]
+pub struct RawDirEntry {
+    pub rel_path: String,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+    pub mtime_ms: Option<i64>,
+}
+
+/// Read immediate non-ignored filesystem entries of `dir_rel` (or `root` when `None`)
+/// off the UI thread so callers can merge them with in-memory `DomainState` without blocking.
+pub fn read_dir_raw(
+    root: &Path,
+    config: &WorkspaceConfig,
+    dir_rel: Option<&str>,
+) -> Result<(Option<String>, Vec<RawDirEntry>)> {
+    let norm_dir = match dir_rel.filter(|d| !d.trim().is_empty()) {
+        Some(d) => Some(normalize_rel_str(d)?),
+        None => None,
+    };
+    let abs_dir = match &norm_dir {
+        Some(d) => join_rel_path(root, d),
+        None => root.to_path_buf(),
+    };
+    let mut entries = Vec::new();
+    if abs_dir.is_dir() {
+        for entry in std::fs::read_dir(&abs_dir)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == TAGGY_DIR || config.should_ignore_name(&name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let kind = if ft.is_dir() {
+                if is_nested_workspace_dir(root, &path) {
+                    continue;
+                }
+                EntryKind::Dir
+            } else if ft.is_file() {
+                EntryKind::File
+            } else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let Ok(rel_path) = normalize_rel_path(root, &path) else {
+                continue;
+            };
+            let size = if kind == EntryKind::File {
+                Some(meta.len())
+            } else {
+                None
+            };
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64);
+            entries.push(RawDirEntry {
+                rel_path,
+                kind,
+                size,
+                mtime_ms,
+            });
+        }
+    }
+    Ok((norm_dir, entries))
+}
+
+fn dir_has_child_dirs_on_disk(root: &Path, config: &WorkspaceConfig, rel_path: &str) -> bool {
+    let Ok(norm) = normalize_rel_str(rel_path) else {
+        return false;
+    };
+    let abs = join_rel_path(root, &norm);
+    let Ok(rd) = std::fs::read_dir(&abs) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == TAGGY_DIR || config.should_ignore_name(&name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() && !is_nested_workspace_dir(root, &entry.path()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Off-thread helper returning sorted `(child_rel_path, has_grandchild_dirs)` pairs.
+pub fn list_child_dirs_with_children(
+    root: &Path,
+    config: &WorkspaceConfig,
+    parent_rel: Option<&str>,
+) -> Result<Vec<(String, bool)>> {
+    let norm_parent = match parent_rel.filter(|d| !d.trim().is_empty()) {
+        Some(d) => Some(normalize_rel_str(d)?),
+        None => None,
+    };
+    let abs = match &norm_parent {
+        Some(d) => join_rel_path(root, d),
+        None => root.to_path_buf(),
+    };
+    let mut kids: Vec<String> = Vec::new();
+    if !abs.is_dir() {
+        return Ok(Vec::new());
+    }
+    for entry in std::fs::read_dir(&abs)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == TAGGY_DIR || config.should_ignore_name(&name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() || is_nested_workspace_dir(root, &path) {
+            continue;
+        }
+        if let Ok(rel) = normalize_rel_path(root, &path) {
+            kids.push(rel);
+        }
+    }
+    kids.sort_by_key(|a| a.to_lowercase());
+    Ok(kids
+        .into_iter()
+        .map(|rel| {
+            let has = dir_has_child_dirs_on_disk(root, config, &rel);
+            (rel, has)
+        })
+        .collect())
 }
 
 /// Zero-allocation case-insensitive string comparator matching `a.to_lowercase().cmp(&b.to_lowercase())`.

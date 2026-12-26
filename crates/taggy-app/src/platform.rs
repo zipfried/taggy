@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 /// Strip Windows `\\?\` verbatim prefixes when safe for user-facing display,
 /// clipboard copy, external drag payloads, and shell/tool arguments.
-#[allow(dead_code)] // Wired by Wave 2b (state.rs & views).
 pub fn display_path(path: &Path) -> PathBuf {
     dunce::simplified(path).to_path_buf()
 }

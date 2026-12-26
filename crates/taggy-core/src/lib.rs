@@ -29,8 +29,9 @@ pub use query::{
     QuerySpec, RangeFilter, SortOrder, Term, eval_groups_in_mem, matches_dir_scope,
 };
 pub use reconciler::{
-    ComputedFingerprint, MissingReconcileInput, ReconcilePlan, ReconcileReport, VerifyReport,
-    compute_entry_fingerprints, plan_reconcile_missing,
+    ComputedFingerprint, MissingReconcileInput, ReconcilePlan, ReconcileReport, VerifyInput,
+    VerifyPlan, VerifyReport, compute_entry_fingerprints, plan_reconcile_missing,
+    plan_verify_managed,
 };
 pub use scanner::{
     ScanReport, ScanStats, ScannedItem, scan_workspace_parallel, scan_workspace_parallel_with_stats,
@@ -38,5 +39,6 @@ pub use scanner::{
 pub use undo::MAX_UNDO_STEPS;
 pub use watcher::{WatchEvent, WorkspaceWatcher};
 pub use workspace::{
-    BrowseItem, EntryRecord, MediaDimsCache, MediaDimsRow, TagCounts, TagRecord, Workspace,
+    BrowseItem, EntryRecord, MediaDimsCache, MediaDimsRow, RawDirEntry, TagCounts, TagRecord,
+    Workspace, list_child_dirs_with_children, read_dir_raw,
 };

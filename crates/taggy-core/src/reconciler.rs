@@ -483,117 +483,241 @@ fn check_entry_on_disk(
     }
 }
 
+/// Snapshot of managed entries prepared on the UI/owning thread so disk verification
+/// (`symlink_metadata`, `OsFileId`, hashing, canonicalize) can run off-thread.
+#[derive(Debug, Clone)]
+pub struct VerifyInput {
+    root: std::path::PathBuf,
+    config: WorkspaceConfig,
+    managed: Vec<DbEntry>,
+}
+
+impl VerifyInput {
+    pub fn is_empty(&self) -> bool {
+        self.managed.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PlannedVerifyEntry {
+    Absent {
+        id: EntryId,
+        was_missing: bool,
+    },
+    IdentityMismatch {
+        id: EntryId,
+        was_missing: bool,
+    },
+    ConfirmedIntact {
+        id: EntryId,
+        kind: EntryKind,
+        old_rel: String,
+        effective_rel: String,
+        was_missing: bool,
+        case_changed: bool,
+        size: Option<u64>,
+        mtime_ms: Option<i64>,
+        changed_meta: bool,
+        new_os_id: Option<OsFileId>,
+        needs_hash: bool,
+    },
+}
+
+/// Pure disk-verification outcome produced off-thread by `plan_verify_managed`.
+#[derive(Debug, Default, Clone)]
+pub struct VerifyPlan {
+    entries: Vec<PlannedVerifyEntry>,
+}
+
+/// Run the filesystem-I/O phase of `verify_managed` off the UI thread.
+pub fn plan_verify_managed(input: &VerifyInput) -> VerifyPlan {
+    if input.managed.is_empty() {
+        return VerifyPlan::default();
+    }
+    let known_os_id_owner = build_os_id_owner_map(&input.managed);
+    let mut entries = Vec::with_capacity(input.managed.len());
+
+    for db in &input.managed {
+        match check_entry_on_disk(
+            &input.root,
+            &input.config,
+            db,
+            &input.managed,
+            &known_os_id_owner,
+        ) {
+            EntryDiskCheck::Absent => {
+                entries.push(PlannedVerifyEntry::Absent {
+                    id: db.id,
+                    was_missing: db.status == EntryStatus::Missing,
+                });
+            }
+            EntryDiskCheck::IdentityMismatch => {
+                entries.push(PlannedVerifyEntry::IdentityMismatch {
+                    id: db.id,
+                    was_missing: db.status == EntryStatus::Missing,
+                });
+            }
+            EntryDiskCheck::ConfirmedIntact {
+                size,
+                mtime_ms,
+                os_id,
+                changed_meta,
+            } => {
+                let abs = join_rel_path(&input.root, &db.rel_path);
+                #[cfg_attr(
+                    not(any(target_os = "macos", target_os = "windows")),
+                    allow(unused_mut)
+                )]
+                let mut effective_rel = db.rel_path.clone();
+                #[cfg_attr(
+                    not(any(target_os = "macos", target_os = "windows")),
+                    allow(unused_mut)
+                )]
+                let mut case_changed = false;
+
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if let Ok(canon) = dunce::canonicalize(&abs)
+                    && let Ok(disk_rel) = normalize_rel_path(&input.root, &canon)
+                    && disk_rel != db.rel_path
+                    && disk_rel.eq_ignore_ascii_case(&db.rel_path)
+                {
+                    effective_rel = disk_rel;
+                    case_changed = true;
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let _ = abs;
+
+                let new_os_id = os_id.filter(|f| {
+                    db.os_id.as_ref() != Some(f)
+                        && !known_os_id_owner
+                            .get(f)
+                            .is_some_and(|&owner| owner != db.id)
+                });
+                let needs_hash = match db.kind {
+                    EntryKind::File => changed_meta || db.quick_hash.is_none(),
+                    EntryKind::Dir => changed_meta || db.dir_sig.is_none(),
+                };
+                entries.push(PlannedVerifyEntry::ConfirmedIntact {
+                    id: db.id,
+                    kind: db.kind,
+                    old_rel: db.rel_path.clone(),
+                    effective_rel,
+                    was_missing: db.status == EntryStatus::Missing,
+                    case_changed,
+                    size,
+                    mtime_ms,
+                    changed_meta,
+                    new_os_id,
+                    needs_hash,
+                });
+            }
+        }
+    }
+
+    VerifyPlan { entries }
+}
+
 impl Workspace {
     /// Stage 1 (O(managed), zero full-disk scan):
     /// Verify managed entries at their recorded paths by OS file ID and (when needed)
     /// content/structure fingerprint, persisting intact metadata/case/restored updates.
+    /// Prepare a `Send` snapshot of managed entries so disk verification can run off-thread.
+    pub fn prepare_verify_managed(&mut self) -> Result<VerifyInput> {
+        self.sync_if_externally_modified()?;
+        let managed = load_managed_entries(self)?;
+        Ok(VerifyInput {
+            root: self.root.clone(),
+            config: self.config.clone(),
+            managed,
+        })
+    }
+
+    /// Commit the results of `plan_verify_managed` back into SQLite and `DomainState`.
     /// Does not push to or clear the Undo/Redo stack.
-    pub fn verify_managed(&mut self) -> Result<VerifyReport> {
+    pub fn apply_verify_plan(&mut self, plan: VerifyPlan) -> Result<VerifyReport> {
         self.sync_if_externally_modified()?;
         let mut report = VerifyReport::default();
-
-        let managed = load_managed_entries(self)?;
-        if managed.is_empty() {
+        if plan.entries.is_empty() {
             return Ok(report);
         }
 
-        let known_os_id_owner = build_os_id_owner_map(&managed);
         let now_ms = current_wall_ms();
         let mut patch = DomainPatch::default();
         let mut rebased_paths: Vec<(EntryId, String, String)> = Vec::new();
 
-        for db in &managed {
-            let (size, mtime_ms, fid, changed) = match check_entry_on_disk(
-                &self.root,
-                &self.config,
-                db,
-                &managed,
-                &known_os_id_owner,
-            ) {
-                EntryDiskCheck::Absent => {
-                    if db.status == EntryStatus::Missing {
-                        report.known_missing_ids.push(db.id);
-                    } else {
-                        report.newly_missing_ids.push(db.id);
+        for item in plan.entries {
+            match item {
+                PlannedVerifyEntry::Absent { id, was_missing } => {
+                    if !self.state.entries.contains_key(&id) {
+                        continue;
                     }
-                    continue;
-                }
-                EntryDiskCheck::IdentityMismatch => {
-                    if db.status == EntryStatus::Missing {
-                        report.known_missing_ids.push(db.id);
+                    if was_missing {
+                        report.known_missing_ids.push(id);
                     } else {
-                        report.identity_mismatch_ids.push(db.id);
+                        report.newly_missing_ids.push(id);
                     }
-                    continue;
                 }
-                EntryDiskCheck::ConfirmedIntact {
+                PlannedVerifyEntry::IdentityMismatch { id, was_missing } => {
+                    if !self.state.entries.contains_key(&id) {
+                        continue;
+                    }
+                    if was_missing {
+                        report.known_missing_ids.push(id);
+                    } else {
+                        report.identity_mismatch_ids.push(id);
+                    }
+                }
+                PlannedVerifyEntry::ConfirmedIntact {
+                    id,
+                    kind,
+                    old_rel,
+                    effective_rel,
+                    was_missing,
+                    case_changed,
                     size,
                     mtime_ms,
-                    os_id,
                     changed_meta,
-                } => (size, mtime_ms, os_id, changed_meta),
-            };
-
-            let abs = join_rel_path(&self.root, &db.rel_path);
-
-            #[cfg_attr(
-                not(any(target_os = "macos", target_os = "windows")),
-                allow(unused_mut)
-            )]
-            let mut effective_rel = db.rel_path.clone();
-
-            let mut rel_or_status_changed = false;
-
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if let Ok(canon) = dunce::canonicalize(&abs)
-                && let Ok(disk_rel) = normalize_rel_path(&self.root, &canon)
-                && disk_rel != db.rel_path
-                && disk_rel.eq_ignore_ascii_case(&db.rel_path)
-            {
-                patch.media_meta_ops.push(MediaMetaOp::Rename {
-                    old_rel: db.rel_path.clone(),
-                    new_rel: disk_rel.clone(),
-                });
-                rebased_paths.push((db.id, db.rel_path.clone(), disk_rel.clone()));
-                effective_rel = disk_rel;
-                rel_or_status_changed = true;
-                report.case_updated += 1;
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let _ = abs;
-
-            if db.status == EntryStatus::Missing {
-                rel_or_status_changed = true;
-                report.restored_present += 1;
-            }
-
-            if changed || rel_or_status_changed {
-                let mut updated = self.state.entries[&db.id].clone();
-                updated.rel_path = effective_rel.clone();
-                updated.status = EntryStatus::Present;
-                if changed {
-                    updated.size = size;
-                    updated.mtime_ms = mtime_ms;
-                    report.metadata_updated += 1;
+                    new_os_id,
+                    needs_hash,
+                } => {
+                    let Some(current) = self.state.entries.get(&id) else {
+                        continue;
+                    };
+                    if current.rel_path != old_rel {
+                        continue;
+                    }
+                    let mut rel_or_status_changed = false;
+                    if case_changed {
+                        patch.media_meta_ops.push(MediaMetaOp::Rename {
+                            old_rel: old_rel.clone(),
+                            new_rel: effective_rel.clone(),
+                        });
+                        rebased_paths.push((id, old_rel, effective_rel.clone()));
+                        rel_or_status_changed = true;
+                        report.case_updated += 1;
+                    }
+                    if was_missing {
+                        rel_or_status_changed = true;
+                        report.restored_present += 1;
+                    }
+                    if changed_meta || rel_or_status_changed {
+                        let mut updated = current.clone();
+                        updated.rel_path = effective_rel.clone();
+                        updated.status = EntryStatus::Present;
+                        if changed_meta {
+                            updated.size = size;
+                            updated.mtime_ms = mtime_ms;
+                            report.metadata_updated += 1;
+                        }
+                        patch.record_entry(&self.state, id, Some(updated));
+                    }
+                    if let Some(fid) = new_os_id {
+                        patch.record_file_id(id, None, Some((fid, now_ms)));
+                    }
+                    if needs_hash {
+                        report.stale_hashes.push((id, kind, effective_rel));
+                    }
                 }
-                patch.record_entry(&self.state, db.id, Some(updated));
-            }
-
-            if let Some(ref f) = fid
-                && db.os_id.as_ref() != Some(f)
-                && !known_os_id_owner
-                    .get(f)
-                    .is_some_and(|&owner| owner != db.id)
-            {
-                patch.record_file_id(db.id, None, Some((f.clone(), now_ms)));
-            }
-
-            let needs_hash = match db.kind {
-                EntryKind::File => changed || db.quick_hash.is_none(),
-                EntryKind::Dir => changed || db.dir_sig.is_none(),
-            };
-            if needs_hash {
-                report.stale_hashes.push((db.id, db.kind, effective_rel));
             }
         }
 
@@ -602,6 +726,16 @@ impl Workspace {
             self.undo.rebase_entry_path(eid, &old_rel, &new_rel);
         }
         Ok(report)
+    }
+
+    /// Does not push to or clear the Undo/Redo stack.
+    pub fn verify_managed(&mut self) -> Result<VerifyReport> {
+        let input = self.prepare_verify_managed()?;
+        if input.is_empty() {
+            return Ok(VerifyReport::default());
+        }
+        let plan = plan_verify_managed(&input);
+        self.apply_verify_plan(plan)
     }
 
     /// Persist background-computed fingerprints (and OS file IDs) to SQLite and `DomainState`.

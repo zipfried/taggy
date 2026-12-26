@@ -109,7 +109,6 @@ pub fn warn(msg: impl AsRef<str>) {
     write_log("WARN", msg.as_ref());
 }
 
-#[allow(dead_code)] // Wired by Wave 2b (state.rs).
 pub fn error(msg: impl AsRef<str>) {
     write_log("ERROR", msg.as_ref());
 }

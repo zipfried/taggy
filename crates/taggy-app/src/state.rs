@@ -3,7 +3,7 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -16,8 +16,9 @@ use taggy_core::{
     BrowseItem, DeleteTagMode, DirScope, EntryId, EntryKind, EntryStatus, MediaDimsRow, QuerySpec,
     ScannedItem, SortOrder, TagCounts, TagId, TagRecord, TaggyError, Term, VerifyReport,
     WatchEvent, Workspace, WorkspaceWatcher, compute_entry_fingerprints, compute_quick_hash,
-    path::join_rel_path, plan_reconcile_missing, scan_workspace_parallel,
-    workspace_fs::is_workspace_root, workspace_fs::thumbs_dir,
+    list_child_dirs_with_children, path::join_rel_path, plan_reconcile_missing,
+    plan_verify_managed, scan_workspace_parallel, workspace_fs::is_workspace_root,
+    workspace_fs::thumbs_dir,
 };
 
 use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs};
@@ -92,6 +93,17 @@ pub const MAX_THUMB_CACHE: usize = 1_500;
 pub const MAX_FAILED_THUMBS: usize = 512;
 const MAX_QUEUED_THUMBS: usize = 256;
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
+pub const WATCHER_RESCAN_COOLDOWN: Duration = Duration::from_secs(4);
+
+pub(crate) fn format_workspace_error(err: &TaggyError) -> String {
+    match err {
+        TaggyError::WorkspaceLocked(path) => format!(
+            "Workspace is already open in another Taggy instance ({}). Close the other window and try again.",
+            crate::platform::display_path(path).display()
+        ),
+        other => other.to_string(),
+    }
+}
 
 /// Bounded O(log N) LRU cache backed by `HashMap` + monotonic tick `BTreeMap`.
 #[derive(Debug, Clone)]
@@ -445,7 +457,13 @@ pub struct TaggyApp {
     pub(crate) last_window_title: String,
     watcher_epoch: usize,
     scan_epoch: usize,
+    verify_epoch: usize,
     reconcile_epoch: usize,
+    dir_load_epoch: usize,
+    browse_epoch: usize,
+    last_watcher_rescan: Option<Instant>,
+    last_missing_rescan: Option<Instant>,
+    watch_limit_warned: bool,
     pub(crate) search_epoch: usize,
 }
 
@@ -708,7 +726,13 @@ impl TaggyApp {
             last_window_title: "Taggy".to_string(),
             watcher_epoch: 0,
             scan_epoch: 0,
+            verify_epoch: 0,
             reconcile_epoch: 0,
+            dir_load_epoch: 0,
+            browse_epoch: 0,
+            last_watcher_rescan: None,
+            last_missing_rescan: None,
+            watch_limit_warned: false,
             search_epoch: 0,
         };
 
@@ -811,15 +835,35 @@ impl TaggyApp {
             .map(ToString::to_string)
             .collect();
         let mut cfg = ws.config().clone();
+        let ignores_changed = cfg.ignore_patterns != patterns;
         cfg.ignore_patterns = patterns;
         cfg.eager_hash_max_bytes = self.eager_hash_mb.max(1) * 1024 * 1024;
         let path = taggy_core::workspace_fs::config_path(ws.root());
         match cfg.save(&path) {
             Ok(()) => {
                 ws.update_config(cfg);
-                self.set_flash(FlashSeverity::Info, "Saved workspace config", cx);
+                if ignores_changed {
+                    self.watcher = None;
+                    self.watcher_epoch = self.watcher_epoch.wrapping_add(1);
+                    self.watch_limit_warned = false;
+                    self.loaded_dir_children.clear();
+                    self.dir_has_children.clear();
+                    self.start_watcher(cx);
+                    self.reload_root_dirs(cx);
+                    self.reload_active_dir_children(cx);
+                    self.refresh_items(cx);
+                    self.spawn_background_scan(cx);
+                    self.set_flash(
+                        FlashSeverity::Info,
+                        "Saved workspace config — rescanning",
+                        cx,
+                    );
+                } else {
+                    self.set_flash(FlashSeverity::Info, "Saved workspace config", cx);
+                }
             }
             Err(err) => {
+                crate::logging::error(format!("failed to save workspace config: {err}"));
                 self.set_flash(FlashSeverity::Error, format!("Save failed: {err}"), cx);
             }
         }
@@ -997,10 +1041,13 @@ impl TaggyApp {
                             {
                                 self.preview.rel_path = None;
                             }
-                            self.reload_active_dir_children();
+                            self.reload_active_dir_children(cx);
                             self.refresh_all(cx);
                         }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                        Err(err) => {
+                            crate::logging::warn(format!("rename_path failed: {err}"));
+                            self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                        }
                     }
                 }
             }
@@ -1012,10 +1059,13 @@ impl TaggyApp {
                     match ws.create_dir(parent, &trimmed) {
                         Ok(new_rel) => {
                             self.index.add(new_rel, EntryKind::Dir, None);
-                            self.reload_active_dir_children();
+                            self.reload_active_dir_children(cx);
                             self.refresh_all(cx);
                         }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                        Err(err) => {
+                            crate::logging::warn(format!("create_dir failed: {err}"));
+                            self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                        }
                     }
                 }
             }
@@ -1277,11 +1327,17 @@ impl TaggyApp {
         self.open_epoch = self.open_epoch.wrapping_add(1);
         self.opening_workspace = false;
         self.watcher = None;
-        self.watcher_epoch += 1;
+        self.watcher_epoch = self.watcher_epoch.wrapping_add(1);
+        self.watch_limit_warned = false;
+        self.last_watcher_rescan = None;
+        self.last_missing_rescan = None;
         self.scan_cancel.store(true, Ordering::Relaxed);
         self.scan_cancel = Arc::new(AtomicBool::new(false));
-        self.scan_epoch += 1;
-        self.reconcile_epoch += 1;
+        self.scan_epoch = self.scan_epoch.wrapping_add(1);
+        self.verify_epoch = self.verify_epoch.wrapping_add(1);
+        self.reconcile_epoch = self.reconcile_epoch.wrapping_add(1);
+        self.dir_load_epoch = self.dir_load_epoch.wrapping_add(1);
+        self.browse_epoch = self.browse_epoch.wrapping_add(1);
         self.scanning = false;
         self.probing_media = false;
         self.probe_epoch += 1;
@@ -1355,7 +1411,7 @@ impl TaggyApp {
         self.workspace = Some(ws);
         self.status_flash = None;
 
-        self.reload_root_dirs();
+        self.reload_root_dirs(cx);
         self.refresh_all(cx);
         for t in &self.tags {
             if t.parent_id.is_none() && !t.is_divider {
@@ -1396,12 +1452,28 @@ impl TaggyApp {
             self.workspace = None;
             match Workspace::open(path) {
                 Ok(mut ws) => {
-                    let verify = ws.verify_managed().unwrap_or_default();
-                    let meta = ws.load_media_meta_cache().unwrap_or_default();
+                    let verify = match ws.verify_managed() {
+                        Ok(v) => v,
+                        Err(err) => {
+                            crate::logging::warn(format!("verify_managed on open failed: {err}"));
+                            VerifyReport::default()
+                        }
+                    };
+                    let meta = match ws.load_media_meta_cache() {
+                        Ok(m) => m,
+                        Err(err) => {
+                            crate::logging::warn(format!(
+                                "load_media_meta_cache on open failed: {err}"
+                            ));
+                            Default::default()
+                        }
+                    };
                     self.finish_open_workspace(ws, verify, meta, cx);
                 }
                 Err(err) => {
-                    self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                    let msg = format_workspace_error(&err);
+                    crate::logging::error(format!("open_workspace_path failed: {msg}"));
+                    self.set_flash(FlashSeverity::Error, msg, cx);
                 }
             }
             cx.notify();
@@ -1419,8 +1491,24 @@ impl TaggyApp {
                     .background_executor()
                     .spawn(async move {
                         let mut ws = Workspace::open(&target)?;
-                        let verify = ws.verify_managed().unwrap_or_default();
-                        let meta = ws.load_media_meta_cache().unwrap_or_default();
+                        let verify = match ws.verify_managed() {
+                            Ok(v) => v,
+                            Err(err) => {
+                                crate::logging::warn(format!(
+                                    "verify_managed on open failed: {err}"
+                                ));
+                                VerifyReport::default()
+                            }
+                        };
+                        let meta = match ws.load_media_meta_cache() {
+                            Ok(m) => m,
+                            Err(err) => {
+                                crate::logging::warn(format!(
+                                    "load_media_meta_cache on open failed: {err}"
+                                ));
+                                Default::default()
+                            }
+                        };
                         Ok::<_, TaggyError>((ws, verify, meta))
                     })
                     .await;
@@ -1434,7 +1522,9 @@ impl TaggyApp {
                         }
                         Err(err) => {
                             app.opening_workspace = false;
-                            app.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                            let msg = format_workspace_error(&err);
+                            crate::logging::error(format!("open_workspace_path failed: {msg}"));
+                            app.set_flash(FlashSeverity::Error, msg, cx);
                         }
                     }
                     cx.notify();
@@ -1463,7 +1553,7 @@ impl TaggyApp {
                 self.last_verify = None;
                 self.workspace = Some(ws);
                 self.set_flash(FlashSeverity::Info, "initialized", cx);
-                self.reload_root_dirs();
+                self.reload_root_dirs(cx);
                 self.refresh_all(cx);
                 self.start_watcher(cx);
                 self.spawn_thumbs_eviction(root, cx);
@@ -1474,7 +1564,9 @@ impl TaggyApp {
                 return;
             }
             Err(err) => {
-                self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                let msg = format_workspace_error(&err);
+                crate::logging::error(format!("init_current_dir failed: {msg}"));
+                self.set_flash(FlashSeverity::Error, msg, cx);
             }
         }
         cx.notify();
@@ -1516,11 +1608,106 @@ impl TaggyApp {
         dirs
     }
 
-    pub(crate) fn sync_watcher_dirs(&mut self) {
+    pub(crate) fn sync_watcher_dirs(&mut self, cx: &mut Context<Self>) {
         let dirs = self.desired_watch_dirs();
+        let mut hit_limit = false;
         if let Some(w) = &mut self.watcher {
             w.update_watched_dirs(dirs);
+            hit_limit = w.watch_limit_reached();
         }
+        if hit_limit && !self.watch_limit_warned {
+            self.watch_limit_warned = true;
+            crate::logging::warn(
+                "workspace watcher hit OS directory watch limit; some external changes may require manual rescan",
+            );
+            self.set_flash(
+                FlashSeverity::Warn,
+                "Folder watch limit reached; some external changes may require Rescan",
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn handle_watch_rescan_needed(&mut self, reason: &str, cx: &mut Context<Self>) {
+        crate::logging::warn(format!("watcher requested rescan: {reason}"));
+        let now = Instant::now();
+        if self
+            .last_watcher_rescan
+            .is_some_and(|prev| now.duration_since(prev) < WATCHER_RESCAN_COOLDOWN)
+        {
+            self.pending_reconcile_missing = true;
+            return;
+        }
+        self.last_watcher_rescan = Some(now);
+        self.pending_reconcile_missing = true;
+        self.reconcile_include_known = true;
+        self.spawn_background_verify(true, false, cx);
+    }
+
+    fn spawn_background_verify(
+        &mut self,
+        include_known: bool,
+        always_scan: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        let input = match ws.prepare_verify_managed() {
+            Ok(i) => i,
+            Err(err) => {
+                crate::logging::warn(format!("prepare_verify_managed failed: {err}"));
+                self.set_flash(FlashSeverity::Error, format!("Verify failed: {err}"), cx);
+                return;
+            }
+        };
+        self.verify_epoch = self.verify_epoch.wrapping_add(1);
+        let epoch = self.verify_epoch;
+        cx.spawn(async move |this, cx| {
+            let plan = cx
+                .background_executor()
+                .spawn(async move { plan_verify_managed(&input) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.verify_epoch != epoch {
+                    return;
+                }
+                let verify = match app.workspace.as_mut() {
+                    Some(ws) => match ws.apply_verify_plan(plan) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            crate::logging::warn(format!("apply_verify_plan failed: {err}"));
+                            app.set_flash(
+                                FlashSeverity::Error,
+                                format!("Verify failed: {err}"),
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
+                    },
+                    None => return,
+                };
+                let need_reconcile = verify.needs_reconcile(include_known);
+                let stale_hashes = verify.stale_hashes.clone();
+                if need_reconcile {
+                    app.pending_reconcile_missing = true;
+                    app.reconcile_include_known |= include_known;
+                    app.last_verify = if app.scanning { None } else { Some(verify) };
+                }
+                if !stale_hashes.is_empty() {
+                    app.spawn_fingerprint_job(stale_hashes, cx);
+                }
+                app.reload_active_dir_children(cx);
+                app.refresh_all(cx);
+                app.sync_watcher_dirs(cx);
+                if always_scan || need_reconcile {
+                    app.spawn_background_scan(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_watcher(&mut self, cx: &mut Context<Self>) {
@@ -1534,12 +1721,36 @@ impl TaggyApp {
         let root = ws.root().to_path_buf();
         let ignores = ws.config().ignore_patterns.clone();
         let initial_dirs = self.desired_watch_dirs();
-        let Ok((watcher, rx)) =
-            WorkspaceWatcher::start(root, ignores, initial_dirs, Duration::from_millis(320))
-        else {
-            return;
+        let (watcher, rx) = match WorkspaceWatcher::start(
+            root,
+            ignores,
+            initial_dirs,
+            Duration::from_millis(320),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                crate::logging::warn(format!("workspace watcher failed to start: {err}"));
+                self.set_flash(
+                    FlashSeverity::Warn,
+                    format!("File watcher unavailable: {err}"),
+                    cx,
+                );
+                return;
+            }
         };
+        let hit_limit = watcher.watch_limit_reached();
         self.watcher = Some(watcher);
+        if hit_limit && !self.watch_limit_warned {
+            self.watch_limit_warned = true;
+            crate::logging::warn(
+                "workspace watcher hit OS directory watch limit; some external changes may require manual rescan",
+            );
+            self.set_flash(
+                FlashSeverity::Warn,
+                "Folder watch limit reached; some external changes may require Rescan",
+                cx,
+            );
+        }
         let epoch = self.watcher_epoch;
 
         let (atx, arx) = async_channel::unbounded::<WatchEvent>();
@@ -1554,13 +1765,33 @@ impl TaggyApp {
         cx.spawn(async move |this, cx| {
             while let Ok(first) = arx.recv().await {
                 let mut fs_paths = Vec::new();
+                let mut rescan_reason: Option<String> = None;
                 for ev in std::iter::once(first).chain(std::iter::from_fn(|| arx.try_recv().ok())) {
                     match ev {
                         WatchEvent::FsChanged(paths) => {
                             fs_paths.extend(paths);
                         }
-                        WatchEvent::RescanNeeded { .. } => {}
+                        WatchEvent::RescanNeeded { reason } => {
+                            rescan_reason = Some(reason);
+                        }
                     }
+                }
+
+                if let Some(reason) = rescan_reason {
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if app.watcher_epoch != epoch {
+                                return false;
+                            }
+                            app.handle_watch_rescan_needed(&reason, cx);
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                    continue;
                 }
 
                 // Extract root/config snapshot to stat changed paths off the UI thread.
@@ -1619,40 +1850,37 @@ impl TaggyApp {
                             app.preview.invalidate_path(rel);
                         }
                         let invalidated = app.index.apply_fs_patches(patches);
-                        let mut need_verify =
-                            touched_managed || (has_missing_entries && has_upsert);
+                        let mut need_verify = touched_managed;
                         if let Some(ws) = &app.workspace {
                             let managed = &ws.state().present_path_to_entry;
                             for rel in &invalidated {
-                                let _ = ws.delete_media_meta(rel);
+                                if let Err(err) = ws.delete_media_meta(rel) {
+                                    crate::logging::warn(format!(
+                                        "delete_media_meta failed for {rel}: {err}"
+                                    ));
+                                }
                                 app.preview.invalidate_path(rel);
                                 if managed.contains_key(rel) {
                                     need_verify = true;
                                 }
                             }
                         }
-                        let include_known = has_missing_entries && has_upsert;
-                        let mut stale_hashes = Vec::new();
-                        let mut need_scan = false;
-                        if need_verify
-                            && let Some(ws) = &mut app.workspace
-                            && let Ok(v) = ws.verify_managed()
-                        {
-                            need_scan = v.needs_reconcile(include_known);
-                            stale_hashes = v.stale_hashes.clone();
-                            if need_scan {
-                                app.last_verify = if app.scanning { None } else { Some(v) };
+                        let missing_upsert_trigger = has_missing_entries && has_upsert;
+                        let mut allow_missing_rescan = false;
+                        if missing_upsert_trigger {
+                            let now = Instant::now();
+                            if app.last_missing_rescan.is_none_or(|prev| {
+                                now.duration_since(prev) >= WATCHER_RESCAN_COOLDOWN
+                            }) {
+                                app.last_missing_rescan = Some(now);
+                                allow_missing_rescan = true;
+                                need_verify = true;
                             }
                         }
-                        app.reload_active_dir_children();
+                        app.reload_active_dir_children(cx);
                         app.refresh_items(cx);
-                        if !stale_hashes.is_empty() {
-                            app.spawn_fingerprint_job(stale_hashes, cx);
-                        }
-                        if need_scan {
-                            app.pending_reconcile_missing = true;
-                            app.reconcile_include_known |= include_known;
-                            app.spawn_background_scan(cx);
+                        if need_verify {
+                            app.spawn_background_verify(allow_missing_rescan, false, cx);
                         }
                         cx.notify();
                         true
@@ -1688,8 +1916,9 @@ impl TaggyApp {
             let _ = this.update(cx, |app, _| {
                 if app.reconcile_epoch == epoch
                     && let Some(ws) = &mut app.workspace
+                    && let Err(err) = ws.apply_computed_fingerprints(&fps)
                 {
-                    let _ = ws.apply_computed_fingerprints(&fps);
+                    crate::logging::warn(format!("apply_computed_fingerprints failed: {err}"));
                 }
             });
         })
@@ -1705,6 +1934,7 @@ impl TaggyApp {
             return;
         }
         let cancel = self.scan_cancel.clone();
+        let cancel_check = cancel.clone();
         self.scan_epoch += 1;
         let epoch = self.scan_epoch;
         self.scanning = true;
@@ -1712,21 +1942,42 @@ impl TaggyApp {
         let root = ws.root().to_path_buf();
         let cfg = ws.config().clone();
         cx.spawn(async move |this, cx| {
-            let scanned = cx
+            let (scanned, pos, live_paths) = cx
                 .background_executor()
-                .spawn(async move { scan_workspace_parallel(&root, &cfg, &cancel) })
+                .spawn(async move {
+                    let scanned = scan_workspace_parallel(&root, &cfg, &cancel);
+                    let mut pos: HashMap<String, usize> = HashMap::with_capacity(scanned.len());
+                    let mut live_paths: HashSet<String> = HashSet::with_capacity(scanned.len());
+                    for (i, s) in scanned.iter().enumerate() {
+                        pos.insert(s.rel_path.clone(), i);
+                        live_paths.insert(s.rel_path.clone());
+                    }
+                    (scanned, pos, live_paths)
+                })
                 .await;
-            let pos: HashMap<String, usize> = scanned
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (s.rel_path.clone(), i))
-                .collect();
             let _ = this.update(cx, |app, cx| {
                 if app.scan_epoch != epoch {
                     return;
                 }
                 app.scanning = false;
                 app.index.replace_scanned(scanned, pos);
+
+                if !cancel_check.load(Ordering::Relaxed)
+                    && let Some(ws) = &mut app.workspace
+                {
+                    match ws.prune_orphan_media_meta(&live_paths) {
+                        Ok(pruned) if pruned > 0 => {
+                            app.index
+                                .media_meta_cache
+                                .retain(|k, _| live_paths.contains(k));
+                            app.index.meta_cache.retain(|k, _| live_paths.contains(k));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            crate::logging::warn(format!("prune_orphan_media_meta failed: {err}"));
+                        }
+                    }
+                }
 
                 if app.rescan_requested {
                     app.rescan_requested = false;
@@ -1762,8 +2013,13 @@ impl TaggyApp {
             Some(v) => ws.prepare_reconcile_missing_from_verify(v, include_known),
             None => ws.prepare_reconcile_missing(include_known),
         };
-        let Ok(input) = input_res else {
-            return;
+        let input = match input_res {
+            Ok(i) => i,
+            Err(err) => {
+                crate::logging::warn(format!("prepare_reconcile_missing failed: {err}"));
+                self.set_flash(FlashSeverity::Error, format!("Reconcile failed: {err}"), cx);
+                return;
+            }
         };
         if input.is_empty() {
             return;
@@ -1810,6 +2066,7 @@ impl TaggyApp {
                             }
                         }
                         Err(err) => {
+                            crate::logging::error(format!("apply_reconcile_plan failed: {err}"));
                             app.set_flash(FlashSeverity::Error, err.to_string(), cx);
                         }
                     }
@@ -1817,9 +2074,9 @@ impl TaggyApp {
                 if !stale_hashes.is_empty() {
                     app.spawn_fingerprint_job(stale_hashes, cx);
                 }
-                app.reload_active_dir_children();
+                app.reload_active_dir_children(cx);
                 app.refresh_all(cx);
-                app.sync_watcher_dirs();
+                app.sync_watcher_dirs(cx);
                 cx.notify();
             });
         })
@@ -1827,36 +2084,24 @@ impl TaggyApp {
     }
 
     pub fn reconcile_now(&mut self, cx: &mut Context<Self>) {
-        let Some(ws) = &mut self.workspace else {
+        if self.workspace.is_none() {
             return;
-        };
-        let verify = ws.verify_managed().unwrap_or_default();
-        self.pending_reconcile_missing = verify.needs_reconcile(true);
-        self.reconcile_include_known = true;
-        let stale_hashes = verify.stale_hashes.clone();
-        self.last_verify = if self.pending_reconcile_missing && !self.scanning {
-            Some(verify)
-        } else {
-            None
-        };
-        if !stale_hashes.is_empty() {
-            self.spawn_fingerprint_job(stale_hashes, cx);
         }
         self.index.meta_cache.clear();
-        self.reload_active_dir_children();
         self.preview.invalidate_all_thumbs();
-        self.refresh_all(cx);
-        self.sync_watcher_dirs();
-        self.spawn_background_scan(cx);
+        self.spawn_background_verify(true, true, cx);
         cx.notify();
     }
 
-    fn store_dir_children(&mut self, parent_key: String, kids: Vec<String>) {
-        if let Some(ws) = &self.workspace {
-            for kid in &kids {
-                let has = ws.dir_has_child_dirs(kid);
-                self.dir_has_children.insert(kid.clone(), has);
-            }
+    fn store_dir_children_with_flags(
+        &mut self,
+        parent_key: String,
+        kids_with_flags: Vec<(String, bool)>,
+    ) {
+        let mut kids = Vec::with_capacity(kids_with_flags.len());
+        for (kid, has) in kids_with_flags {
+            self.dir_has_children.insert(kid.clone(), has);
+            kids.push(kid);
         }
         if !parent_key.is_empty() {
             self.dir_has_children
@@ -1866,24 +2111,46 @@ impl TaggyApp {
         self.rebuild_dir_rows();
     }
 
-    pub fn reload_root_dirs(&mut self) {
-        if let Some(ws) = &self.workspace {
-            let kids = ws.list_child_dirs(None).unwrap_or_default();
-            self.store_dir_children(String::new(), kids);
-        }
+    fn spawn_load_dir_children(&mut self, parent_key: String, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        let cfg = ws.config().clone();
+        let epoch = self.dir_load_epoch;
+        let parent_for_bg = (!parent_key.is_empty()).then(|| parent_key.clone());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    list_child_dirs_with_children(&root, &cfg, parent_for_bg.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.dir_load_epoch != epoch {
+                    return;
+                }
+                match res {
+                    Ok(kids) => {
+                        app.store_dir_children_with_flags(parent_key, kids);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        crate::logging::warn(format!("list_child_dirs failed: {err}"));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
-    pub(crate) fn reload_active_dir_children(&mut self) {
-        if let Some(ws) = &self.workspace {
-            let key = self.active_dir.clone().unwrap_or_default();
-            let dir_arg = if key.is_empty() {
-                None
-            } else {
-                Some(key.as_str())
-            };
-            let kids = ws.list_child_dirs(dir_arg).unwrap_or_default();
-            self.store_dir_children(key, kids);
-        }
+    pub fn reload_root_dirs(&mut self, cx: &mut Context<Self>) {
+        self.spawn_load_dir_children(String::new(), cx);
+    }
+
+    pub(crate) fn reload_active_dir_children(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_dir.clone().unwrap_or_default();
+        self.spawn_load_dir_children(key, cx);
     }
 
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
@@ -1958,18 +2225,77 @@ impl TaggyApp {
         };
         let search_text = self.search_input.read(cx).value().trim().to_string();
 
-        // Case 1: Pure lazy directory browse (instant single-level read_dir + DomainState tags).
+        // Case 1: Pure lazy directory browse (single-level read_dir + DomainState tags).
         if self.filter_chips.is_empty() && self.special_terms.is_empty() && search_text.is_empty() {
-            self.items = ws
-                .read_dir_merged(self.active_dir.as_deref(), self.sort_order)
-                .unwrap_or_default();
-            self.query_truncated = false;
-            self.query_total_matched = self.items.len();
-            self.last_query_warning = None;
-            self.clamp_selection();
-            self.sync_preview_with_focus(cx);
-            return;
+            self.browse_epoch = self.browse_epoch.wrapping_add(1);
+            let browse_epoch = self.browse_epoch;
+            #[cfg(test)]
+            {
+                let _ = browse_epoch;
+                match ws.read_dir_merged(self.active_dir.as_deref(), self.sort_order) {
+                    Ok(items) => {
+                        self.items = items;
+                    }
+                    Err(err) => {
+                        crate::logging::warn(format!("read_dir_merged failed: {err}"));
+                        self.items.clear();
+                    }
+                }
+                self.query_truncated = false;
+                self.query_total_matched = self.items.len();
+                self.last_query_warning = None;
+                self.clamp_selection();
+                self.sync_preview_with_focus(cx);
+                return;
+            }
+            #[cfg(not(test))]
+            {
+                let root = ws.root().to_path_buf();
+                let cfg = ws.config().clone();
+                let active_dir = self.active_dir.clone();
+                let sort_order = self.sort_order;
+                self.query_truncated = false;
+                self.last_query_warning = None;
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            taggy_core::read_dir_raw(&root, &cfg, active_dir.as_deref())
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.browse_epoch != browse_epoch || !app.is_browse_mode(cx) {
+                            return;
+                        }
+                        match res {
+                            Ok((norm_dir, raw)) => {
+                                if let Some(ws) = &app.workspace {
+                                    app.items =
+                                        ws.merge_dir_entries(norm_dir.as_deref(), raw, sort_order);
+                                    app.query_truncated = false;
+                                    app.query_total_matched = app.items.len();
+                                    app.clamp_selection();
+                                    app.sync_preview_with_focus(cx);
+                                    cx.notify();
+                                }
+                            }
+                            Err(err) => {
+                                crate::logging::warn(format!("read_dir_raw failed: {err}"));
+                                app.set_flash(
+                                    FlashSeverity::Warn,
+                                    format!("Failed to read folder: {err}"),
+                                    cx,
+                                );
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
         }
+        self.browse_epoch = self.browse_epoch.wrapping_add(1);
 
         let (mut spec, warnings) = if search_text.is_empty() {
             (QuerySpec::all(), Vec::new())
@@ -2069,8 +2395,10 @@ impl TaggyApp {
         let root = ws.root().to_path_buf();
         let rows: Vec<MediaDimsRow> = probe_media_batch(&root, &rels, need_dims);
         let to_persist = self.index.apply_probed_rows(rows, need_dims);
-        if !to_persist.is_empty() {
-            let _ = ws.upsert_media_dims(&to_persist);
+        if !to_persist.is_empty()
+            && let Err(err) = ws.upsert_media_dims(&to_persist)
+        {
+            crate::logging::warn(format!("upsert_media_dims failed: {err}"));
         }
     }
 
@@ -2098,8 +2426,9 @@ impl TaggyApp {
                 let to_persist = app.index.apply_probed_rows(rows, need_dims);
                 if !to_persist.is_empty()
                     && let Some(ws) = &mut app.workspace
+                    && let Err(err) = ws.upsert_media_dims(&to_persist)
                 {
-                    let _ = ws.upsert_media_dims(&to_persist);
+                    crate::logging::warn(format!("upsert_media_dims failed: {err}"));
                 }
                 app.refresh_items(cx);
                 cx.notify();
@@ -2223,11 +2552,8 @@ impl TaggyApp {
 
     pub fn toggle_dir_expanded(&mut self, rel_path: String, cx: &mut Context<Self>) {
         if !self.expanded_dirs.remove(&rel_path) {
-            if !self.loaded_dir_children.contains_key(&rel_path)
-                && let Some(ws) = &self.workspace
-            {
-                let kids = ws.list_child_dirs(Some(&rel_path)).unwrap_or_default();
-                self.store_dir_children(rel_path.clone(), kids);
+            if !self.loaded_dir_children.contains_key(&rel_path) {
+                self.spawn_load_dir_children(rel_path.clone(), cx);
             }
             self.expanded_dirs.insert(rel_path);
         }
@@ -2311,7 +2637,7 @@ impl TaggyApp {
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.refresh_items(cx);
-        self.sync_watcher_dirs();
+        self.sync_watcher_dirs(cx);
         cx.notify();
     }
 
@@ -2323,7 +2649,7 @@ impl TaggyApp {
         }
         self.preview.cancel_pending_thumbs();
         self.refresh_items(cx);
-        self.sync_watcher_dirs();
+        self.sync_watcher_dirs(cx);
         cx.notify();
     }
 
@@ -2336,7 +2662,7 @@ impl TaggyApp {
         self.active_dir = next;
         self.preview.cancel_pending_thumbs();
         self.refresh_items(cx);
-        self.sync_watcher_dirs();
+        self.sync_watcher_dirs(cx);
         cx.notify();
     }
 
@@ -2485,7 +2811,7 @@ impl TaggyApp {
                     self.active_dir = Some(item.rel_path);
                     self.preview.cancel_pending_thumbs();
                     self.refresh_items(cx);
-                    self.sync_watcher_dirs();
+                    self.sync_watcher_dirs(cx);
                     cx.notify();
                 }
             }
@@ -2723,8 +3049,10 @@ impl TaggyApp {
             let _ = this.update(cx, |app, cx| {
                 if let Some(meta) = result.probed_meta {
                     app.index.upsert_media_meta_entry(rel_check.clone(), meta);
-                    if let Some(ws) = &mut app.workspace {
-                        let _ = ws.upsert_media_meta(&[(rel_check.clone(), meta)]);
+                    if let Some(ws) = &mut app.workspace
+                        && let Err(err) = ws.upsert_media_meta(&[(rel_check.clone(), meta)])
+                    {
+                        crate::logging::warn(format!("upsert_media_meta failed: {err}"));
                     }
                 }
                 if app.preview.preview_epoch == epoch
@@ -2977,12 +3305,13 @@ impl TaggyApp {
             self.active_dir = Some(item.rel_path);
             self.preview.cancel_pending_thumbs();
             self.refresh_items(cx);
-            self.sync_watcher_dirs();
+            self.sync_watcher_dirs(cx);
             cx.notify();
             return;
         }
-        let abs = join_rel_path(ws.root(), &item.rel_path);
+        let abs = crate::platform::display_path(&join_rel_path(ws.root(), &item.rel_path));
         if let Err(err) = open::that(&abs) {
+            crate::logging::warn(format!("open::that failed for {}: {err}", abs.display()));
             self.set_flash(FlashSeverity::Error, err.to_string(), cx);
             cx.notify();
         }
@@ -3058,77 +3387,127 @@ impl TaggyApp {
         let Some(ws) = &mut self.workspace else {
             return;
         };
-        let mut trashed = 0usize;
+        let root = ws.root().to_path_buf();
         let mut purged = 0usize;
-        let mut removed_paths = Vec::new();
-        let mut failed = 0usize;
-        let mut last_err: Option<String> = None;
+        let mut purge_failed = 0usize;
+        let mut last_purge_err: Option<String> = None;
         for eid in purge_ids {
             match ws.purge_missing(eid) {
                 Ok(()) => purged += 1,
                 Err(err) => {
-                    failed += 1;
-                    last_err = Some(err.to_string());
+                    crate::logging::warn(format!("purge_missing({eid}) failed: {err}"));
+                    purge_failed += 1;
+                    last_purge_err = Some(err.to_string());
                 }
             }
         }
-        for rel in trash_paths {
-            let abs = join_rel_path(ws.root(), &rel);
-            match trash::delete(&abs) {
-                Ok(()) => {
-                    removed_paths.push(rel);
-                    trashed += 1;
-                }
-                Err(err) => {
-                    failed += 1;
-                    last_err = Some(err.to_string());
-                }
+
+        if trash_paths.is_empty() {
+            if purged > 0 {
+                self.reconcile_now(cx);
+                self.refresh_all(cx);
             }
-        }
-        if trashed > 0 || purged > 0 {
-            for rel in &removed_paths {
-                self.index.remove(rel);
-                self.index.invalidate_media_caches(rel);
-                self.preview.invalidate_path(rel);
+            if purge_failed > 0 {
+                let msg = format!(
+                    "completed {purged}, failed {purge_failed}: {}",
+                    last_purge_err.unwrap_or_default()
+                );
+                self.set_flash(FlashSeverity::Error, msg, cx);
+            } else if purged > 0 {
+                self.set_undoable_flash(
+                    FlashSeverity::Info,
+                    if purged == 1 {
+                        "purged 1 missing record".to_string()
+                    } else {
+                        format!("purged {purged} missing records")
+                    },
+                    cx,
+                );
             }
-            self.reconcile_now(cx);
-            self.refresh_all(cx);
+            cx.notify();
+            return;
         }
-        if failed > 0 {
-            let msg = format!(
-                "completed {}, failed {failed}: {}",
-                trashed + purged,
-                last_err.unwrap_or_default()
-            );
-            self.set_flash(FlashSeverity::Error, msg, cx);
-        } else if trashed > 0 && purged > 0 {
-            self.set_flash(
-                FlashSeverity::Info,
-                format!("trashed {trashed}, purged {purged}"),
-                cx,
-            );
-        } else if purged > 0 {
-            self.set_undoable_flash(
-                FlashSeverity::Info,
-                if purged == 1 {
-                    "purged 1 missing record".to_string()
-                } else {
-                    format!("purged {purged} missing records")
-                },
-                cx,
-            );
-        } else if trashed > 0 {
-            self.set_flash(
-                FlashSeverity::Info,
-                if trashed == 1 {
-                    "trashed 1 item".to_string()
-                } else {
-                    format!("trashed {trashed} items")
-                },
-                cx,
-            );
-        }
-        cx.notify();
+
+        let epoch = self.open_epoch;
+        cx.spawn(async move |this, cx| {
+            let (removed_paths, trash_failed, last_trash_err) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut removed = Vec::new();
+                    let mut failed = 0usize;
+                    let mut last_err = None;
+                    for rel in trash_paths {
+                        let abs = join_rel_path(&root, &rel);
+                        match trash::delete(&abs) {
+                            Ok(()) => removed.push(rel),
+                            Err(err) => {
+                                crate::logging::warn(format!(
+                                    "trash::delete failed for {}: {err}",
+                                    abs.display()
+                                ));
+                                failed += 1;
+                                last_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                    (removed, failed, last_err)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.open_epoch != epoch {
+                    return;
+                }
+                let trashed = removed_paths.len();
+                let failed = purge_failed + trash_failed;
+                let last_err = last_trash_err.or(last_purge_err);
+                if trashed > 0 || purged > 0 {
+                    for rel in &removed_paths {
+                        app.index.remove(rel);
+                        app.index.invalidate_media_caches(rel);
+                        app.preview.invalidate_path(rel);
+                    }
+                    app.reconcile_now(cx);
+                    app.refresh_all(cx);
+                }
+                if failed > 0 {
+                    let msg = format!(
+                        "completed {}, failed {failed}: {}",
+                        trashed + purged,
+                        last_err.unwrap_or_default()
+                    );
+                    app.set_flash(FlashSeverity::Error, msg, cx);
+                } else if trashed > 0 && purged > 0 {
+                    app.set_flash(
+                        FlashSeverity::Info,
+                        format!("trashed {trashed}, purged {purged}"),
+                        cx,
+                    );
+                } else if purged > 0 {
+                    app.set_undoable_flash(
+                        FlashSeverity::Info,
+                        if purged == 1 {
+                            "purged 1 missing record".to_string()
+                        } else {
+                            format!("purged {purged} missing records")
+                        },
+                        cx,
+                    );
+                } else if trashed > 0 {
+                    app.set_flash(
+                        FlashSeverity::Info,
+                        if trashed == 1 {
+                            "trashed 1 item".to_string()
+                        } else {
+                            format!("trashed {trashed} items")
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn copy_selected_paths(&mut self, cx: &mut Context<Self>) {
@@ -3139,7 +3518,7 @@ impl TaggyApp {
         let paths: Vec<PathBuf> = targets
             .into_iter()
             .filter(|i| i.status == EntryStatus::Present)
-            .map(|i| join_rel_path(ws.root(), &i.rel_path))
+            .map(|i| crate::platform::display_path(&join_rel_path(ws.root(), &i.rel_path)))
             .collect();
         if paths.is_empty() {
             return;
@@ -3170,7 +3549,11 @@ impl TaggyApp {
         };
         let paths: Vec<String> = targets
             .into_iter()
-            .map(|(_, rel, _)| join_rel_path(ws.root(), &rel).display().to_string())
+            .map(|(_, rel, _)| {
+                crate::platform::display_path(&join_rel_path(ws.root(), &rel))
+                    .display()
+                    .to_string()
+            })
             .collect();
         if paths.is_empty() {
             return;
@@ -3202,31 +3585,20 @@ impl TaggyApp {
             return;
         }
         let abs = join_rel_path(ws.root(), &item.rel_path);
-        if !abs.exists() {
-            self.set_flash(FlashSeverity::Warn, "path does not exist on disk", cx);
-            cx.notify();
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        let res = {
-            use std::os::windows::process::CommandExt;
-            std::process::Command::new("explorer")
-                .raw_arg(format!("/select,\"{}\"", abs.display()))
-                .spawn()
-                .map(|_| ())
-        };
-        #[cfg(target_os = "macos")]
-        let res = std::process::Command::new("open")
-            .arg("-R")
-            .arg(&abs)
-            .spawn()
-            .map(|_| ());
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let res = open::that(abs.parent().unwrap_or(ws.root()));
-        if let Err(err) = res {
-            self.set_flash(FlashSeverity::Error, format!("reveal failed: {err}"), cx);
-            cx.notify();
-        }
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::platform::reveal_path_on_disk(&abs) })
+                .await;
+            if let Err(err) = res {
+                crate::logging::warn(format!("reveal in file manager failed: {err}"));
+                let _ = this.update(cx, |app, cx| {
+                    app.set_flash(FlashSeverity::Error, err, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     // -------------------------------------------------------------------------
@@ -3256,13 +3628,14 @@ impl TaggyApp {
                 self.prune_stale_tag_ui_state();
                 self.refresh_all(cx);
                 self.refresh_preview(cx);
-                self.sync_watcher_dirs();
+                self.sync_watcher_dirs(cx);
                 self.set_flash(FlashSeverity::Info, format!("Undid: {label}"), cx);
             }
             Ok(None) => {
                 self.set_flash(FlashSeverity::Info, "Nothing to undo", cx);
             }
             Err(err) => {
+                crate::logging::warn(format!("undo failed: {err}"));
                 self.set_flash(FlashSeverity::Error, err.to_string(), cx);
             }
         }
@@ -3279,13 +3652,14 @@ impl TaggyApp {
                 self.prune_stale_tag_ui_state();
                 self.refresh_all(cx);
                 self.refresh_preview(cx);
-                self.sync_watcher_dirs();
+                self.sync_watcher_dirs(cx);
                 self.set_flash(FlashSeverity::Info, format!("Redid: {label}"), cx);
             }
             Ok(None) => {
                 self.set_flash(FlashSeverity::Info, "Nothing to redo", cx);
             }
             Err(err) => {
+                crate::logging::warn(format!("redo failed: {err}"));
                 self.set_flash(FlashSeverity::Error, err.to_string(), cx);
             }
         }
@@ -3384,7 +3758,7 @@ impl TaggyApp {
 
         if !applied_tags.is_empty() {
             self.refresh_all(cx);
-            self.sync_watcher_dirs();
+            self.sync_watcher_dirs(cx);
             if !fp_jobs.is_empty() {
                 self.spawn_fingerprint_job(fp_jobs, cx);
             }
@@ -3467,7 +3841,7 @@ impl TaggyApp {
             }
         }
         self.refresh_all(cx);
-        self.sync_watcher_dirs();
+        self.sync_watcher_dirs(cx);
         if !fp_jobs.is_empty() {
             self.spawn_fingerprint_job(fp_jobs, cx);
         }
@@ -3521,9 +3895,9 @@ impl TaggyApp {
                     self.preview.rel_path = None;
                 }
             }
-            self.reload_active_dir_children();
+            self.reload_active_dir_children(cx);
             self.refresh_all(cx);
-            self.sync_watcher_dirs();
+            self.sync_watcher_dirs(cx);
             if let Some(err) = last_err {
                 self.set_flash(
                     FlashSeverity::Warn,
@@ -3647,7 +4021,7 @@ impl TaggyApp {
             }
         }
         self.refresh_all(cx);
-        self.sync_watcher_dirs();
+        self.sync_watcher_dirs(cx);
         if !fp_jobs.is_empty() {
             self.spawn_fingerprint_job(fp_jobs, cx);
         }

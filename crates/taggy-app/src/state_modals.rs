@@ -202,7 +202,7 @@ impl TaggyApp {
                     found = self.items.iter().position(|i| i.rel_path == rel_path);
                 }
 
-                self.sync_watcher_dirs();
+                self.sync_watcher_dirs(cx);
                 if let Some(idx) = found {
                     let key = ItemKey::from_browse(&self.items[idx]);
                     self.selected_keys.clear();
@@ -332,7 +332,7 @@ impl TaggyApp {
                     match ws.relink_missing(eid, &trimmed) {
                         Ok(()) => {
                             self.refresh_all(cx);
-                            self.sync_watcher_dirs();
+                            self.sync_watcher_dirs(cx);
                             self.set_flash(
                                 FlashSeverity::Info,
                                 format!("relinked → {trimmed}"),
@@ -558,7 +558,7 @@ impl TaggyApp {
                                         app.modal = ModalKind::None;
                                     }
                                     app.refresh_all(cx);
-                                    app.sync_watcher_dirs();
+                                    app.sync_watcher_dirs(cx);
                                     app.set_flash(
                                         FlashSeverity::Info,
                                         format!("relinked → {rel}"),
