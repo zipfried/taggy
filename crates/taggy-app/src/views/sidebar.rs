@@ -106,8 +106,12 @@ pub fn render_sidebar(
                         cx.listener(|this, _, _, cx| {
                             this.filter_chips.clear();
                             this.special_terms.clear();
-                            this.refresh_items(cx);
-                            cx.notify();
+                            if this.active_dir.is_some() {
+                                this.set_active_dir(None, cx);
+                            } else {
+                                this.refresh_items(cx);
+                                cx.notify();
+                            }
                         }),
                     ))
                     .child(smart_filter_row(

@@ -110,23 +110,28 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                     .gap_1()
                     .px_1()
                     .rounded(px(3.0))
-                    .cursor_pointer()
                     .text_color(p.accent)
-                    .hover(move |s| s.bg(p.control_hover))
-                    .tooltip(text_tooltip_with_kbd(
-                        "Rescan & reconcile workspace",
-                        reconcile_kbd,
-                    ))
+                    .when(scanning, |s| {
+                        s.tooltip(text_tooltip("Workspace scan in progress…"))
+                    })
+                    .when(!scanning, |s| {
+                        s.cursor_pointer()
+                            .hover(move |h| h.bg(p.control_hover))
+                            .tooltip(text_tooltip_with_kbd(
+                                "Rescan & reconcile workspace",
+                                reconcile_kbd,
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reconcile_now(cx);
+                            }))
+                    })
                     .child(
                         Spinner::new()
                             .icon(IconName::LoaderCircle)
                             .with_size(Size::Size(px(11.0)))
                             .color(p.accent),
                     )
-                    .child(label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reconcile_now(cx);
-                    })),
+                    .child(label),
             )
         })
         .child(div().flex_1())

@@ -2437,11 +2437,11 @@ fn thumbnail_cache_validates_meta_invalidates_and_tracks_renamed_content(cx: &mu
 
     app.update(cx, |app, cx| {
         app.reconcile_now(cx);
-        assert!(app.preview.thumb_paths.is_empty());
     });
     cx.run_until_parked();
 
     app.update(cx, |app, cx| {
+        assert!(app.preview.get_thumb("2.png", None, None).is_none());
         let len = app.items.len();
         assert_eq!(len, 2);
         app.request_thumbnails_for_slice(0..len, cx);
@@ -2720,5 +2720,262 @@ fn refresh_preview_uses_ram_media_meta_cache_first_and_debounces_rapid_navigatio
             }
             other => panic!("expected Video preview from RAM media_meta_cache, got {other:?}"),
         }
+    });
+}
+
+#[gpui_kit::test]
+fn set_active_dir_is_idempotent_and_explicit_none_resets_to_root(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("vocals");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("lead.wav"), b"l").unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        app.set_active_dir(Some("vocals".into()), cx);
+        assert_eq!(app.active_dir.as_deref(), Some("vocals"));
+
+        // M8: Clicking an already-active folder stays in that folder instead of jumping to root.
+        app.set_active_dir(Some("vocals".into()), cx);
+        assert_eq!(app.active_dir.as_deref(), Some("vocals"));
+
+        // Explicit root reset still returns to workspace root.
+        app.set_active_dir(None, cx);
+        assert_eq!(app.active_dir, None);
+    });
+}
+
+#[gpui_kit::test]
+fn move_modal_cursor_scrolls_modal_list_into_view_and_wraps(cx: &mut TestAppContext) {
+    use crate::model::{LauncherMode, ModalKind};
+
+    let dir = tempdir().unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            app.open_modal(ModalKind::Launcher(LauncherMode::Commands), "", window, cx);
+        });
+        // Render one frame so GPUI lays out `cmd-list` and computes `modal_scroll` bounds/max_offset.
+        window.draw(cx).clear(cx);
+    });
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let count = app.modal_item_count(cx);
+            assert!(
+                count > 12,
+                "expected >12 commands to overflow 300px viewport, got {count}"
+            );
+            assert_eq!(f32::from(app.modal_scroll.offset().y), 0.0);
+
+            // Moving cursor to the last visible command (past 300px / 28px ≈ 10 rows) must scroll down.
+            for _ in 0..(count - 1) {
+                app.move_modal_cursor(1, cx);
+            }
+            assert_eq!(app.modal_cursor, count - 1);
+            let scrolled_y = f32::from(app.modal_scroll.offset().y);
+            assert!(
+                scrolled_y < 0.0,
+                "expected modal_scroll to scroll down for cursor {}, got offset y={scrolled_y}",
+                count - 1
+            );
+
+            // Wrapping back to top (cursor 0) must scroll back to y == 0.
+            app.move_modal_cursor(1, cx);
+            assert_eq!(app.modal_cursor, 0);
+            assert_eq!(f32::from(app.modal_scroll.offset().y), 0.0);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn reconcile_now_preserves_unchanged_caches_and_invalidates_only_changed(cx: &mut TestAppContext) {
+    use crate::state::CachedThumb;
+
+    let dir = tempdir().unwrap();
+    let keep = dir.path().join("keep.png");
+    let changed = dir.path().join("changed.png");
+    let removed = dir.path().join("removed.png");
+    image::RgbImage::new(8, 8).save(&keep).unwrap();
+    image::RgbImage::new(8, 8).save(&changed).unwrap();
+    image::RgbImage::new(8, 8).save(&removed).unwrap();
+
+    let stat_of = |p: &std::path::Path| -> (u64, i64) {
+        let m = std::fs::symlink_metadata(p).unwrap();
+        let mt = m
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        (m.len(), mt)
+    };
+    let (keep_sz, keep_mt) = stat_of(&keep);
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+    });
+    cx.run_until_parked();
+
+    app.update(cx, |app, _| {
+        app.index
+            .meta_cache
+            .insert("keep.png".into(), (keep_sz, keep_mt));
+        app.index.meta_cache.insert("changed.png".into(), (1, 1));
+        app.index.meta_cache.insert("removed.png".into(), (1, 1));
+
+        app.preview.thumb_paths.insert(
+            "keep.png".into(),
+            CachedThumb {
+                path: std::path::PathBuf::from("keep_thumb.png"),
+                size: keep_sz,
+                mtime_ms: keep_mt,
+            },
+        );
+        app.preview.thumb_paths.insert(
+            "changed.png".into(),
+            CachedThumb {
+                path: std::path::PathBuf::from("changed_thumb.png"),
+                size: 1,
+                mtime_ms: 1,
+            },
+        );
+        app.preview.thumb_paths.insert(
+            "removed.png".into(),
+            CachedThumb {
+                path: std::path::PathBuf::from("removed_thumb.png"),
+                size: 1,
+                mtime_ms: 1,
+            },
+        );
+    });
+
+    std::fs::remove_file(&removed).unwrap();
+
+    app.update(cx, |app, cx| {
+        app.reconcile_now(cx);
+    });
+    cx.run_until_parked();
+
+    app.update(cx, |app, _| {
+        // M10: Unchanged file stays warm in both meta_cache and thumb_paths.
+        assert_eq!(
+            app.index.meta_cache.get("keep.png"),
+            Some(&(keep_sz, keep_mt))
+        );
+        assert_eq!(
+            app.preview
+                .get_thumb("keep.png", Some(keep_sz), Some(keep_mt)),
+            Some(std::path::PathBuf::from("keep_thumb.png"))
+        );
+        // Changed and deleted entries are invalidated.
+        assert!(!app.index.meta_cache.contains_key("changed.png"));
+        assert!(!app.index.meta_cache.contains_key("removed.png"));
+        assert!(app.preview.get_thumb("changed.png", None, None).is_none());
+        assert!(app.preview.get_thumb("removed.png", None, None).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn undoable_mutations_emit_undo_flash_and_error_flash_lasts_8s(cx: &mut TestAppContext) {
+    use crate::model::FlashSeverity;
+    use crate::state::{FLASH_ERROR_DURATION, FLASH_INFO_DURATION};
+    use taggy_core::{DeleteTagMode, EntryKind};
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.wav"), b"a").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            let ws = app.workspace.as_mut().unwrap();
+            let parent = ws.ensure_tag_path("audio").unwrap();
+            let child = ws.ensure_tag_path("audio/kick").unwrap();
+            let other = ws.ensure_tag_path("other").unwrap();
+            app.refresh_all(cx);
+
+            // tag_dragged_items -> undoable flash
+            app.tag_dragged_items(&[(None, "a.wav".into(), EntryKind::File)], child, cx);
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            let eid = app
+                .items
+                .iter()
+                .find(|i| i.rel_path == "a.wav")
+                .unwrap()
+                .entry_id
+                .unwrap();
+
+            // promote_entry_tag -> undoable flash
+            app.promote_entry_tag(eid, child, cx);
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            // untag_entry -> undoable flash
+            app.untag_entry(eid, parent, cx);
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            // rename_tag -> undoable flash
+            app.rename_tag(other, "renamed", cx);
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            // recolor_tag -> undoable flash
+            app.recolor_tag(other, Some("#ff0000".into()), cx);
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            // create_divider -> undoable flash
+            let div_id = app.create_divider(None, None, cx).unwrap();
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            // move_tag -> undoable flash
+            app.move_tag(other, Some(parent), cx);
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            // reorder_tag -> undoable flash
+            app.reorder_tag(div_id, None, Some(parent), None, cx);
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            // delete_tag -> undoable flash
+            app.delete_tag(other, DeleteTagMode::PromoteChildren, cx);
+            assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+            // Error flash lasts 8s (survives 3.5s info timeout, clears at 8s).
+            app.set_flash(FlashSeverity::Error, "critical failure", cx);
+        });
+    });
+
+    vcx.executor().advance_clock(FLASH_INFO_DURATION);
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let flash = app.read(cx).status_flash.as_ref();
+        assert!(
+            flash.is_some_and(|f| f.severity == FlashSeverity::Error),
+            "Error flash must still be visible after 3.5s"
+        );
+    });
+
+    vcx.executor()
+        .advance_clock(FLASH_ERROR_DURATION - FLASH_INFO_DURATION);
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        assert!(
+            app.read(cx).status_flash.is_none(),
+            "Error flash must clear after 8s"
+        );
     });
 }

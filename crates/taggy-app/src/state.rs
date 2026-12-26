@@ -94,6 +94,8 @@ pub const MAX_FAILED_THUMBS: usize = 512;
 const MAX_QUEUED_THUMBS: usize = 256;
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 pub const WATCHER_RESCAN_COOLDOWN: Duration = Duration::from_secs(4);
+pub const FLASH_INFO_DURATION: Duration = Duration::from_millis(3500);
+pub const FLASH_ERROR_DURATION: Duration = Duration::from_millis(8000);
 
 pub(crate) fn format_workspace_error(err: &TaggyError) -> String {
     match err {
@@ -131,11 +133,6 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
 
     pub fn len(&self) -> usize {
         self.map.len()
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -190,6 +187,10 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.map.iter().map(|(k, (v, _))| (k, v))
     }
 }
 
@@ -343,14 +344,6 @@ impl PreviewState {
             self.data = None;
             self.preview_epoch = self.preview_epoch.wrapping_add(1);
         }
-    }
-
-    pub fn invalidate_all_thumbs(&mut self) {
-        self.thumb_paths.clear();
-        self.failed_thumbs.clear();
-        self.cancel_pending_thumbs();
-        self.data = None;
-        self.preview_epoch = self.preview_epoch.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -514,6 +507,8 @@ impl TaggyApp {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.modal_cursor = 0;
+                    this.modal_scroll
+                        .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
                     if let ModalKind::Launcher(cur_mode) = this.modal {
                         let val = this.modal_input.read(cx).value().to_string();
                         if val.starts_with('@') && cur_mode != LauncherMode::QuickJump {
@@ -1282,10 +1277,12 @@ impl TaggyApp {
             seq,
             can_undo,
         });
+        let timeout = match severity {
+            FlashSeverity::Error => FLASH_ERROR_DURATION,
+            FlashSeverity::Info | FlashSeverity::Warn => FLASH_INFO_DURATION,
+        };
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(3500))
-                .await;
+            cx.background_executor().timer(timeout).await;
             let _ = this.update(cx, |app, cx| {
                 if app.status_flash.as_ref().is_some_and(|f| f.seq == seq) {
                     app.status_flash = None;
@@ -1650,9 +1647,20 @@ impl TaggyApp {
         always_scan: bool,
         cx: &mut Context<Self>,
     ) {
+        self.spawn_background_verify_with_cache_diff(include_known, always_scan, None, cx);
+    }
+
+    fn spawn_background_verify_with_cache_diff(
+        &mut self,
+        include_known: bool,
+        always_scan: bool,
+        cache_diff: Option<Vec<CachedDiskKey>>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws) = &mut self.workspace else {
             return;
         };
+        let root = ws.root().to_path_buf();
         let input = match ws.prepare_verify_managed() {
             Ok(i) => i,
             Err(err) => {
@@ -1664,13 +1672,27 @@ impl TaggyApp {
         self.verify_epoch = self.verify_epoch.wrapping_add(1);
         let epoch = self.verify_epoch;
         cx.spawn(async move |this, cx| {
-            let plan = cx
+            let (plan, stale_meta, stale_thumbs) = cx
                 .background_executor()
-                .spawn(async move { plan_verify_managed(&input) })
+                .spawn(async move {
+                    let plan = plan_verify_managed(&input);
+                    let (stale_meta, stale_thumbs) = match cache_diff {
+                        Some(entries) => diff_cached_entries_on_disk(&root, &entries),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    (plan, stale_meta, stale_thumbs)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.verify_epoch != epoch {
                     return;
+                }
+                for rel in stale_meta {
+                    app.index.meta_cache.remove(&rel);
+                    app.index.media_meta_cache.remove(&rel);
+                }
+                for rel in stale_thumbs {
+                    app.preview.invalidate_path(&rel);
                 }
                 let verify = match app.workspace.as_mut() {
                     Some(ws) => match ws.apply_verify_plan(plan) {
@@ -1688,6 +1710,10 @@ impl TaggyApp {
                     },
                     None => return,
                 };
+                for (_, _, rel) in &verify.stale_hashes {
+                    app.index.invalidate_media_caches(rel);
+                    app.preview.invalidate_path(rel);
+                }
                 let need_reconcile = verify.needs_reconcile(include_known);
                 let stale_hashes = verify.stale_hashes.clone();
                 if need_reconcile {
@@ -2087,9 +2113,19 @@ impl TaggyApp {
         if self.workspace.is_none() {
             return;
         }
-        self.index.meta_cache.clear();
-        self.preview.invalidate_all_thumbs();
-        self.spawn_background_verify(true, true, cx);
+        let mut cached_entries: HashMap<String, CachedDiskMetaPair> = HashMap::new();
+        for (rel, &(sz, mt)) in &self.index.meta_cache {
+            cached_entries.entry(rel.clone()).or_insert((None, None)).0 = Some((sz, mt));
+        }
+        for (rel, thumb) in self.preview.thumb_paths.iter() {
+            cached_entries.entry(rel.clone()).or_insert((None, None)).1 =
+                Some((thumb.size, thumb.mtime_ms));
+        }
+        let check_list: Vec<CachedDiskKey> = cached_entries
+            .into_iter()
+            .map(|(rel, (m, t))| (rel, m, t))
+            .collect();
+        self.spawn_background_verify_with_cache_diff(true, true, Some(check_list), cx);
         cx.notify();
     }
 
@@ -2475,20 +2511,51 @@ impl TaggyApp {
     }
 
     pub fn rename_tag(&mut self, tag_id: TagId, new_name: &str, cx: &mut Context<Self>) {
+        let is_divider = self.tags.iter().any(|t| t.id == tag_id && t.is_divider);
         if let Some(ws) = &mut self.workspace {
             match ws.rename_tag(tag_id, new_name) {
-                Ok(()) => self.refresh_all(cx),
-                Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                Ok(()) => {
+                    self.refresh_all(cx);
+                    let msg = if is_divider {
+                        if new_name.trim().is_empty() {
+                            "Cleared divider label".to_string()
+                        } else {
+                            format!("Renamed divider to {}", new_name.trim())
+                        }
+                    } else {
+                        format!("Renamed tag to {}", new_name.trim())
+                    };
+                    self.set_undoable_flash(FlashSeverity::Info, msg, cx);
+                }
+                Err(err) => {
+                    crate::logging::warn(format!("rename_tag failed: {err}"));
+                    self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                }
             }
         }
         cx.notify();
     }
 
     pub fn recolor_tag(&mut self, tag_id: TagId, color: Option<String>, cx: &mut Context<Self>) {
+        let cleared = color.is_none();
         if let Some(ws) = &mut self.workspace {
             match ws.recolor_tag(tag_id, color) {
-                Ok(()) => self.refresh_all(cx),
-                Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                Ok(()) => {
+                    self.refresh_all(cx);
+                    self.set_undoable_flash(
+                        FlashSeverity::Info,
+                        if cleared {
+                            "Cleared tag color"
+                        } else {
+                            "Updated tag color"
+                        },
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    crate::logging::warn(format!("recolor_tag failed: {err}"));
+                    self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                }
             }
         }
         cx.notify();
@@ -2643,10 +2710,9 @@ impl TaggyApp {
 
     pub fn set_active_dir(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
         if self.active_dir == dir {
-            self.active_dir = None;
-        } else {
-            self.active_dir = dir;
+            return;
         }
+        self.active_dir = dir;
         self.preview.cancel_pending_thumbs();
         self.refresh_items(cx);
         self.sync_watcher_dirs(cx);
@@ -3840,6 +3906,11 @@ impl TaggyApp {
                 }
             }
         }
+        let tag_label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .unwrap_or_else(|| "tag".to_string());
         self.refresh_all(cx);
         self.sync_watcher_dirs(cx);
         if !fp_jobs.is_empty() {
@@ -3854,6 +3925,8 @@ impl TaggyApp {
                 ),
                 cx,
             );
+        } else if !targets.is_empty() {
+            self.set_undoable_flash(FlashSeverity::Info, format!("+{tag_label}"), cx);
         }
         cx.notify();
     }
@@ -3914,28 +3987,42 @@ impl TaggyApp {
     }
 
     pub fn untag_entry(&mut self, entry_id: EntryId, tag_id: TagId, cx: &mut Context<Self>) {
+        let tag_label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .unwrap_or_else(|| "tag".to_string());
         let Some(ws) = &mut self.workspace else {
             return;
         };
         if let Err(err) = ws.untag_entry(entry_id, tag_id) {
+            crate::logging::warn(format!("untag_entry failed: {err}"));
             self.set_flash(FlashSeverity::Error, err.to_string(), cx);
             cx.notify();
             return;
         }
         self.refresh_all(cx);
+        self.set_undoable_flash(FlashSeverity::Info, format!("Removed {tag_label}"), cx);
         cx.notify();
     }
 
     pub fn promote_entry_tag(&mut self, entry_id: EntryId, tag_id: TagId, cx: &mut Context<Self>) {
+        let tag_label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .unwrap_or_else(|| "tag".to_string());
         let Some(ws) = &mut self.workspace else {
             return;
         };
         if let Err(err) = ws.promote_entry_tag_to_parent(entry_id, tag_id) {
+            crate::logging::warn(format!("promote_entry_tag failed: {err}"));
             self.set_flash(FlashSeverity::Error, err.to_string(), cx);
             cx.notify();
             return;
         }
         self.refresh_all(cx);
+        self.set_undoable_flash(FlashSeverity::Info, format!("Promoted {tag_label}"), cx);
         cx.notify();
     }
 
@@ -4158,11 +4245,14 @@ impl TaggyApp {
                 self.refresh_all(cx);
                 if let Some(err) = reorder_err {
                     self.set_flash(FlashSeverity::Warn, err, cx);
+                } else {
+                    self.set_undoable_flash(FlashSeverity::Info, "Created divider", cx);
                 }
                 cx.notify();
                 Some(did)
             }
             Err(err) => {
+                crate::logging::warn(format!("create_divider failed: {err}"));
                 self.set_flash(FlashSeverity::Error, err.to_string(), cx);
                 cx.notify();
                 None
@@ -4171,6 +4261,20 @@ impl TaggyApp {
     }
 
     pub fn move_tag(&mut self, tag_id: TagId, new_parent: Option<TagId>, cx: &mut Context<Self>) {
+        let label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .or_else(|| {
+                self.tags.iter().find(|t| t.id == tag_id).map(|t| {
+                    if t.is_divider {
+                        "divider".to_string()
+                    } else {
+                        t.name.clone()
+                    }
+                })
+            })
+            .unwrap_or_else(|| "tag".to_string());
         let Some(ws) = &mut self.workspace else {
             return;
         };
@@ -4180,8 +4284,10 @@ impl TaggyApp {
                     self.expanded_tags.insert(pid);
                 }
                 self.refresh_all(cx);
+                self.set_undoable_flash(FlashSeverity::Info, format!("Moved {label}"), cx);
             }
             Err(err) => {
+                crate::logging::warn(format!("move_tag failed: {err}"));
                 self.set_flash(FlashSeverity::Error, err.to_string(), cx);
             }
         }
@@ -4196,6 +4302,20 @@ impl TaggyApp {
         after: Option<TagId>,
         cx: &mut Context<Self>,
     ) {
+        let label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .or_else(|| {
+                self.tags.iter().find(|t| t.id == tag_id).map(|t| {
+                    if t.is_divider {
+                        "divider".to_string()
+                    } else {
+                        t.name.clone()
+                    }
+                })
+            })
+            .unwrap_or_else(|| "tag".to_string());
         let Some(ws) = &mut self.workspace else {
             return;
         };
@@ -4205,8 +4325,10 @@ impl TaggyApp {
                     self.expanded_tags.insert(pid);
                 }
                 self.refresh_all(cx);
+                self.set_undoable_flash(FlashSeverity::Info, format!("Reordered {label}"), cx);
             }
             Err(err) => {
+                crate::logging::warn(format!("reorder_tag failed: {err}"));
                 self.set_flash(FlashSeverity::Error, err.to_string(), cx);
             }
         }
@@ -4226,6 +4348,20 @@ impl TaggyApp {
     }
 
     pub fn delete_tag(&mut self, tag_id: TagId, mode: DeleteTagMode, cx: &mut Context<Self>) {
+        let label = self
+            .display_tag_names
+            .get(&tag_id)
+            .cloned()
+            .or_else(|| {
+                self.tags.iter().find(|t| t.id == tag_id).map(|t| {
+                    if t.is_divider {
+                        "divider".to_string()
+                    } else {
+                        t.name.clone()
+                    }
+                })
+            })
+            .unwrap_or_else(|| "tag".to_string());
         let Some(ws) = &mut self.workspace else {
             return;
         };
@@ -4234,11 +4370,50 @@ impl TaggyApp {
                 self.filter_chips.retain(|c| c.tag_id != tag_id);
                 self.collapsed_dividers.remove(&tag_id);
                 self.refresh_all(cx);
+                self.set_undoable_flash(FlashSeverity::Info, format!("Deleted {label}"), cx);
             }
-            Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+            Err(err) => {
+                crate::logging::warn(format!("delete_tag failed: {err}"));
+                self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+            }
         }
         cx.notify();
     }
+}
+
+type CachedDiskMetaPair = (Option<(u64, i64)>, Option<(u64, i64)>);
+type CachedDiskKey = (String, Option<(u64, i64)>, Option<(u64, i64)>);
+
+fn diff_cached_entries_on_disk(
+    root: &Path,
+    entries: &[CachedDiskKey],
+) -> (Vec<String>, Vec<String>) {
+    let mut stale_meta = Vec::new();
+    let mut stale_thumbs = Vec::new();
+    for (rel, cached_meta, cached_thumb) in entries {
+        let abs = join_rel_path(root, rel);
+        let disk = std::fs::symlink_metadata(&abs).ok().map(|m| {
+            let sz = if m.is_file() { m.len() } else { 0 };
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            (sz, mt)
+        });
+        if let Some(cm) = cached_meta
+            && disk != Some(*cm)
+        {
+            stale_meta.push(rel.clone());
+        }
+        if let Some(ct) = cached_thumb
+            && disk != Some(*ct)
+        {
+            stale_thumbs.push(rel.clone());
+        }
+    }
+    (stale_meta, stale_thumbs)
 }
 
 fn probe_media_batch(root: &Path, rels: &[String], need_dims: bool) -> Vec<MediaDimsRow> {

@@ -1079,11 +1079,6 @@ pub fn render_active_popover(
                             .hover(move |s| s.border_color(p.text_secondary))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.recolor_tag(tid, Some(hex_str.clone()), cx);
-                                this.set_undoable_flash(
-                                    FlashSeverity::Info,
-                                    "Updated tag color",
-                                    cx,
-                                );
                                 this.active_popover = ActivePopover::None;
                                 this.focus_handle.focus(window, cx);
                                 cx.notify();

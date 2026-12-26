@@ -146,14 +146,91 @@ impl TaggyApp {
         }
     }
 
+    fn modal_list_metrics(&self, cx: &App) -> Option<(f32, f32, usize)> {
+        match &self.modal {
+            ModalKind::QuickTag => Some((26.0, 260.0, self.modal_cursor)),
+            ModalKind::Launcher(LauncherMode::Commands) => Some((28.0, 300.0, self.modal_cursor)),
+            ModalKind::Launcher(LauncherMode::QuickJump) => Some((26.0, 300.0, self.modal_cursor)),
+            ModalKind::Launcher(LauncherMode::Workspaces) => {
+                let query = self.modal_input.read(cx).value().to_string();
+                let recents_len = self.filtered_recent_workspaces(query.trim()).len();
+                if recents_len == 0 {
+                    return None;
+                }
+                Some((38.0, 260.0, self.modal_cursor.min(recents_len - 1)))
+            }
+            ModalKind::MergeTag(_) => Some((26.0, 260.0, self.modal_cursor)),
+            _ => None,
+        }
+    }
+
+    fn scroll_modal_cursor_into_view(&self, cx: &App) {
+        let Some((row_h, default_max_h, idx)) = self.modal_list_metrics(cx) else {
+            return;
+        };
+        // Account for an optional 9px hairline divider between recent and non-recent tags in QuickTag.
+        let (dom_idx, divider_pad) = if self.modal == ModalKind::QuickTag {
+            let query = self.modal_input.read(cx).value().to_string();
+            let cands = self.quick_tag_candidates(&query);
+            let mut saw_recent = false;
+            let mut has_divider_before = false;
+            for (i, cand) in cands.iter().enumerate() {
+                let (is_recent, is_create) = match cand {
+                    QuickTagCandidate::Existing { recent, .. } => (*recent, false),
+                    QuickTagCandidate::CreateNew(_) => (false, true),
+                };
+                if is_recent {
+                    saw_recent = true;
+                } else if saw_recent && !is_create {
+                    if i <= idx {
+                        has_divider_before = true;
+                    }
+                    break;
+                }
+            }
+            if has_divider_before {
+                (idx + 1, 9.0)
+            } else {
+                (idx, 0.0)
+            }
+        } else {
+            (idx, 0.0)
+        };
+
+        self.modal_scroll.scroll_to_item(dom_idx);
+
+        let cur_offset = self.modal_scroll.offset();
+        let cur_top = (-f32::from(cur_offset.y)).max(0.0);
+        let measured_h: f32 = self.modal_scroll.bounds().size.height.into();
+        let viewport_h = if measured_h > 1.0 {
+            measured_h
+        } else {
+            default_max_h
+        };
+        let item_top = idx as f32 * row_h + divider_pad;
+        let item_bottom = item_top + row_h;
+        let next_top = if item_top < cur_top {
+            item_top
+        } else if item_bottom > cur_top + viewport_h {
+            (item_bottom - viewport_h).max(0.0)
+        } else {
+            return;
+        };
+        self.modal_scroll
+            .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(-next_top)));
+    }
+
     pub fn move_modal_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
         let count = self.modal_item_count(cx);
         if count == 0 {
             self.modal_cursor = 0;
+            self.modal_scroll
+                .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
             return;
         }
         let next = (self.modal_cursor as isize + delta).rem_euclid(count as isize) as usize;
         self.modal_cursor = next;
+        self.scroll_modal_cursor_into_view(cx);
         cx.notify();
     }
 
