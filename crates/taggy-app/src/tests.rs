@@ -2188,6 +2188,7 @@ fn lightbox_loads_text_preview_when_inspector_closed(cx: &mut TestAppContext) {
             app.open_lightbox(cx);
         });
     });
+    vcx.executor().advance_clock(crate::state::PREVIEW_DEBOUNCE);
     vcx.run_until_parked();
     vcx.read(|cx| {
         let app = app.read(cx);
@@ -2243,6 +2244,7 @@ fn filter_change_refreshes_preview_for_subfolder_image(cx: &mut TestAppContext) 
             app.select_row(cover_idx, false, false, cx);
         });
     });
+    vcx.executor().advance_clock(crate::state::PREVIEW_DEBOUNCE);
     vcx.run_until_parked();
     vcx.read(|cx| {
         let app = app.read(cx);
@@ -2260,6 +2262,7 @@ fn filter_change_refreshes_preview_for_subfolder_image(cx: &mut TestAppContext) 
             app.set_tag_filter(visual, false, false, cx);
         });
     });
+    vcx.executor().advance_clock(crate::state::PREVIEW_DEBOUNCE);
     vcx.run_until_parked();
     vcx.read(|cx| {
         let app = app.read(cx);
@@ -2469,5 +2472,253 @@ fn thumbnail_cache_validates_meta_invalidates_and_tracks_renamed_content(cx: &mu
             Some(expected_thumb3.clone())
         );
         assert!(expected_thumb3.is_file());
+    });
+}
+
+#[test]
+fn lru_thumb_cache_preserves_recently_accessed_past_1500_and_caps_failed_thumbs() {
+    use crate::state::{CachedThumb, MAX_FAILED_THUMBS, MAX_THUMB_CACHE, PreviewState};
+    use std::path::PathBuf;
+
+    let mut ps = PreviewState::default();
+    for i in 0..MAX_THUMB_CACHE {
+        ps.thumb_paths.insert(
+            format!("img_{i:04}.png"),
+            CachedThumb {
+                path: PathBuf::from(format!("t_{i:04}.png")),
+                size: 100,
+                mtime_ms: 1000,
+            },
+        );
+    }
+    assert_eq!(ps.thumb_paths.len(), MAX_THUMB_CACHE);
+
+    // Touch early visible entries so they become MRU.
+    assert_eq!(
+        ps.get_thumb("img_0000.png", Some(100), Some(1000)),
+        Some(PathBuf::from("t_0000.png"))
+    );
+    assert_eq!(
+        ps.get_thumb("img_0001.png", Some(100), Some(1000)),
+        Some(PathBuf::from("t_0001.png"))
+    );
+
+    // Insert 50 more entries past capacity: size stays bounded at MAX_THUMB_CACHE,
+    // touched visible entries survive, and untouched oldest entries are evicted.
+    for i in MAX_THUMB_CACHE..(MAX_THUMB_CACHE + 50) {
+        ps.thumb_paths.insert(
+            format!("img_{i:04}.png"),
+            CachedThumb {
+                path: PathBuf::from(format!("t_{i:04}.png")),
+                size: 100,
+                mtime_ms: 1000,
+            },
+        );
+    }
+    assert_eq!(ps.thumb_paths.len(), MAX_THUMB_CACHE);
+    assert!(
+        ps.get_thumb("img_0000.png", Some(100), Some(1000))
+            .is_some()
+    );
+    assert!(
+        ps.get_thumb("img_0001.png", Some(100), Some(1000))
+            .is_some()
+    );
+    assert!(
+        ps.get_thumb("img_0002.png", Some(100), Some(1000))
+            .is_none()
+    );
+    assert!(
+        ps.get_thumb(
+            &format!("img_{:04}.png", MAX_THUMB_CACHE + 49),
+            Some(100),
+            Some(1000)
+        )
+        .is_some()
+    );
+
+    // failed_thumbs is bounded to MAX_FAILED_THUMBS so oldest transient failures can retry.
+    for i in 0..(MAX_FAILED_THUMBS + 25) {
+        ps.failed_thumbs.insert(format!("bad_{i:04}.png"));
+    }
+    assert_eq!(ps.failed_thumbs.len(), MAX_FAILED_THUMBS);
+    assert!(!ps.failed_thumbs.contains(&"bad_0000.png".to_string()));
+    assert!(
+        ps.failed_thumbs
+            .contains(&format!("bad_{:04}.png", MAX_FAILED_THUMBS + 24))
+    );
+}
+
+#[gpui_kit::test]
+fn thumbnail_pool_bounds_concurrency_and_drops_stale_off_viewport_jobs(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    for i in 0..10 {
+        let mut rgb = image::RgbImage::new(8, 8);
+        for px in rgb.pixels_mut() {
+            *px = image::Rgb([(i * 20) as u8, 50, 120]);
+        }
+        rgb.save(dir.path().join(format!("pic_{i:02}.png")))
+            .unwrap();
+    }
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.init_current_dir(cx);
+        app.refresh_all(cx);
+        assert_eq!(app.items.len(), 10);
+        // Restrict pool to 2 workers to make queueing deterministic.
+        app.preview.max_thumb_workers = 2;
+
+        // Request initial slice 0..6: 2 workers start immediately, 4 remain queued.
+        app.request_thumbnails_for_slice(0..6, cx);
+        assert_eq!(app.preview.active_thumb_workers, 2);
+        assert_eq!(app.preview.queued_thumb_rels().len(), 4);
+
+        // Immediately jump viewport to 6..10 before workers finish:
+        // stale queued jobs from 0..6 must be dropped and replaced by 6..10.
+        app.request_thumbnails_for_slice(6..10, cx);
+        assert!(app.preview.active_thumb_workers <= 2);
+        let queued = app.preview.queued_thumb_rels();
+        assert!(
+            queued.iter().all(|r| r.as_str() >= "pic_06.png"),
+            "stale off-viewport jobs should be dropped, got {queued:?}"
+        );
+        assert_eq!(queued.len(), 4);
+    });
+
+    cx.run_until_parked();
+
+    app.update(cx, |app, _| {
+        assert_eq!(app.preview.active_thumb_workers, 0);
+        assert!(app.preview.queued_thumb_rels().is_empty());
+        // All newer viewport items 6..10 must have generated thumbnails.
+        for i in 6..10 {
+            let rel = format!("pic_{i:02}.png");
+            let item = app
+                .items
+                .iter()
+                .find(|it| it.rel_path == rel)
+                .unwrap()
+                .clone();
+            assert!(
+                app.preview
+                    .get_thumb(&rel, item.size, item.mtime_ms)
+                    .is_some(),
+                "expected thumb for prioritized viewport item {rel}"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn refresh_preview_uses_ram_media_meta_cache_first_and_debounces_rapid_navigation(
+    cx: &mut TestAppContext,
+) {
+    use crate::preview::{PreviewData, fnv1a_64};
+    use taggy_core::{MediaMeta, workspace_fs::thumbs_dir};
+
+    let dir = tempdir().unwrap();
+    let video_rel = "clip.mp4";
+    let video_path = dir.path().join(video_rel);
+    std::fs::write(&video_path, b"dummy-video-bytes").unwrap();
+    std::fs::write(dir.path().join("first.txt"), b"first text").unwrap();
+    std::fs::write(dir.path().join("second.txt"), b"second text").unwrap();
+
+    let fs_meta = std::fs::symlink_metadata(&video_path).unwrap();
+    let mtime = fs_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let ram_meta = MediaMeta {
+        size: fs_meta.len(),
+        mtime_ms: mtime,
+        width: Some(1920),
+        height: Some(1080),
+        duration_ms: Some(45_000),
+    };
+    let key = format!("vpv_{}_{}_{}", fnv1a_64(video_rel), fs_meta.len(), mtime);
+    let td = thumbs_dir(dir.path());
+    std::fs::create_dir_all(&td).unwrap();
+    let cached_poster = td.join(format!("{key}.jpg"));
+    std::fs::write(&cached_poster, b"poster").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            app.refresh_all(cx);
+            app.preview.open = true;
+
+            // Populate RAM media_meta_cache ONLY (SQLite has no row for clip.mp4).
+            app.index
+                .upsert_media_meta_entry(video_rel.to_string(), ram_meta);
+            assert!(
+                app.workspace
+                    .as_ref()
+                    .unwrap()
+                    .get_media_meta(video_rel)
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Rapidly arrow across first.txt -> second.txt -> clip.mp4 within debounce window.
+            let idx_first = app
+                .items
+                .iter()
+                .position(|i| i.rel_path == "first.txt")
+                .unwrap();
+            let idx_second = app
+                .items
+                .iter()
+                .position(|i| i.rel_path == "second.txt")
+                .unwrap();
+            let idx_clip = app
+                .items
+                .iter()
+                .position(|i| i.rel_path == video_rel)
+                .unwrap();
+
+            app.select_row(idx_first, false, false, cx);
+            app.select_row(idx_second, false, false, cx);
+            app.select_row(idx_clip, false, false, cx);
+            assert!(app.preview.data.is_none());
+        });
+    });
+
+    // Before debounce elapses, preview is still pending (rapid navigation debounced).
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.preview.rel_path.as_deref(), Some(video_rel));
+        assert!(app.preview.data.is_none());
+    });
+
+    // After debounce elapses, only the final focused item loads and uses RAM MediaMeta.
+    vcx.executor().advance_clock(crate::state::PREVIEW_DEBOUNCE);
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.preview.rel_path.as_deref(), Some(video_rel));
+        match &app.preview.data {
+            Some(PreviewData::Video {
+                poster,
+                duration_secs,
+                dimensions,
+                ..
+            }) => {
+                assert_eq!(poster.as_deref(), Some(cached_poster.as_path()));
+                assert_eq!(*duration_secs, Some(45.0));
+                assert_eq!(*dimensions, Some((1920, 1080)));
+            }
+            other => panic!("expected Video preview from RAM media_meta_cache, got {other:?}"),
+        }
     });
 }

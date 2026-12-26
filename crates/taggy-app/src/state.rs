@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,9 +28,9 @@ use crate::model::{
     shortest_display_tag_path,
 };
 use crate::preview::{
-    DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, PreviewData, PreviewKind, ensure_thumbnail,
-    ensure_video_thumbnail, evict_thumbs_cache_if_needed, fnv1a_64,
-    load_lightbox_image_in_workspace, load_preview_in_workspace, probe_image_dimensions,
+    DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, PreviewData, PreviewKind,
+    ThumbEvictionCounter, ensure_thumbnail, ensure_video_thumbnail, evict_thumbs_cache_if_needed,
+    fnv1a_64, load_lightbox_image_in_workspace, load_preview_in_workspace, probe_image_dimensions,
 };
 use crate::state_index::{IndexStore, compute_fs_patches};
 use crate::theme::{
@@ -87,6 +88,143 @@ impl Default for LightboxState {
     }
 }
 
+pub const MAX_THUMB_CACHE: usize = 1_500;
+pub const MAX_FAILED_THUMBS: usize = 512;
+const MAX_QUEUED_THUMBS: usize = 256;
+pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
+
+/// Bounded O(log N) LRU cache backed by `HashMap` + monotonic tick `BTreeMap`.
+#[derive(Debug, Clone)]
+pub struct LruCache<K, V> {
+    capacity: usize,
+    tick: u64,
+    map: HashMap<K, (V, u64)>,
+    order: BTreeMap<u64, K>,
+}
+
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            tick: 0,
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        let t = self.next_tick();
+        if let Some((_, old_t)) = self.map.insert(key.clone(), (value, t)) {
+            self.order.remove(&old_t);
+        }
+        self.order.insert(t, key);
+        while self.map.len() > self.capacity {
+            if let Some((_, oldest)) = self.order.pop_first() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        let old_t = self.map.get(key)?.1;
+        let t = self.next_tick();
+        if let Some(owned_k) = self.order.remove(&old_t) {
+            self.order.insert(t, owned_k);
+        }
+        if let Some((val, entry_t)) = self.map.get_mut(key) {
+            *entry_t = t;
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        let mut removed_ticks = Vec::new();
+        self.map.retain(|k, (v, t)| {
+            if f(k, v) {
+                true
+            } else {
+                removed_ticks.push(*t);
+                false
+            }
+        });
+        for t in removed_ticks {
+            self.order.remove(&t);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+/// Bounded LRU set so transient thumbnail failures can eventually retry instead of sticking forever.
+#[derive(Debug, Clone)]
+pub struct LruSet<K> {
+    inner: LruCache<K, ()>,
+}
+
+impl<K: Eq + Hash + Clone> LruSet<K> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: LruCache::new(capacity),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn insert(&mut self, key: K) {
+        self.inner.insert(key, ());
+    }
+
+    pub fn contains(&self, key: &K) -> bool {
+        self.inner.contains_key(key)
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&K) -> bool) {
+        self.inner.retain(|k, _| f(k));
+    }
+
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ThumbJob {
+    rel: String,
+    abs: PathBuf,
+    kind: PreviewKind,
+    size: Option<u64>,
+    mtime: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedThumb {
     pub path: PathBuf,
@@ -94,15 +232,28 @@ pub struct CachedThumb {
     pub mtime_ms: i64,
 }
 
+fn default_max_thumb_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4)
+}
+
 pub struct PreviewState {
     pub open: bool,
     pub rel_path: Option<String>,
     pub data: Option<PreviewData>,
-    pub thumb_paths: HashMap<String, CachedThumb>,
+    pub thumb_paths: LruCache<String, CachedThumb>,
     pub pending_thumbs: HashSet<String>,
-    pub failed_thumbs: HashSet<String>,
+    in_flight_thumbs: HashSet<String>,
+    thumb_queue: Vec<ThumbJob>,
+    pub(crate) active_thumb_workers: usize,
+    pub(crate) max_thumb_workers: usize,
+    pub failed_thumbs: LruSet<String>,
+    pub(crate) thumb_eviction_counter: ThumbEvictionCounter,
     thumb_cancel: Arc<AtomicBool>,
     thumb_epoch: usize,
+    preview_epoch: usize,
 }
 
 impl Default for PreviewState {
@@ -111,11 +262,17 @@ impl Default for PreviewState {
             open: false,
             rel_path: None,
             data: None,
-            thumb_paths: HashMap::new(),
+            thumb_paths: LruCache::new(MAX_THUMB_CACHE),
             pending_thumbs: HashSet::new(),
-            failed_thumbs: HashSet::new(),
+            in_flight_thumbs: HashSet::new(),
+            thumb_queue: Vec::new(),
+            active_thumb_workers: 0,
+            max_thumb_workers: default_max_thumb_workers(),
+            failed_thumbs: LruSet::new(MAX_FAILED_THUMBS),
+            thumb_eviction_counter: ThumbEvictionCounter::new(),
             thumb_cancel: Arc::new(AtomicBool::new(false)),
             thumb_epoch: 0,
+            preview_epoch: 0,
         }
     }
 }
@@ -125,27 +282,27 @@ impl PreviewState {
         self.rel_path = None;
         self.data = None;
         self.thumb_paths.clear();
-        self.pending_thumbs.clear();
         self.failed_thumbs.clear();
-        self.thumb_cancel.store(true, Ordering::Relaxed);
-        self.thumb_cancel = Arc::new(AtomicBool::new(false));
-        self.thumb_epoch += 1;
+        self.cancel_pending_thumbs();
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
     }
 
     pub fn cancel_pending_thumbs(&mut self) {
         self.thumb_cancel.store(true, Ordering::Relaxed);
         self.thumb_cancel = Arc::new(AtomicBool::new(false));
-        self.thumb_epoch += 1;
+        self.thumb_epoch = self.thumb_epoch.wrapping_add(1);
+        self.thumb_queue.clear();
         self.pending_thumbs.clear();
+        self.in_flight_thumbs.clear();
     }
 
     pub fn get_thumb(
-        &self,
+        &mut self,
         rel: &str,
         size: Option<u64>,
         mtime_ms: Option<i64>,
     ) -> Option<PathBuf> {
-        let cached = self.thumb_paths.get(rel)?;
+        let cached = self.thumb_paths.get(&rel.to_string())?;
         if let (Some(sz), Some(mt)) = (size, mtime_ms)
             && (cached.size != sz || cached.mtime_ms != mt)
         {
@@ -160,6 +317,10 @@ impl PreviewState {
             .retain(|k, _| k != rel && !k.starts_with(&prefix));
         self.pending_thumbs
             .retain(|k| k != rel && !k.starts_with(&prefix));
+        self.in_flight_thumbs
+            .retain(|k| k != rel && !k.starts_with(&prefix));
+        self.thumb_queue
+            .retain(|job| job.rel != rel && !job.rel.starts_with(&prefix));
         self.failed_thumbs
             .retain(|k| k != rel && !k.starts_with(&prefix));
         if self
@@ -168,17 +329,21 @@ impl PreviewState {
             .is_some_and(|p| p == rel || p.starts_with(&prefix))
         {
             self.data = None;
+            self.preview_epoch = self.preview_epoch.wrapping_add(1);
         }
     }
 
     pub fn invalidate_all_thumbs(&mut self) {
         self.thumb_paths.clear();
-        self.pending_thumbs.clear();
         self.failed_thumbs.clear();
-        self.thumb_cancel.store(true, Ordering::Relaxed);
-        self.thumb_cancel = Arc::new(AtomicBool::new(false));
-        self.thumb_epoch += 1;
+        self.cancel_pending_thumbs();
         self.data = None;
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_thumb_rels(&self) -> Vec<String> {
+        self.thumb_queue.iter().map(|j| j.rel.clone()).collect()
     }
 }
 
@@ -2404,7 +2569,7 @@ impl TaggyApp {
     }
 
     fn load_lightbox_asset(&mut self, item: &BrowseItem, cx: &mut Context<Self>) {
-        self.lightbox.epoch += 1;
+        self.lightbox.epoch = self.lightbox.epoch.wrapping_add(1);
         let epoch = self.lightbox.epoch;
         if item.kind != EntryKind::File
             || PreviewKind::classify(&item.rel_path, false) != PreviewKind::Image
@@ -2420,6 +2585,15 @@ impl TaggyApp {
         let abs = join_rel_path(&root, &rel);
         self.lightbox.loading = true;
         cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+            let still_current = this
+                .update(cx, |app, _| {
+                    app.lightbox.epoch == epoch && app.lightbox.open
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             let (display_path, dims) = cx
                 .background_executor()
                 .spawn(async move { load_lightbox_image_in_workspace(Some(&root), &abs, &rel) })
@@ -2479,6 +2653,7 @@ impl TaggyApp {
 
     pub fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.focused_item().cloned() else {
+            self.preview.preview_epoch = self.preview.preview_epoch.wrapping_add(1);
             self.preview.rel_path = None;
             self.preview.data = None;
             return;
@@ -2499,6 +2674,8 @@ impl TaggyApp {
         {
             return;
         }
+        self.preview.preview_epoch = self.preview.preview_epoch.wrapping_add(1);
+        let epoch = self.preview.preview_epoch;
         self.preview.rel_path = Some(item.rel_path.clone());
         if item.status == EntryStatus::Missing {
             self.preview.data = Some(PreviewData::MetaOnly);
@@ -2506,17 +2683,37 @@ impl TaggyApp {
         }
         let rel = item.rel_path.clone();
         let rel_check = rel.clone();
+        // Check RAM `media_meta_cache` first; fall back to SQLite only on cache miss.
         let cached_meta = if kind == PreviewKind::Video {
-            self.workspace
-                .as_ref()
-                .and_then(|ws| ws.get_media_meta(&rel).ok().flatten())
-                .or_else(|| self.index.media_meta_cache.get(&rel).copied())
+            if let Some(meta) = self.index.media_meta_cache.get(&rel).copied() {
+                Some(meta)
+            } else {
+                let db_meta = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.get_media_meta(&rel).ok().flatten());
+                if let Some(meta) = db_meta {
+                    self.index.upsert_media_meta_entry(rel.clone(), meta);
+                }
+                db_meta
+            }
         } else {
             None
         };
         // Clear previous preview so preview_drawer renders its loading state while loading async.
         self.preview.data = None;
         cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+            let still_current = this
+                .update(cx, |app, _| {
+                    app.preview.preview_epoch == epoch
+                        && (app.preview.open || app.lightbox.open)
+                        && app.preview.rel_path.as_deref() == Some(rel_check.as_str())
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -2530,7 +2727,9 @@ impl TaggyApp {
                         let _ = ws.upsert_media_meta(&[(rel_check.clone(), meta)]);
                     }
                 }
-                if app.preview.rel_path.as_deref() == Some(rel_check.as_str()) {
+                if app.preview.preview_epoch == epoch
+                    && app.preview.rel_path.as_deref() == Some(rel_check.as_str())
+                {
                     app.preview.data = Some(result.data);
                     cx.notify();
                 }
@@ -2547,15 +2746,9 @@ impl TaggyApp {
         let Some(ws) = &self.workspace else {
             return;
         };
-        const MAX_THUMB_CACHE: usize = 1_500;
         let root = ws.root().to_path_buf();
-        struct ThumbJob {
-            rel: String,
-            abs: PathBuf,
-            kind: PreviewKind,
-            size: Option<u64>,
-            mtime: Option<i64>,
-        }
+
+        let mut viewport_rels: HashSet<String> = HashSet::with_capacity(indices.len());
         let mut jobs: Vec<ThumbJob> = Vec::new();
         for idx in indices {
             let Some(item) = self.items.get(idx) else {
@@ -2565,12 +2758,16 @@ impl TaggyApp {
                 continue;
             }
             let pkind = PreviewKind::classify(&item.rel_path, item.kind == EntryKind::Dir);
-            if !matches!(pkind, PreviewKind::Image | PreviewKind::Video)
-                || self
-                    .preview
-                    .get_thumb(&item.rel_path, item.size, item.mtime_ms)
-                    .is_some()
-                || self.preview.pending_thumbs.contains(&item.rel_path)
+            if !matches!(pkind, PreviewKind::Image | PreviewKind::Video) {
+                continue;
+            }
+            viewport_rels.insert(item.rel_path.clone());
+            // Calling `get_thumb` refreshes LRU recency for already-cached visible thumbnails.
+            if self
+                .preview
+                .get_thumb(&item.rel_path, item.size, item.mtime_ms)
+                .is_some()
+                || self.preview.in_flight_thumbs.contains(&item.rel_path)
                 || self.preview.failed_thumbs.contains(&item.rel_path)
             {
                 continue;
@@ -2584,22 +2781,84 @@ impl TaggyApp {
                 mtime: item.mtime_ms,
             });
         }
-        if jobs.is_empty() {
+
+        // Drop stale off-viewport queued jobs when a newer viewport slice arrives.
+        let mut dropped = Vec::new();
+        self.preview.thumb_queue.retain(|job| {
+            if viewport_rels.contains(&job.rel) {
+                true
+            } else {
+                dropped.push(job.rel.clone());
+                false
+            }
+        });
+        for rel in dropped {
+            if !self.preview.in_flight_thumbs.contains(&rel) {
+                self.preview.pending_thumbs.remove(&rel);
+            }
+        }
+
+        if !jobs.is_empty() {
+            let new_rels: HashSet<&str> = jobs.iter().map(|j| j.rel.as_str()).collect();
+            self.preview
+                .thumb_queue
+                .retain(|job| !new_rels.contains(job.rel.as_str()));
+            // Push in reverse order so LIFO `pop()` processes top-of-viewport items first.
+            for job in jobs.into_iter().rev() {
+                self.preview.pending_thumbs.insert(job.rel.clone());
+                self.preview.thumb_queue.push(job);
+            }
+            if self.preview.thumb_queue.len() > MAX_QUEUED_THUMBS {
+                let excess = self.preview.thumb_queue.len() - MAX_QUEUED_THUMBS;
+                for evicted in self.preview.thumb_queue.drain(0..excess) {
+                    if !self.preview.in_flight_thumbs.contains(&evicted.rel) {
+                        self.preview.pending_thumbs.remove(&evicted.rel);
+                    }
+                }
+            }
+        }
+
+        self.pump_thumb_workers(cx);
+    }
+
+    fn pump_thumb_workers(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
             return;
-        }
-        for job in &jobs {
+        };
+        let root = ws.root().to_path_buf();
+
+        while self.preview.active_thumb_workers < self.preview.max_thumb_workers {
+            let Some(job) = self.preview.thumb_queue.pop() else {
+                break;
+            };
+            if self.preview.in_flight_thumbs.contains(&job.rel)
+                || self
+                    .preview
+                    .get_thumb(&job.rel, job.size, job.mtime)
+                    .is_some()
+                || self.preview.failed_thumbs.contains(&job.rel)
+            {
+                if !self.preview.in_flight_thumbs.contains(&job.rel) {
+                    self.preview.pending_thumbs.remove(&job.rel);
+                }
+                continue;
+            }
+            self.preview.active_thumb_workers += 1;
+            self.preview.in_flight_thumbs.insert(job.rel.clone());
             self.preview.pending_thumbs.insert(job.rel.clone());
-        }
-        let cancel = self.preview.thumb_cancel.clone();
-        let epoch = self.preview.thumb_epoch;
-        cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut out = Vec::with_capacity(jobs.len());
-                    for job in jobs {
+
+            let worker_root = root.clone();
+            let evict_root = root.clone();
+            let cancel = self.preview.thumb_cancel.clone();
+            let epoch = self.preview.thumb_epoch;
+            let rel_for_done = job.rel.clone();
+
+            cx.spawn(async move |this, cx| {
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
                         if cancel.load(Ordering::Relaxed) {
-                            break;
+                            return None;
                         }
                         let (sz, mt) = match (job.size, job.mtime) {
                             (Some(s), Some(m)) => (s, m),
@@ -2628,45 +2887,46 @@ impl TaggyApp {
                         };
                         let thumb = match job.kind {
                             PreviewKind::Video => {
-                                ensure_video_thumbnail(&root, &job.abs, &key, 256)
+                                ensure_video_thumbnail(&worker_root, &job.abs, &key, 256)
                             }
-                            _ => ensure_thumbnail(&root, &job.abs, &key),
+                            _ => ensure_thumbnail(&worker_root, &job.abs, &key),
                         };
-                        out.push((job.rel, sz, mt, thumb));
+                        Some((sz, mt, thumb, cancel.load(Ordering::Relaxed)))
+                    })
+                    .await;
+
+                let _ = this.update(cx, |app, cx| {
+                    app.preview.active_thumb_workers =
+                        app.preview.active_thumb_workers.saturating_sub(1);
+                    app.preview.in_flight_thumbs.remove(&rel_for_done);
+                    app.preview.pending_thumbs.remove(&rel_for_done);
+
+                    if app.preview.thumb_epoch == epoch
+                        && let Some((sz, mt, thumb, cancelled)) = outcome
+                    {
+                        if let Some(p) = thumb {
+                            app.preview.thumb_paths.insert(
+                                rel_for_done,
+                                CachedThumb {
+                                    path: p,
+                                    size: sz,
+                                    mtime_ms: mt,
+                                },
+                            );
+                            if app.preview.thumb_eviction_counter.record_and_should_evict() {
+                                app.spawn_thumbs_eviction(evict_root, cx);
+                            }
+                            cx.notify();
+                        } else if !cancelled {
+                            app.preview.failed_thumbs.insert(rel_for_done);
+                        }
                     }
-                    out
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.preview.thumb_epoch != epoch {
-                    return;
-                }
-                if app.preview.thumb_paths.len() > MAX_THUMB_CACHE {
-                    app.preview.thumb_paths.clear();
-                }
-                let mut changed = false;
-                for (rel, sz, mt, thumb) in results {
-                    app.preview.pending_thumbs.remove(&rel);
-                    if let Some(p) = thumb {
-                        app.preview.thumb_paths.insert(
-                            rel,
-                            CachedThumb {
-                                path: p,
-                                size: sz,
-                                mtime_ms: mt,
-                            },
-                        );
-                        changed = true;
-                    } else {
-                        app.preview.failed_thumbs.insert(rel);
-                    }
-                }
-                if changed {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+
+                    app.pump_thumb_workers(cx);
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn focused_item(&self) -> Option<&BrowseItem> {
