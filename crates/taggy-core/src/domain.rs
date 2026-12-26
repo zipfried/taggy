@@ -330,7 +330,7 @@ impl DomainState {
             self.tag_counts.insert(id, TagCounts::default());
         }
 
-        // 4. Entry status and present path lookup (rel_path is UNIQUE in SQLite).
+        // 4. Entry status and present path lookup (present entries are unique by rel_path via partial index).
         let mut entry_ids: Vec<EntryId> = self.entries.keys().copied().collect();
         entry_ids.sort();
         for id in entry_ids {

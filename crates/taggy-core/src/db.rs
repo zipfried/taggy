@@ -40,7 +40,7 @@ impl LoadDiagnostics {
     }
 }
 
-pub const DB_VERSION: i32 = 4;
+pub const DB_VERSION: i32 = 5;
 pub const MAX_RECENT_TAGS: usize = 50;
 
 const SCHEMA_SQL: &str = r#"
@@ -65,11 +65,7 @@ CREATE TABLE IF NOT EXISTS entries (
     content_hash TEXT,
     dir_sig_json TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_entries_rel_path ON entries(rel_path);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_present_rel_path ON entries(rel_path) WHERE status = 'present';
-CREATE INDEX IF NOT EXISTS idx_entries_status ON entries(status);
-CREATE INDEX IF NOT EXISTS idx_entries_quick_hash ON entries(quick_hash);
-CREATE INDEX IF NOT EXISTS idx_entries_content_hash ON entries(content_hash);
 
 CREATE TABLE IF NOT EXISTS entry_tags (
     entry_id TEXT NOT NULL,
@@ -85,7 +81,8 @@ CREATE TABLE IF NOT EXISTS local_file_ids (
     volume_id  TEXT NOT NULL,
     file_id    TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
-    UNIQUE (volume_id, file_id)
+    UNIQUE (volume_id, file_id),
+    FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS local_media_meta (
@@ -232,9 +229,16 @@ fn check_foreign_keys(conn: &Connection) -> Result<()> {
 /// Incremental schema upgrade hook for older database versions (`0 < version < DB_VERSION`).
 fn upgrade_schema(conn: &Connection, from_version: i32) -> Result<()> {
     match from_version {
-        3 => {
+        3 | 4 => {
             backup_db_before_upgrade(conn, from_version)?;
-            migrate_v3_to_v4(conn)?;
+            let mut ver = from_version;
+            if ver == 3 {
+                migrate_v3_to_v4(conn)?;
+                ver = 4;
+            }
+            if ver == 4 {
+                migrate_v4_to_v5(conn)?;
+            }
             check_foreign_keys(conn)?;
             Ok(())
         }
@@ -268,10 +272,53 @@ fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
             SELECT id, rel_path, kind, status, size, mtime_ms, quick_hash, content_hash, dir_sig_json
             FROM entries;
             DROP TABLE entries;
-            ALTER TABLE entries_v4 RENAME TO entries;",
+            ALTER TABLE entries_v4 RENAME TO entries;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_present_rel_path ON entries(rel_path) WHERE status = 'present';
+            PRAGMA user_version = 4;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    res
+}
+
+/// Migrate schema v4 -> v5: recreate `local_file_ids` with `ON DELETE CASCADE`
+/// foreign key to `entries(id)` (filtering any orphaned rows), and drop the 4 unused
+/// secondary indexes on `entries`.
+fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let res = (|| -> Result<()> {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_file_ids (
+                entry_id   TEXT PRIMARY KEY,
+                volume_id  TEXT NOT NULL,
+                file_id    TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE (volume_id, file_id)
+            );
+            CREATE TABLE local_file_ids_v5 (
+                entry_id   TEXT PRIMARY KEY,
+                volume_id  TEXT NOT NULL,
+                file_id    TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE (volume_id, file_id),
+                FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE
+            );
+            INSERT INTO local_file_ids_v5 (entry_id, volume_id, file_id, updated_at)
+            SELECT entry_id, volume_id, file_id, updated_at
+            FROM local_file_ids
+            WHERE entry_id IN (SELECT id FROM entries);
+            DROP TABLE local_file_ids;
+            ALTER TABLE local_file_ids_v5 RENAME TO local_file_ids;
+            DROP INDEX IF EXISTS idx_entries_rel_path;
+            DROP INDEX IF EXISTS idx_entries_status;
+            DROP INDEX IF EXISTS idx_entries_quick_hash;
+            DROP INDEX IF EXISTS idx_entries_content_hash;",
         )?;
         tx.execute_batch(SCHEMA_SQL)?;
-        tx.execute_batch(&format!("PRAGMA user_version = {DB_VERSION};"))?;
+        tx.execute_batch("PRAGMA user_version = 5;")?;
         tx.commit()?;
         Ok(())
     })();
@@ -502,8 +549,8 @@ pub fn replace_domain_state(conn: &mut Connection, state: &DomainState) -> Resul
 }
 
 /// Atomically persist a `DomainPatch` (`forward = true` applies after-state; `false` restores before-state)
-/// in a single SQLite transaction. Preserves `entry_tags` on entry updates and avoids `UNIQUE(rel_path)`
-/// collisions during swaps/renames.
+/// in a single SQLite transaction. Preserves `entry_tags` on entry updates and avoids partial unique index
+/// `idx_entries_present_rel_path` collisions during swaps/renames.
 pub fn apply_domain_patch(conn: &mut Connection, patch: &DomainPatch, forward: bool) -> Result<()> {
     if patch.is_empty() {
         return Ok(());
@@ -572,7 +619,7 @@ pub fn apply_domain_patch(conn: &mut Connection, patch: &DomainPatch, forward: b
     }
 
     // 5. Clear rel_path with a unique sentinel on existing entries being updated to prevent
-    //    UNIQUE(rel_path) collisions during swaps or case-only renames without cascading entry_tags.
+    //    `idx_entries_present_rel_path` collisions during swaps or case-only renames without cascading entry_tags.
     {
         let mut stmt_tmp = tx.prepare_cached("UPDATE entries SET rel_path = ?1 WHERE id = ?2")?;
         for (&id, (before, after)) in &patch.entries {
@@ -917,6 +964,38 @@ pub fn delete_media_meta(conn: &Connection, rel_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Remove cached `local_media_meta` rows whose `rel_path` is no longer present in `live_paths`.
+/// Returns the number of pruned rows.
+pub fn prune_orphan_media_meta(
+    conn: &mut Connection,
+    live_paths: &HashSet<String>,
+) -> Result<usize> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stale: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT rel_path FROM local_media_meta")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let rel = row?;
+            if !live_paths.contains(&rel) {
+                out.push(rel);
+            }
+        }
+        out
+    };
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    {
+        let mut del = tx.prepare_cached("DELETE FROM local_media_meta WHERE rel_path = ?1")?;
+        for rel in &stale {
+            del.execute(params![rel])?;
+        }
+    }
+    tx.commit()?;
+    Ok(stale.len())
+}
+
 // -------------------------------------------------------------------------
 // Local Recent Tags Cache
 // -------------------------------------------------------------------------
@@ -1035,6 +1114,13 @@ mod tests {
         let mut conn = open_in_memory().unwrap();
         let e1 = EntryId::new_v7();
         let e2 = EntryId::new_v7();
+        for (eid, rel) in [(e1, "a.png"), (e2, "b.png")] {
+            conn.execute(
+                "INSERT INTO entries (id, rel_path, kind, status) VALUES (?1, ?2, 'file', 'present')",
+                params![eid.to_string(), rel],
+            )
+            .unwrap();
+        }
         let fid_a = OsFileId {
             volume_id: "dev:1".into(),
             file_id: "ino:10".into(),
@@ -1438,5 +1524,181 @@ mod tests {
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.entries[&good_entry].kind, EntryKind::File);
         assert_eq!(state.entries[&good_entry].status, EntryStatus::Present);
+    }
+
+    #[test]
+    fn upgrades_v4_to_v5_drops_unused_indexes_cascades_file_ids_and_creates_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("v4.sqlite");
+        let e1 = EntryId::new_v7();
+        let orphan = EntryId::new_v7();
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE tags (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT,
+                     color TEXT, is_divider INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX idx_tags_parent ON tags(parent_id);
+                 CREATE TABLE entries (
+                     id TEXT PRIMARY KEY, rel_path TEXT NOT NULL, kind TEXT NOT NULL,
+                     status TEXT NOT NULL, size INTEGER, mtime_ms INTEGER,
+                     quick_hash TEXT, content_hash TEXT, dir_sig_json TEXT
+                 );
+                 CREATE INDEX idx_entries_rel_path ON entries(rel_path);
+                 CREATE UNIQUE INDEX idx_entries_present_rel_path ON entries(rel_path) WHERE status = 'present';
+                 CREATE INDEX idx_entries_status ON entries(status);
+                 CREATE INDEX idx_entries_quick_hash ON entries(quick_hash);
+                 CREATE INDEX idx_entries_content_hash ON entries(content_hash);
+                 CREATE TABLE entry_tags (
+                     entry_id TEXT NOT NULL, tag_id TEXT NOT NULL,
+                     PRIMARY KEY (entry_id, tag_id),
+                     FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE,
+                     FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+                 );
+                 CREATE INDEX idx_entry_tags_tag ON entry_tags(tag_id);
+                 CREATE TABLE local_file_ids (
+                     entry_id TEXT PRIMARY KEY, volume_id TEXT NOT NULL,
+                     file_id TEXT NOT NULL, updated_at INTEGER NOT NULL,
+                     UNIQUE (volume_id, file_id)
+                 );
+                 CREATE TABLE local_media_meta (
+                     rel_path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL,
+                     width INTEGER, height INTEGER, duration_ms INTEGER
+                 );
+                 CREATE TABLE local_recent_tags (
+                     tag_id TEXT PRIMARY KEY, last_used_at INTEGER NOT NULL,
+                     FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+                 );
+                 CREATE INDEX idx_local_recent_tags_used ON local_recent_tags(last_used_at DESC);
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entries (id, rel_path, kind, status) VALUES (?1, 'keep.png', 'file', 'present')",
+                params![e1.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO local_file_ids (entry_id, volume_id, file_id, updated_at) VALUES (?1, 'v1', 'f1', 100)",
+                params![e1.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO local_file_ids (entry_id, volume_id, file_id, updated_at) VALUES (?1, 'v1', 'f2', 100)",
+                params![orphan.to_string()],
+            )
+            .unwrap();
+        }
+
+        let mut conn = open_db(&db_file).unwrap();
+        let bak_file = dir.path().join("v4.sqlite.v4.bak");
+        assert!(bak_file.is_file(), "expected v4 pre-migration backup");
+
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+
+        // Orphan row was filtered out during migration; valid row preserved.
+        let file_ids = load_local_file_ids(&conn).unwrap();
+        assert_eq!(file_ids.len(), 1);
+        assert!(file_ids.contains_key(&e1));
+        assert!(!file_ids.contains_key(&orphan));
+
+        // Exactly the 4 retained explicit indexes exist in sqlite_master.
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'
+                 ORDER BY name",
+            )
+            .unwrap();
+        let indexes: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        drop(stmt);
+        assert_eq!(
+            indexes,
+            vec![
+                "idx_entries_present_rel_path",
+                "idx_entry_tags_tag",
+                "idx_local_recent_tags_used",
+                "idx_tags_parent",
+            ]
+        );
+
+        // Deleting an entry (or replacing domain state) cascades into local_file_ids.
+        conn.execute("DELETE FROM entries WHERE id = ?1", params![e1.to_string()])
+            .unwrap();
+        assert!(load_local_file_ids(&conn).unwrap().is_empty());
+
+        // Inserting a local_file_ids row for a non-existent entry is rejected by FK.
+        let orphan_insert = set_local_file_id(
+            &mut conn,
+            orphan,
+            &OsFileId {
+                volume_id: "v1".into(),
+                file_id: "f9".into(),
+            },
+            200,
+        );
+        assert!(orphan_insert.is_err());
+    }
+
+    #[test]
+    fn prune_orphan_media_meta_removes_only_stale_paths() {
+        let mut conn = open_in_memory().unwrap();
+        upsert_media_meta(
+            &mut conn,
+            &[
+                (
+                    "keep.png".into(),
+                    MediaMeta {
+                        size: 10,
+                        mtime_ms: 1,
+                        width: Some(100),
+                        height: Some(100),
+                        duration_ms: None,
+                    },
+                ),
+                (
+                    "gone.png".into(),
+                    MediaMeta {
+                        size: 20,
+                        mtime_ms: 2,
+                        width: Some(200),
+                        height: Some(200),
+                        duration_ms: None,
+                    },
+                ),
+                (
+                    "sub/also_gone.mp4".into(),
+                    MediaMeta {
+                        size: 30,
+                        mtime_ms: 3,
+                        width: Some(640),
+                        height: Some(480),
+                        duration_ms: Some(1000),
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+
+        let live: HashSet<String> = ["keep.png".to_string()].into_iter().collect();
+        let pruned = prune_orphan_media_meta(&mut conn, &live).unwrap();
+        assert_eq!(pruned, 2);
+        assert!(get_media_meta(&conn, "keep.png").unwrap().is_some());
+        assert!(get_media_meta(&conn, "gone.png").unwrap().is_none());
+        assert!(
+            get_media_meta(&conn, "sub/also_gone.mp4")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(prune_orphan_media_meta(&mut conn, &live).unwrap(), 0);
     }
 }

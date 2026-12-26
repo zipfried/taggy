@@ -8,8 +8,8 @@ use crate::db::{
     LoadDiagnostics, MAX_RECENT_TAGS, MediaMeta, MediaMetaCache, apply_domain_patch,
     current_wall_ms, delete_media_meta, get_local_file_id_row, get_media_meta, is_domain_empty,
     load_domain_state_with_diagnostics, load_media_dims_cache, load_media_meta_cache,
-    load_recent_tags, open_db, rename_media_meta, upsert_media_dims, upsert_media_meta,
-    upsert_recent_tag,
+    load_recent_tags, open_db, prune_orphan_media_meta, rename_media_meta, upsert_media_dims,
+    upsert_media_meta, upsert_recent_tag,
 };
 use crate::domain::{
     DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState,
@@ -361,6 +361,11 @@ impl Workspace {
 
     pub fn delete_media_meta(&self, rel_path: &str) -> Result<()> {
         delete_media_meta(&self.conn, rel_path)
+    }
+
+    /// Remove cached `local_media_meta` rows whose `rel_path` is no longer present on disk.
+    pub fn prune_orphan_media_meta(&mut self, live_paths: &HashSet<String>) -> Result<usize> {
+        prune_orphan_media_meta(&mut self.conn, live_paths)
     }
 
     // -------------------------------------------------------------------------
