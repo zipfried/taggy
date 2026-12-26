@@ -340,28 +340,86 @@ fn matches_another_managed_file(
     false
 }
 
-fn is_reused_os_id_collision(
+/// Check whether `new_rel` corroborates a genuine rename/move (possibly with edits)
+/// of `old_rel` rather than an unrelated file reusing the same OS inode:
+/// matching basename (case-insensitive) or same parent directory with matching extension.
+fn path_corroborates_rename_or_edit(old_rel: &str, new_rel: &str) -> bool {
+    if rel_name(old_rel).eq_ignore_ascii_case(rel_name(new_rel)) {
+        return true;
+    }
+    if rel_parent(old_rel) == rel_parent(new_rel) {
+        let old_ext = rel_ext_lower(old_rel);
+        let new_ext = rel_ext_lower(new_rel);
+        if old_ext.is_some() && old_ext == new_ext {
+            return true;
+        }
+    }
+    false
+}
+
+/// Positively validate an L2 OS File ID move candidate to guard against OS inode reuse
+/// (e.g., Linux `ext4`/`tmpfs` immediately reassigning a deleted file's inode to a brand-new
+/// unrelated file, or matching a large file solely on a 48 KiB `quick_hash`).
+fn is_valid_l2_move_candidate(
     root: &Path,
     db: &DbEntry,
     si: usize,
     scanned: &[ScannedItem],
     input: &MissingReconcileInput,
 ) -> bool {
-    if input.in_place_fallback_ids.contains(&db.id) && scanned[si].rel_path == db.rel_path {
-        return true;
+    let cand_rel = scanned[si].rel_path.as_str();
+    if input.in_place_fallback_ids.contains(&db.id) && cand_rel == db.rel_path {
+        return false;
     }
-    if db.kind == EntryKind::File {
-        let abs = join_rel_path(root, &scanned[si].rel_path);
-        if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+    let abs = join_rel_path(root, cand_rel);
+    match db.kind {
+        EntryKind::File => {
+            let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+                return false;
+            };
             let sz = meta.len();
-            if !file_matches_entry_fingerprint(&abs, sz, db)
-                && matches_another_managed_file(&abs, sz, db.id, &input.missing)
+            let cand_mtime_ms = meta_mtime_ms(&meta);
+            let fp_matches = file_matches_entry_fingerprint(&abs, sz, db);
+            if !fp_matches && matches_another_managed_file(&abs, sz, db.id, &input.missing) {
+                return false;
+            }
+            if db.status == EntryStatus::Missing {
+                return fp_matches
+                    && (db.content_hash.is_some()
+                        || large_file_quick_match_corroborated(db, cand_rel, cand_mtime_ms));
+            }
+            if db.quick_hash.is_some() {
+                if fp_matches {
+                    db.content_hash.is_some()
+                        || large_file_quick_match_corroborated(db, cand_rel, cand_mtime_ms)
+                } else {
+                    cand_rel != db.rel_path
+                        && path_corroborates_rename_or_edit(&db.rel_path, cand_rel)
+                }
+            } else {
+                db.size == Some(sz) || path_corroborates_rename_or_edit(&db.rel_path, cand_rel)
+            }
+        }
+        EntryKind::Dir => {
+            if let Some(ref sig_json) = db.dir_sig
+                && let Ok(db_sig) = DirSignature::from_json(sig_json)
+                && !db_sig.children.is_empty()
             {
-                return true;
+                let sig_matches = DirSignature::from_dir(&abs, &input.config)
+                    .ok()
+                    .is_some_and(|ds| dir_signatures_match(&db_sig, &ds));
+                if db.status == EntryStatus::Missing {
+                    sig_matches
+                } else {
+                    sig_matches
+                        || rel_name(&db.rel_path).eq_ignore_ascii_case(rel_name(cand_rel))
+                        || rel_parent(&db.rel_path) == rel_parent(cand_rel)
+                }
+            } else {
+                true
             }
         }
     }
-    false
 }
 
 fn check_entry_on_disk(
@@ -1247,7 +1305,7 @@ fn match_l2_windows_tier(
             for &si in cands {
                 if matched_scan.contains(&si)
                     || scanned[si].kind != db.kind
-                    || is_reused_os_id_collision(root, db, si, scanned, input)
+                    || !is_valid_l2_move_candidate(root, db, si, scanned, input)
                 {
                     continue;
                 }
@@ -1318,7 +1376,7 @@ pub fn plan_reconcile_missing(
                     let abs = join_rel_path(root, &scanned[si].rel_path);
                     if let Ok(actual) = OsFileId::from_path(&abs)
                         && &actual == oid
-                        && !is_reused_os_id_collision(root, db, si, scanned, input)
+                        && is_valid_l2_move_candidate(root, db, si, scanned, input)
                     {
                         matched_scan.insert(si);
                         matched_db.insert(db.id);
@@ -1551,20 +1609,10 @@ fn large_file_quick_match_corroborated(
     cand_rel: &str,
     cand_mtime_ms: Option<i64>,
 ) -> bool {
-    if rel_name(&db.rel_path).eq_ignore_ascii_case(rel_name(cand_rel)) {
-        return true;
-    }
     if db.mtime_ms.is_some() && db.mtime_ms == cand_mtime_ms {
         return true;
     }
-    if rel_parent(&db.rel_path) == rel_parent(cand_rel) {
-        let db_ext = rel_ext_lower(&db.rel_path);
-        let cand_ext = rel_ext_lower(cand_rel);
-        if db_ext.is_some() && db_ext == cand_ext {
-            return true;
-        }
-    }
-    false
+    path_corroborates_rename_or_edit(&db.rel_path, cand_rel)
 }
 
 fn match_l3(
@@ -2608,6 +2656,7 @@ mod tests {
 
         // Must NOT falsely match solely on 48 KiB quick_hash without corroboration.
         let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 0);
         assert_eq!(rep.moved_l3, 0);
         assert_eq!(ws.state().entries[&eid].status, EntryStatus::Missing);
 
@@ -2668,5 +2717,108 @@ mod tests {
         assert_eq!(ws.state().entries[&eid_a].rel_path, "b.txt");
         assert_eq!(ws.state().entries[&eid_c].status, EntryStatus::Present);
         assert_eq!(ws.state().entries[&eid_c].rel_path, "d.txt");
+    }
+
+    #[test]
+    fn reused_os_file_id_by_unrelated_unmanaged_file_does_not_steal_tags() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("dir_a")).unwrap();
+        std::fs::create_dir_all(root.join("dir_b")).unwrap();
+        std::fs::write(root.join("dir_a/vacation.jpg"), b"jpeg-vacation-bytes").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let tag = ws.ensure_tag_path("photos").unwrap();
+        let eid = ws
+            .tag_path("dir_a/vacation.jpg", EntryKind::File, tag)
+            .unwrap();
+        ws.reconcile().unwrap();
+
+        // Simulate Linux inode reuse by a brand-new unrelated unmanaged file.
+        std::fs::remove_file(root.join("dir_a/vacation.jpg")).unwrap();
+        let notes = root.join("dir_b/notes.txt");
+        std::fs::write(&notes, b"completely unrelated text note").unwrap();
+        let reused_fid = OsFileId::from_path(&notes).unwrap();
+        crate::db::set_local_file_id(ws.conn_mut(), eid, &reused_fid, current_wall_ms()).unwrap();
+
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 0);
+        assert_eq!(rep.moved_l3, 0);
+        assert_eq!(ws.state().entries[&eid].status, EntryStatus::Missing);
+        assert_eq!(ws.state().entries[&eid].rel_path, "dir_a/vacation.jpg");
+    }
+
+    #[test]
+    fn missing_entry_does_not_resurrect_via_reused_os_file_id() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("2.png"), b"original-image-data").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let tag = ws.ensure_tag_path("art").unwrap();
+        let eid = ws.tag_path("2.png", EntryKind::File, tag).unwrap();
+        ws.reconcile().unwrap();
+
+        std::fs::remove_file(root.join("2.png")).unwrap();
+        ws.reconcile().unwrap();
+        assert_eq!(ws.state().entries[&eid].status, EntryStatus::Missing);
+
+        // Place an unrelated file at the same path and assign it to the missing entry's OS ID.
+        let replacement = root.join("2.png");
+        std::fs::write(&replacement, b"totally-different-replacement-payload").unwrap();
+        let reused_fid = OsFileId::from_path(&replacement).unwrap();
+        crate::db::set_local_file_id(ws.conn_mut(), eid, &reused_fid, current_wall_ms()).unwrap();
+
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 0);
+        assert_eq!(rep.moved_l3, 0);
+        assert_eq!(ws.state().entries[&eid].status, EntryStatus::Missing);
+    }
+
+    #[test]
+    fn l2_tracks_moved_large_file_and_renamed_edited_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace_fs::init_workspace(root).unwrap();
+        let cfg_path = crate::workspace_fs::config_path(root);
+        let mut cfg = WorkspaceConfig::load(&cfg_path).unwrap();
+        cfg.eager_hash_max_bytes = 64 * 1024;
+        cfg.save(&cfg_path).unwrap();
+
+        std::fs::create_dir_all(root.join("dir_a")).unwrap();
+        std::fs::create_dir_all(root.join("dir_b")).unwrap();
+        let big = vec![0x55_u8; 100 * 1024];
+        std::fs::write(root.join("dir_a/video.mp4"), &big).unwrap();
+        std::fs::write(root.join("dir_a/draft.md"), b"initial draft text").unwrap();
+
+        let mut ws = Workspace::open(root).unwrap();
+        let t_vid = ws.ensure_tag_path("videos").unwrap();
+        let t_doc = ws.ensure_tag_path("docs").unwrap();
+        let eid_vid = ws
+            .tag_path("dir_a/video.mp4", EntryKind::File, t_vid)
+            .unwrap();
+        let eid_doc = ws
+            .tag_path("dir_a/draft.md", EntryKind::File, t_doc)
+            .unwrap();
+        ws.reconcile().unwrap();
+        assert!(ws.state().entries[&eid_vid].content_hash.is_none());
+
+        // (a) Genuine rename/move of a large file to a different dir & name preserves mtime_ms.
+        std::fs::rename(root.join("dir_a/video.mp4"), root.join("dir_b/movie.mov")).unwrap();
+        // (b) Rename + edit in the same dir with matching extension.
+        std::fs::rename(root.join("dir_a/draft.md"), root.join("dir_a/final.md")).unwrap();
+        std::fs::write(
+            root.join("dir_a/final.md"),
+            b"updated and expanded final document contents",
+        )
+        .unwrap();
+
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 2);
+        assert_eq!(rep.moved_l3, 0);
+        assert_eq!(ws.state().entries[&eid_vid].status, EntryStatus::Present);
+        assert_eq!(ws.state().entries[&eid_vid].rel_path, "dir_b/movie.mov");
+        assert_eq!(ws.state().entries[&eid_doc].status, EntryStatus::Present);
+        assert_eq!(ws.state().entries[&eid_doc].rel_path, "dir_a/final.md");
     }
 }
