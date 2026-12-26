@@ -1,0 +1,134 @@
+use std::collections::HashMap;
+
+use crate::domain::{EntryKind, EntryStatus};
+use crate::scanner::ScannedItem;
+use crate::workspace::Workspace;
+
+use super::eval::{eval_groups_in_mem, has_valid_dims_entry, matches_dir_scope, pre_lower_groups};
+use super::{MediaDimsLookup, QuerySpec, SortOrder, Term};
+
+impl Workspace {
+    /// Identify candidate relative paths that still need filesystem stat and/or image header
+    /// dimension probing to evaluate `spec` accurately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_unprobed_candidates<D: MediaDimsLookup + ?Sized>(
+        &self,
+        spec: &QuerySpec,
+        disk_items: &[ScannedItem],
+        meta_cache: &HashMap<String, (u64, i64)>,
+        media_dims: &D,
+        is_image: impl Fn(&str) -> bool,
+        max_batch: usize,
+    ) -> Vec<String> {
+        let need_meta = spec.needs_meta();
+        let need_dims = spec.needs_image_dims();
+        if !need_meta && !need_dims {
+            return Vec::new();
+        }
+        let mut to_probe = Vec::new();
+        let lower_groups = pre_lower_groups(&spec.groups);
+        let cheap_groups: Vec<Vec<(Term, Option<String>)>> = lower_groups
+            .into_iter()
+            .filter(|g| g.iter().all(|(t, _)| !t.needs_meta()))
+            .collect();
+        let scope = spec.dir_scope.as_ref();
+
+        if spec.requires_managed() {
+            if !need_dims {
+                return Vec::new();
+            }
+            for e in self.state.entries.values() {
+                if e.kind != EntryKind::File {
+                    continue;
+                }
+                let status = self
+                    .state
+                    .entry_status(e.id)
+                    .unwrap_or(EntryStatus::Missing);
+                if status != EntryStatus::Present
+                    || !matches_dir_scope(&e.rel_path, scope)
+                    || !is_image(&e.rel_path)
+                {
+                    continue;
+                }
+                let (sz, mt) = meta_cache
+                    .get(&e.rel_path)
+                    .map(|&(s, m)| (Some(s), Some(m)))
+                    .unwrap_or((e.size, e.mtime_ms));
+                if !has_valid_dims_entry(media_dims, &e.rel_path, sz, mt) {
+                    to_probe.push(e.rel_path.clone());
+                    if to_probe.len() >= max_batch {
+                        break;
+                    }
+                }
+            }
+            return to_probe;
+        }
+
+        let closure = self.tag_closure_ancestors();
+        let mut consider = |rel: &str, kind: EntryKind, sz: Option<u64>, mt: Option<i64>| -> bool {
+            let explicit = self
+                .state
+                .present_path_to_entry
+                .get(rel)
+                .map(|&eid| self.state.active_entry_tags(eid))
+                .unwrap_or(&[]);
+            if !cheap_groups.is_empty() {
+                let rel_lower = rel.to_lowercase();
+                if !eval_groups_in_mem(
+                    &cheap_groups,
+                    kind,
+                    EntryStatus::Present,
+                    &rel_lower,
+                    explicit,
+                    closure,
+                    None,
+                    None,
+                    None,
+                ) {
+                    return false;
+                }
+            }
+            let missing_meta = sz.is_none() || mt.is_none();
+            let missing_dims = need_dims
+                && kind == EntryKind::File
+                && is_image(rel)
+                && !has_valid_dims_entry(media_dims, rel, sz, mt);
+            if missing_meta || missing_dims {
+                to_probe.push(rel.to_string());
+                if to_probe.len() >= max_batch {
+                    return true;
+                }
+            }
+            false
+        };
+
+        if !disk_items.is_empty() {
+            for s in disk_items {
+                if !matches_dir_scope(&s.rel_path, scope) {
+                    continue;
+                }
+                let (sz, mt) = meta_cache
+                    .get(&s.rel_path)
+                    .map(|&(sz, mt)| (Some(sz), Some(mt)))
+                    .unwrap_or((None, None));
+                if consider(&s.rel_path, s.kind, sz, mt) {
+                    break;
+                }
+            }
+        } else {
+            for bi in self
+                .read_dir_merged(scope.map(|s| s.rel_path.as_str()), SortOrder::NameAsc)
+                .unwrap_or_default()
+            {
+                if bi.status != EntryStatus::Present {
+                    continue;
+                }
+                if consider(&bi.rel_path, bi.kind, bi.size, bi.mtime_ms) {
+                    break;
+                }
+            }
+        }
+        to_probe
+    }
+}
