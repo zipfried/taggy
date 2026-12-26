@@ -1728,8 +1728,8 @@ fn video_metadata_uses_unified_media_meta_without_sidecar(cx: &mut TestAppContex
         app.open_workspace_path(dir.path(), cx);
         assert_eq!(app.index.media_meta_cache.get(rel), Some(&expected));
         assert_eq!(
-            app.index.media_dims_cache.get(rel),
-            Some(&(fs_meta.len(), mtime, Some((1280, 720))))
+            app.index.media_dims(rel),
+            Some((fs_meta.len(), mtime, Some((1280, 720))))
         );
 
         let ws = app.workspace.as_ref().unwrap();

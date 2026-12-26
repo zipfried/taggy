@@ -1609,9 +1609,14 @@ impl TaggyApp {
         cx.spawn(async move |this, cx| {
             let plan = cx
                 .background_executor()
-                .spawn(async move { plan_reconcile_missing(&root, &input, &scanned) })
+                .spawn(async move {
+                    let plan = plan_reconcile_missing(&root, &input, &scanned);
+                    drop(scanned);
+                    plan
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.index.flush_pending_patches();
                 if app.reconcile_epoch != epoch {
                     return;
                 }
@@ -1833,7 +1838,7 @@ impl TaggyApp {
             &spec,
             self.index.items(),
             &self.index.meta_cache,
-            &self.index.media_dims_cache,
+            &self.index.media_meta_cache,
             |rel| PreviewKind::classify(rel, false) == PreviewKind::Image,
             MAX_PROBE_BATCH,
         );
@@ -1854,7 +1859,7 @@ impl TaggyApp {
                 &spec,
                 self.index.items(),
                 &self.index.meta_cache,
-                &self.index.media_dims_cache,
+                &self.index.media_meta_cache,
             );
             self.items = output.items;
             self.query_truncated = output.truncated;

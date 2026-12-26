@@ -4,12 +4,39 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
+use crate::db::MediaMetaCache;
 use crate::domain::{EntryKind, EntryStatus};
 use crate::error::Result;
 use crate::id::{EntryId, TagId};
 use crate::path::join_rel_path;
 use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::{BrowseItem, MediaDimsCache, Workspace, sort_browse_items};
+
+/// Cached `(size, mtime_ms, optional (width, height))` for a media file.
+pub type MediaDimsEntry = (u64, i64, Option<(u32, u32)>);
+
+/// Abstraction over cached image dimensions so callers can pass either a legacy
+/// `MediaDimsCache` or a unified `MediaMetaCache` without maintaining duplicate maps.
+pub trait MediaDimsLookup {
+    fn get_dims_entry(&self, rel_path: &str) -> Option<MediaDimsEntry>;
+}
+
+impl MediaDimsLookup for MediaDimsCache {
+    fn get_dims_entry(&self, rel_path: &str) -> Option<MediaDimsEntry> {
+        self.get(rel_path).copied()
+    }
+}
+
+impl MediaDimsLookup for MediaMetaCache {
+    fn get_dims_entry(&self, rel_path: &str) -> Option<MediaDimsEntry> {
+        let m = self.get(rel_path)?;
+        let dims = match (m.width, m.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        };
+        Some((m.size, m.mtime_ms, dims))
+    }
+}
 
 pub const MAX_QUERY_RESULTS: usize = 5_000;
 
@@ -240,8 +267,8 @@ fn matches_any_ext(rel_lower: &str, exts: &[String]) -> bool {
     !file_ext.contains('/') && exts.iter().any(|e| e == file_ext)
 }
 
-fn valid_cached_dims(
-    media_dims: &MediaDimsCache,
+fn valid_cached_dims<D: MediaDimsLookup + ?Sized>(
+    media_dims: &D,
     rel_path: &str,
     size: Option<u64>,
     mtime_ms: Option<i64>,
@@ -249,7 +276,7 @@ fn valid_cached_dims(
     let (Some(sz), Some(mt)) = (size, mtime_ms) else {
         return None;
     };
-    let &(cached_sz, cached_mt, dims) = media_dims.get(rel_path)?;
+    let (cached_sz, cached_mt, dims) = media_dims.get_dims_entry(rel_path)?;
     if cached_sz == sz && cached_mt == mt {
         dims
     } else {
@@ -257,8 +284,8 @@ fn valid_cached_dims(
     }
 }
 
-fn has_valid_dims_entry(
-    media_dims: &MediaDimsCache,
+fn has_valid_dims_entry<D: MediaDimsLookup + ?Sized>(
+    media_dims: &D,
     rel_path: &str,
     size: Option<u64>,
     mtime_ms: Option<i64>,
@@ -266,7 +293,7 @@ fn has_valid_dims_entry(
     let (Some(sz), Some(mt)) = (size, mtime_ms) else {
         return false;
     };
-    matches!(media_dims.get(rel_path), Some(&(cs, cm, _)) if cs == sz && cm == mt)
+    matches!(media_dims.get_dims_entry(rel_path), Some((cs, cm, _)) if cs == sz && cm == mt)
 }
 
 fn pre_lower_groups(groups: &[Vec<Term>]) -> Vec<Vec<(Term, Option<String>)>> {
@@ -629,12 +656,12 @@ impl Workspace {
     /// Identify candidate relative paths that still need filesystem stat and/or image header
     /// dimension probing to evaluate `spec` accurately.
     #[allow(clippy::too_many_arguments)]
-    pub fn collect_unprobed_candidates(
+    pub fn collect_unprobed_candidates<D: MediaDimsLookup + ?Sized>(
         &self,
         spec: &QuerySpec,
         disk_items: &[ScannedItem],
         meta_cache: &HashMap<String, (u64, i64)>,
-        media_dims: &MediaDimsCache,
+        media_dims: &D,
         is_image: impl Fn(&str) -> bool,
         max_batch: usize,
     ) -> Vec<String> {
@@ -752,12 +779,12 @@ impl Workspace {
 
     /// Single unified in-memory query evaluator returning truncation metadata and parse warnings.
     /// Sorts ALL matching items before truncating to `MAX_QUERY_RESULTS`.
-    pub fn eval_query_output(
+    pub fn eval_query_output<D: MediaDimsLookup + ?Sized>(
         &self,
         spec: &QuerySpec,
         disk_items: &[ScannedItem],
         meta_cache: &HashMap<String, (u64, i64)>,
-        media_dims: &MediaDimsCache,
+        media_dims: &D,
     ) -> QueryOutput {
         let lower_groups = pre_lower_groups(&spec.groups);
         let closure = self.tag_closure_ancestors();
@@ -935,12 +962,12 @@ impl Workspace {
 
     /// Single unified in-memory query evaluator.
     /// Sorts ALL matching items before truncating to `MAX_QUERY_RESULTS`.
-    pub fn eval_query(
+    pub fn eval_query<D: MediaDimsLookup + ?Sized>(
         &self,
         spec: &QuerySpec,
         disk_items: &[ScannedItem],
         meta_cache: &HashMap<String, (u64, i64)>,
-        media_dims: &MediaDimsCache,
+        media_dims: &D,
     ) -> Vec<BrowseItem> {
         self.eval_query_output(spec, disk_items, meta_cache, media_dims)
             .items
@@ -1616,7 +1643,7 @@ mod tests {
             .collect();
 
         let spec = ws.parse_query("").unwrap();
-        let out = ws.eval_query_output(&spec, &disk_items, &HashMap::new(), &HashMap::new());
+        let out = ws.eval_query_output(&spec, &disk_items, &HashMap::new(), &MediaDimsCache::new());
         assert!(out.truncated);
         assert_eq!(out.total_matched, total);
         assert_eq!(out.items.len(), MAX_QUERY_RESULTS);

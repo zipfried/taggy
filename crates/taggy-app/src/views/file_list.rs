@@ -957,20 +957,6 @@ fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Into
         })
 }
 
-fn direct_child_count(path_index: &[taggy_core::ScannedItem], dir_rel: &str) -> usize {
-    let prefix = format!("{dir_rel}/");
-    path_index
-        .iter()
-        .filter(|it| {
-            if let Some(rest) = it.rel_path.strip_prefix(&prefix) {
-                !rest.is_empty() && !rest.contains('/')
-            } else {
-                false
-            }
-        })
-        .count()
-}
-
 /// Virtualized thumbnail grid powered by `uniform_list` chunked into rows of `grid_cols`.
 /// Only visible cards are rendered and only visible images trigger thumbnail generation.
 fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
@@ -1129,10 +1115,7 @@ fn render_thumbnail_grid(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl
                                                         entry_icon(&rel, item.kind, is_missing, p);
 
                                                     let folder_count = if is_dir && !is_missing {
-                                                        Some(direct_child_count(
-                                                            &this.index.path_index,
-                                                            &rel,
-                                                        ))
+                                                        Some(this.index.direct_child_count(&rel))
                                                     } else {
                                                         None
                                                     };

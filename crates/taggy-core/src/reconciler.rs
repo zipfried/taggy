@@ -2233,7 +2233,12 @@ mod tests {
             ino: None,
         }];
         let q = crate::query::QuerySpec::all().with_term(crate::query::Term::Text("2.png".into()));
-        let out = ws.eval_query_output(&q, &scanned, &HashMap::new(), &HashMap::new());
+        let out = ws.eval_query_output(
+            &q,
+            &scanned,
+            &HashMap::new(),
+            &crate::workspace::MediaDimsCache::new(),
+        );
         assert_eq!(out.items.len(), 2);
         assert_eq!(out.items[0].entry_id, Some(e3));
         assert_eq!(out.items[0].status, EntryStatus::Present);
