@@ -5,10 +5,11 @@ use rusqlite::Connection;
 
 use crate::config::WorkspaceConfig;
 use crate::db::{
-    MAX_RECENT_TAGS, MediaMeta, MediaMetaCache, apply_domain_patch, current_wall_ms,
-    delete_media_meta, get_local_file_id_row, get_media_meta, is_domain_empty, load_domain_state,
-    load_media_dims_cache, load_media_meta_cache, load_recent_tags, open_db, rename_media_meta,
-    upsert_media_dims, upsert_media_meta, upsert_recent_tag,
+    LoadDiagnostics, MAX_RECENT_TAGS, MediaMeta, MediaMetaCache, apply_domain_patch,
+    current_wall_ms, delete_media_meta, get_local_file_id_row, get_media_meta, is_domain_empty,
+    load_domain_state_with_diagnostics, load_media_dims_cache, load_media_meta_cache,
+    load_recent_tags, open_db, rename_media_meta, upsert_media_dims, upsert_media_meta,
+    upsert_recent_tag,
 };
 use crate::domain::{
     DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState,
@@ -95,6 +96,7 @@ pub struct Workspace {
     pub(crate) undo: UndoStack,
     pub(crate) recent_tags: HashMap<TagId, i64>,
     pub(crate) recent_tag_seq: i64,
+    pub(crate) load_diagnostics: LoadDiagnostics,
 }
 
 impl Workspace {
@@ -115,7 +117,12 @@ impl Workspace {
             migrate_legacy_workspace(&root, &mut conn, import_oplogs, import_local_db)?;
         }
 
-        let state = load_domain_state(&conn)?;
+        let (state, load_diagnostics) = load_domain_state_with_diagnostics(&conn)?;
+        if !load_diagnostics.is_clean() {
+            eprintln!(
+                "[taggy-core] load_domain_state encountered corrupt/coerced rows: {load_diagnostics:?}"
+            );
+        }
         let mut recent_tags = load_recent_tags(&conn)?;
         recent_tags.retain(|tid, _| state.tags.get(tid).is_some_and(|t| !t.is_divider));
         let recent_tag_seq = recent_tags.values().copied().max().unwrap_or(0);
@@ -127,6 +134,7 @@ impl Workspace {
             undo: UndoStack::new(MAX_UNDO_STEPS),
             recent_tags,
             recent_tag_seq,
+            load_diagnostics,
         })
     }
 
@@ -151,8 +159,17 @@ impl Workspace {
         &self.conn
     }
 
+    #[cfg(test)]
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     pub fn state(&self) -> &DomainState {
         &self.state
+    }
+
+    pub fn load_diagnostics(&self) -> LoadDiagnostics {
+        self.load_diagnostics
     }
 
     pub fn recent_tags(&self) -> &HashMap<TagId, i64> {
@@ -161,7 +178,12 @@ impl Workspace {
 
     /// Reload authoritative state from `.taggy/taggy.sqlite`.
     pub fn reload_state(&mut self) -> Result<()> {
-        self.state = load_domain_state(&self.conn)?;
+        let (state, diag) = load_domain_state_with_diagnostics(&self.conn)?;
+        if !diag.is_clean() {
+            eprintln!("[taggy-core] load_domain_state encountered corrupt/coerced rows: {diag:?}");
+        }
+        self.state = state;
+        self.load_diagnostics = diag;
         let mut recent_tags = load_recent_tags(&self.conn)?;
         recent_tags.retain(|tid, _| self.state.tags.get(tid).is_some_and(|t| !t.is_divider));
         let loaded_max = recent_tags.values().copied().max().unwrap_or(0);
@@ -194,7 +216,7 @@ impl Workspace {
             entries.truncate(MAX_RECENT_TAGS);
             self.recent_tags = entries.into_iter().collect();
         }
-        let _ = upsert_recent_tag(&self.conn, tag_id, effective_ts, MAX_RECENT_TAGS);
+        let _ = upsert_recent_tag(&mut self.conn, tag_id, effective_ts, MAX_RECENT_TAGS);
     }
 
     fn record_recent_tag(&mut self, tag_id: TagId) {
@@ -1726,7 +1748,7 @@ impl Workspace {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::rename(&old_abs, &new_abs)?;
-        let _ = rename_media_meta(&self.conn, old_rel, new_rel);
+        let _ = rename_media_meta(&mut self.conn, old_rel, new_rel);
 
         let prefix = format!("{old_rel}/");
         let to_update: Vec<(EntryId, String)> = self

@@ -42,6 +42,9 @@ pub enum TaggyError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    #[error("database integrity check failed: {0}")]
+    DatabaseIntegrity(String),
+
     #[error(
         "workspace database schema v{db_version} is newer than this version of Taggy (supports v{app_version}); please upgrade Taggy"
     )]

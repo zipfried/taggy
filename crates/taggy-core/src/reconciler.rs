@@ -547,7 +547,7 @@ impl Workspace {
                 && disk_rel != db.rel_path
                 && disk_rel.eq_ignore_ascii_case(&db.rel_path)
             {
-                let _ = rename_media_meta(&self.conn, &db.rel_path, &disk_rel);
+                let _ = rename_media_meta(&mut self.conn, &db.rel_path, &disk_rel);
                 effective_rel = disk_rel;
                 rel_or_status_changed = true;
                 report.case_updated += 1;
@@ -578,7 +578,7 @@ impl Workspace {
                     .get(f)
                     .is_some_and(|&owner| owner != db.id)
             {
-                let _ = set_local_file_id(&self.conn, db.id, f, now_ms);
+                let _ = set_local_file_id(&mut self.conn, db.id, f, now_ms);
             }
 
             let needs_hash = match db.kind {
@@ -739,7 +739,7 @@ impl Workspace {
             .collect();
         if rename_pairs.len() == 1 {
             let (_, old_rel, new_rel) = rename_pairs[0];
-            let _ = rename_media_meta(&self.conn, old_rel, new_rel);
+            let _ = rename_media_meta(&mut self.conn, old_rel, new_rel);
         } else if rename_pairs.len() > 1 {
             let sentinels: Vec<String> = rename_pairs
                 .iter()
@@ -747,16 +747,16 @@ impl Workspace {
                 .map(|(i, (eid, _, _))| format!("__taggy_mv__:{eid}:{i}"))
                 .collect();
             for ((_, old_rel, _), sentinel) in rename_pairs.iter().zip(&sentinels) {
-                let _ = rename_media_meta(&self.conn, old_rel, sentinel);
+                let _ = rename_media_meta(&mut self.conn, old_rel, sentinel);
             }
             for (sentinel, (_, _, new_rel)) in sentinels.iter().zip(&rename_pairs) {
-                let _ = rename_media_meta(&self.conn, sentinel, new_rel);
+                let _ = rename_media_meta(&mut self.conn, sentinel, new_rel);
             }
         }
 
         for mv in plan.moves {
             if let Some(ref f) = mv.os_id {
-                let _ = set_local_file_id(&self.conn, mv.entry_id, f, now_ms);
+                let _ = set_local_file_id(&mut self.conn, mv.entry_id, f, now_ms);
             }
             if mv.old_rel_path != mv.new_rel_path {
                 report
@@ -780,7 +780,7 @@ impl Workspace {
 
         for upd in plan.in_place_updates {
             if let Some(ref f) = upd.os_id {
-                let _ = set_local_file_id(&self.conn, upd.entry_id, f, now_ms);
+                let _ = set_local_file_id(&mut self.conn, upd.entry_id, f, now_ms);
             }
             let _ = delete_media_meta(&self.conn, &upd.rel_path);
             if let Some(entry_state) = self.state.entries.get(&upd.entry_id) {
@@ -946,7 +946,7 @@ impl Workspace {
         let mtime_ms = meta_mtime_ms(&meta);
         let os_id = os_id_from_meta(&abs, &meta);
         if let Some(ref fid) = os_id {
-            let _ = set_local_file_id(&self.conn, missing_entry_id, fid, current_wall_ms());
+            let _ = set_local_file_id(&mut self.conn, missing_entry_id, fid, current_wall_ms());
         }
         const SYNC_FULL_HASH_MAX_BYTES: u64 = 1024 * 1024;
         let (quick_hash, content_hash, dir_sig) = if meta.is_file() {
@@ -2016,7 +2016,7 @@ mod tests {
             std::fs::remove_file(dir.path().join("3.png")).unwrap();
 
             let reused_fid = OsFileId::from_path(&target_abs).unwrap();
-            set_local_file_id(ws.conn(), e2, &reused_fid, current_wall_ms()).unwrap();
+            set_local_file_id(ws.conn_mut(), e2, &reused_fid, current_wall_ms()).unwrap();
 
             let rep = ws.reconcile().unwrap();
             assert_eq!(rep.moved_l2, 0, "target={target_name}");

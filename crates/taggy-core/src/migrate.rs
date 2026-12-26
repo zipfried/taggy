@@ -582,7 +582,7 @@ fn migrate_legacy_local_db(legacy_path: &Path, target: &mut Connection) -> Resul
         return Ok(());
     }
     let old = Connection::open_with_flags(legacy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let tx = target.transaction()?;
+    let tx = target.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
     if let Ok(mut stmt) =
         old.prepare("SELECT entry_id, volume_id, file_id, updated_at FROM local_file_ids")

@@ -28,11 +28,16 @@ impl EntryKind {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
+    pub fn try_parse(s: &str) -> Option<Self> {
         match s {
-            "dir" => EntryKind::Dir,
-            _ => EntryKind::File,
+            "file" => Some(EntryKind::File),
+            "dir" => Some(EntryKind::Dir),
+            _ => None,
         }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or(EntryKind::File)
     }
 }
 
@@ -51,11 +56,16 @@ impl EntryStatus {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
+    pub fn try_parse(s: &str) -> Option<Self> {
         match s {
-            "missing" => EntryStatus::Missing,
-            _ => EntryStatus::Present,
+            "present" => Some(EntryStatus::Present),
+            "missing" => Some(EntryStatus::Missing),
+            _ => None,
         }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or(EntryStatus::Present)
     }
 }
 

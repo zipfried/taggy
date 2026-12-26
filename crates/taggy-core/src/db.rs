@@ -1,15 +1,44 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::domain::{DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState};
 use crate::error::{Result, TaggyError};
 use crate::id::{EntryId, TagId};
 use crate::os_id::OsFileId;
 use crate::workspace::{MediaDimsCache, MediaDimsRow};
+
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic counts for corrupt or coerced rows encountered while loading `DomainState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoadDiagnostics {
+    pub skipped_tags: usize,
+    pub invalid_tag_parents: usize,
+    pub skipped_entries: usize,
+    pub invalid_entry_kinds: usize,
+    pub invalid_entry_statuses: usize,
+    pub skipped_entry_tags: usize,
+}
+
+impl LoadDiagnostics {
+    pub fn total_issues(&self) -> usize {
+        self.skipped_tags
+            + self.invalid_tag_parents
+            + self.skipped_entries
+            + self.invalid_entry_kinds
+            + self.invalid_entry_statuses
+            + self.skipped_entry_tags
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.total_issues() == 0
+    }
+}
 
 pub const DB_VERSION: i32 = 4;
 pub const MAX_RECENT_TAGS: usize = 50;
@@ -109,9 +138,11 @@ pub fn open_in_memory() -> Result<Connection> {
 }
 
 fn init_connection(conn: &Connection) -> Result<()> {
+    // Set busy_timeout FIRST so concurrent opens don't fail immediately on journal_mode = WAL.
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;",
     )?;
     let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -137,10 +168,76 @@ fn init_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn main_db_file_path(conn: &Connection) -> Option<PathBuf> {
+    let mut stmt = conn.prepare("PRAGMA database_list").ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .ok()?;
+    for row in rows.flatten() {
+        if row.0 == "main" && !row.1.is_empty() {
+            return Some(PathBuf::from(row.1));
+        }
+    }
+    None
+}
+
+fn backup_db_before_upgrade(conn: &Connection, from_version: i32) -> Result<()> {
+    let Some(db_file) = main_db_file_path(conn) else {
+        return Ok(());
+    };
+    let mut bak_os = db_file.into_os_string();
+    bak_os.push(format!(".v{from_version}.bak"));
+    let bak_path = PathBuf::from(bak_os);
+
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = bak_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+    let res = conn.execute("VACUUM INTO ?1", params![tmp_str]);
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &bak_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn check_foreign_keys(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let violations: Vec<(String, i64, String, i64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !violations.is_empty() {
+        return Err(TaggyError::DatabaseIntegrity(format!(
+            "PRAGMA foreign_key_check reported {} violation(s): {:?}",
+            violations.len(),
+            violations
+        )));
+    }
+    Ok(())
+}
+
 /// Incremental schema upgrade hook for older database versions (`0 < version < DB_VERSION`).
 fn upgrade_schema(conn: &Connection, from_version: i32) -> Result<()> {
     match from_version {
-        3 => migrate_v3_to_v4(conn),
+        3 => {
+            backup_db_before_upgrade(conn, from_version)?;
+            migrate_v3_to_v4(conn)?;
+            check_foreign_keys(conn)?;
+            Ok(())
+        }
         _ => Err(TaggyError::UnsupportedDatabaseVersion {
             db_version: from_version,
             app_version: DB_VERSION,
@@ -154,7 +251,7 @@ fn upgrade_schema(conn: &Connection, from_version: i32) -> Result<()> {
 fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
     let res = (|| -> Result<()> {
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE entries_v4 (
                 id           TEXT PRIMARY KEY,
@@ -199,7 +296,10 @@ pub fn is_domain_empty(conn: &Connection) -> Result<bool> {
     Ok(link_count == 0)
 }
 
-pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
+pub fn load_domain_state_with_diagnostics(
+    conn: &Connection,
+) -> Result<(DomainState, LoadDiagnostics)> {
+    let mut diag = LoadDiagnostics::default();
     let mut tags: HashMap<TagId, TagState> = HashMap::new();
     {
         let mut stmt =
@@ -217,9 +317,19 @@ pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
         for row in rows {
             let (id_s, name, parent_s, color, is_divider, sort_order) = row?;
             let Ok(id) = TagId::from_str(&id_s) else {
+                diag.skipped_tags += 1;
                 continue;
             };
-            let parent_id = parent_s.and_then(|s| TagId::from_str(&s).ok());
+            let parent_id = match parent_s {
+                Some(s) => match TagId::from_str(&s) {
+                    Ok(pid) => Some(pid),
+                    Err(_) => {
+                        diag.invalid_tag_parents += 1;
+                        None
+                    }
+                },
+                None => None,
+            };
             tags.insert(
                 id,
                 TagState {
@@ -266,20 +376,35 @@ pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
                 dir_sig,
             ) = row?;
             let Ok(id) = EntryId::from_str(&id_s) else {
+                diag.skipped_entries += 1;
                 continue;
+            };
+            let kind = match EntryKind::try_parse(&kind_s) {
+                Some(k) => k,
+                None => {
+                    diag.invalid_entry_kinds += 1;
+                    EntryKind::File
+                }
+            };
+            let status = match EntryStatus::try_parse(&status_s) {
+                Some(s) => s,
+                None => {
+                    diag.invalid_entry_statuses += 1;
+                    EntryStatus::Present
+                }
             };
             entries.insert(
                 id,
                 EntryState {
                     id,
-                    kind: EntryKind::parse(&kind_s),
+                    kind,
                     rel_path,
                     size: size.map(|v| v.max(0) as u64),
                     mtime_ms,
                     quick_hash,
                     content_hash,
                     dir_sig,
-                    status: EntryStatus::parse(&status_s),
+                    status,
                 },
             );
         }
@@ -296,6 +421,8 @@ pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
                 && tags.contains_key(&tid)
             {
                 entry_tags.insert((eid, tid));
+            } else {
+                diag.skipped_entry_tags += 1;
             }
         }
     }
@@ -307,11 +434,19 @@ pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
         ..Default::default()
     };
     state.finalize();
+    Ok((state, diag))
+}
+
+pub fn load_domain_state(conn: &Connection) -> Result<DomainState> {
+    let (state, diag) = load_domain_state_with_diagnostics(conn)?;
+    if !diag.is_clean() {
+        eprintln!("[taggy-core] load_domain_state encountered corrupt/coerced rows: {diag:?}");
+    }
     Ok(state)
 }
 
 pub fn replace_domain_state(conn: &mut Connection, state: &DomainState) -> Result<()> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "DELETE FROM entry_tags;
          DELETE FROM entries;
@@ -373,7 +508,7 @@ pub fn apply_domain_patch(conn: &mut Connection, patch: &DomainPatch, forward: b
     if patch.is_empty() {
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     // 1. Remove deselected entry_tags first.
     {
@@ -567,21 +702,23 @@ pub fn get_local_file_id_row(
 }
 
 pub fn set_local_file_id(
-    conn: &Connection,
+    conn: &mut Connection,
     entry_id: EntryId,
     fid: &OsFileId,
     now_ms: i64,
 ) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let es = entry_id.to_string();
-    conn.execute(
+    tx.execute(
         "DELETE FROM local_file_ids WHERE (volume_id = ?1 AND file_id = ?2) OR entry_id = ?3",
         params![fid.volume_id, fid.file_id, es],
     )?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO local_file_ids (entry_id, volume_id, file_id, updated_at)
          VALUES (?1, ?2, ?3, ?4)",
         params![es, fid.volume_id, fid.file_id, now_ms],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -648,7 +785,7 @@ pub fn upsert_media_meta(conn: &mut Connection, rows: &[(String, MediaMeta)]) ->
     if rows.is_empty() {
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO local_media_meta (rel_path, size, mtime_ms, width, height, duration_ms)
@@ -702,7 +839,7 @@ pub fn upsert_media_dims(conn: &mut Connection, rows: &[MediaDimsRow]) -> Result
     if rows.is_empty() {
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO local_media_meta (rel_path, size, mtime_ms, width, height, duration_ms)
@@ -731,14 +868,15 @@ pub fn upsert_media_dims(conn: &mut Connection, rows: &[MediaDimsRow]) -> Result
     Ok(())
 }
 
-pub fn rename_media_meta(conn: &Connection, old_rel: &str, new_rel: &str) -> Result<()> {
+pub fn rename_media_meta(conn: &mut Connection, old_rel: &str, new_rel: &str) -> Result<()> {
     if old_rel == new_rel {
         return Ok(());
     }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let lo = format!("{old_rel}/");
     let hi = format!("{old_rel}0");
     let existing: Vec<String> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT rel_path FROM local_media_meta
              WHERE rel_path = ?1 OR (rel_path >= ?2 AND rel_path < ?3)",
         )?;
@@ -756,15 +894,16 @@ pub fn rename_media_meta(conn: &Connection, old_rel: &str, new_rel: &str) -> Res
         } else {
             continue;
         };
-        conn.execute(
+        tx.execute(
             "DELETE FROM local_media_meta WHERE rel_path = ?1",
             params![updated],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE local_media_meta SET rel_path = ?1 WHERE rel_path = ?2",
             params![updated, cur],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -796,19 +935,20 @@ pub fn load_recent_tags(conn: &Connection) -> Result<HashMap<TagId, i64>> {
 }
 
 pub fn upsert_recent_tag(
-    conn: &Connection,
+    conn: &mut Connection,
     tag_id: TagId,
     last_used_at: i64,
     max_rows: usize,
 ) -> Result<()> {
-    conn.execute(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO local_recent_tags (tag_id, last_used_at)
          VALUES (?1, ?2)
          ON CONFLICT(tag_id) DO UPDATE SET
              last_used_at = MAX(local_recent_tags.last_used_at, excluded.last_used_at)",
         params![tag_id.to_string(), last_used_at],
     )?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM local_recent_tags
          WHERE tag_id NOT IN (
              SELECT tag_id FROM local_recent_tags
@@ -817,6 +957,7 @@ pub fn upsert_recent_tag(
          )",
         params![max_rows as i64],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -891,7 +1032,7 @@ mod tests {
 
     #[test]
     fn local_file_ids_replaces_conflicting_entry_or_inode() {
-        let conn = open_in_memory().unwrap();
+        let mut conn = open_in_memory().unwrap();
         let e1 = EntryId::new_v7();
         let e2 = EntryId::new_v7();
         let fid_a = OsFileId {
@@ -903,15 +1044,15 @@ mod tests {
             file_id: "ino:20".into(),
         };
 
-        set_local_file_id(&conn, e1, &fid_a, 100).unwrap();
+        set_local_file_id(&mut conn, e1, &fid_a, 100).unwrap();
         assert_eq!(load_local_file_ids(&conn).unwrap().get(&e1), Some(&fid_a));
 
-        set_local_file_id(&conn, e2, &fid_a, 200).unwrap();
+        set_local_file_id(&mut conn, e2, &fid_a, 200).unwrap();
         let loaded = load_local_file_ids(&conn).unwrap();
         assert!(!loaded.contains_key(&e1));
         assert_eq!(loaded.get(&e2), Some(&fid_a));
 
-        set_local_file_id(&conn, e2, &fid_b, 300).unwrap();
+        set_local_file_id(&mut conn, e2, &fid_b, 300).unwrap();
         assert_eq!(load_local_file_ids(&conn).unwrap().get(&e2), Some(&fid_b));
 
         delete_local_file_id(&conn, e2).unwrap();
@@ -963,7 +1104,7 @@ mod tests {
         );
 
         // Rename migrates both dimensions and duration_ms.
-        rename_media_meta(&conn, "dir", "renamed").unwrap();
+        rename_media_meta(&mut conn, "dir", "renamed").unwrap();
         assert!(get_media_meta(&conn, "dir/clip.mp4").unwrap().is_none());
         assert_eq!(
             get_media_meta(&conn, "renamed/clip.mp4").unwrap(),
@@ -997,7 +1138,7 @@ mod tests {
 
     #[test]
     fn recent_tags_upsert_prunes_cascades_and_upgrades_existing_v3_db() {
-        let conn = open_in_memory().unwrap();
+        let mut conn = open_in_memory().unwrap();
         let t1 = TagId::new_v7();
         let t2 = TagId::new_v7();
         let t3 = TagId::new_v7();
@@ -1009,9 +1150,9 @@ mod tests {
             .unwrap();
         }
 
-        upsert_recent_tag(&conn, t1, 100, 2).unwrap();
-        upsert_recent_tag(&conn, t2, 200, 2).unwrap();
-        upsert_recent_tag(&conn, t3, 300, 2).unwrap();
+        upsert_recent_tag(&mut conn, t1, 100, 2).unwrap();
+        upsert_recent_tag(&mut conn, t2, 200, 2).unwrap();
+        upsert_recent_tag(&mut conn, t3, 300, 2).unwrap();
 
         let loaded = load_recent_tags(&conn).unwrap();
         assert_eq!(loaded.len(), 2);
@@ -1110,5 +1251,192 @@ mod tests {
             [],
         );
         assert!(dup_present.is_err());
+    }
+
+    #[test]
+    fn init_connection_sets_pragmas_and_immediate_tx_handles_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("taggy.sqlite");
+        let conn1 = open_db(&db_file).unwrap();
+
+        let busy: i64 = conn1
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        let journal: String = conn1
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let sync: i64 = conn1
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let fk: i64 = conn1
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy, 5000);
+        assert_eq!(journal.to_lowercase(), "wal");
+        assert_eq!(sync, 1); // NORMAL
+        assert_eq!(fk, 1);
+
+        // Hold an IMMEDIATE write transaction on conn1 briefly while conn2 executes a patch.
+        // With BEGIN IMMEDIATE + busy_timeout, conn2 waits instead of failing with SQLITE_BUSY.
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let db_file_clone = db_file.clone();
+        let writer_handle = std::thread::spawn(move || {
+            let mut conn2 = open_db(&db_file_clone).unwrap();
+            rx_locked.recv().unwrap();
+            let mut patch = DomainPatch::default();
+            let tid = TagId::new_v7();
+            patch.tags.insert(
+                tid,
+                (
+                    None,
+                    Some(TagState {
+                        id: tid,
+                        parent_id: None,
+                        is_divider: false,
+                        name: "contended".into(),
+                        color: None,
+                        sort_order: 0,
+                    }),
+                ),
+            );
+            apply_domain_patch(&mut conn2, &patch, true).unwrap();
+            tid
+        });
+
+        conn1.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        tx_locked.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        conn1.execute_batch("COMMIT;").unwrap();
+
+        let written_tid = writer_handle.join().unwrap();
+        let state = load_domain_state(&conn1).unwrap();
+        assert!(state.tags.contains_key(&written_tid));
+    }
+
+    #[test]
+    fn file_backed_v3_upgrade_creates_backup_and_checks_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("taggy.sqlite");
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE tags (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT,
+                     color TEXT, is_divider INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE entries (
+                     id TEXT PRIMARY KEY, rel_path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+                     status TEXT NOT NULL, size INTEGER, mtime_ms INTEGER,
+                     quick_hash TEXT, content_hash TEXT, dir_sig_json TEXT
+                 );
+                 CREATE TABLE entry_tags (
+                     entry_id TEXT NOT NULL, tag_id TEXT NOT NULL,
+                     PRIMARY KEY (entry_id, tag_id),
+                     FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE,
+                     FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+                 );
+                 INSERT INTO tags (id, name) VALUES ('t1', 'fav');
+                 INSERT INTO entries (id, rel_path, kind, status) VALUES ('e1', 'a.png', 'file', 'present');
+                 INSERT INTO entry_tags (entry_id, tag_id) VALUES ('e1', 't1');
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+
+        let conn = open_db(&db_file).unwrap();
+        let bak_file = dir.path().join("taggy.sqlite.v3.bak");
+        assert!(bak_file.is_file(), "expected pre-migration backup file");
+
+        // Backup contains original v3 schema version and rows.
+        let bak_conn = Connection::open(&bak_file).unwrap();
+        let bak_ver: i32 = bak_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bak_ver, 3);
+        drop(bak_conn);
+        drop(conn);
+
+        // Corrupt FK row should be caught by post-migration foreign_key_check.
+        let bad_file = dir.path().join("bad.sqlite");
+        {
+            let conn = Connection::open(&bad_file).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TABLE tags (
+                     id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT,
+                     color TEXT, is_divider INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE entries (
+                     id TEXT PRIMARY KEY, rel_path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+                     status TEXT NOT NULL, size INTEGER, mtime_ms INTEGER,
+                     quick_hash TEXT, content_hash TEXT, dir_sig_json TEXT
+                 );
+                 CREATE TABLE entry_tags (
+                     entry_id TEXT NOT NULL, tag_id TEXT NOT NULL,
+                     PRIMARY KEY (entry_id, tag_id),
+                     FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE,
+                     FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+                 );
+                 INSERT INTO entry_tags (entry_id, tag_id) VALUES ('ghost_e', 'ghost_t');
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let err = open_db(&bad_file).unwrap_err();
+        assert!(matches!(err, TaggyError::DatabaseIntegrity(_)));
+    }
+
+    #[test]
+    fn load_domain_state_reports_corrupt_and_coerced_rows() {
+        let conn = open_in_memory().unwrap();
+        let good_tag = TagId::new_v7();
+        let good_entry = EntryId::new_v7();
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO tags (id, name, parent_id) VALUES (?1, 'valid', 'not-a-uuid')",
+            params![good_tag.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tags (id, name) VALUES ('bad-tag-uuid', 'broken')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (id, rel_path, kind, status) VALUES (?1, 'ok.png', 'weird_kind', 'weird_status')",
+            params![good_entry.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (id, rel_path, kind, status) VALUES ('bad-entry-uuid', 'bad.png', 'file', 'present')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
+            params![good_entry.to_string(), good_tag.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entry_tags (entry_id, tag_id) VALUES ('bad-entry-uuid', ?1)",
+            params![good_tag.to_string()],
+        )
+        .unwrap();
+
+        let (state, diag) = load_domain_state_with_diagnostics(&conn).unwrap();
+        assert_eq!(diag.skipped_tags, 1);
+        assert_eq!(diag.invalid_tag_parents, 1);
+        assert_eq!(diag.skipped_entries, 1);
+        assert_eq!(diag.invalid_entry_kinds, 1);
+        assert_eq!(diag.invalid_entry_statuses, 1);
+        assert_eq!(diag.skipped_entry_tags, 1);
+        assert_eq!(diag.total_issues(), 6);
+        assert!(!diag.is_clean());
+        assert_eq!(state.tags.len(), 1);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[&good_entry].kind, EntryKind::File);
+        assert_eq!(state.entries[&good_entry].status, EntryStatus::Present);
     }
 }

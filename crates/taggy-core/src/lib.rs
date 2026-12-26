@@ -17,8 +17,8 @@ pub mod watcher;
 pub mod workspace;
 pub mod workspace_fs;
 
-pub use config::WorkspaceConfig;
-pub use db::{MAX_RECENT_TAGS, MediaMeta, MediaMetaCache};
+pub use config::{WorkspaceConfig, atomic_write};
+pub use db::{LoadDiagnostics, MAX_RECENT_TAGS, MediaMeta, MediaMetaCache};
 pub use domain::{DeleteTagMode, DomainState, EntryKind, EntryState, EntryStatus, TagState};
 pub use error::{Result, TaggyError};
 pub use hash::{DirSignature, compute_full_hash, compute_quick_hash};
