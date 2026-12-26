@@ -18,6 +18,27 @@ pub struct ScannedItem {
     pub ino: Option<u64>,
 }
 
+/// Diagnostic counters for skipped entries during a workspace scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    pub skipped_non_utf8: usize,
+    pub skipped_errors: usize,
+}
+
+impl ScanStats {
+    fn merge(&mut self, other: Self) {
+        self.skipped_non_utf8 += other.skipped_non_utf8;
+        self.skipped_errors += other.skipped_errors;
+    }
+}
+
+/// Full output of a parallel workspace scan including skipped-entry diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    pub items: Vec<ScannedItem>,
+    pub stats: ScanStats,
+}
+
 /// Parallel work-stealing workspace traversal inspired by `tobi/disktree`.
 /// Skips `.taggy`, configured heavy/ignored directories, and nested workspaces.
 /// Respects `cancel` so workspace switches stop in-flight scans promptly.
@@ -26,6 +47,16 @@ pub fn scan_workspace_parallel(
     config: &WorkspaceConfig,
     cancel: &AtomicBool,
 ) -> Vec<ScannedItem> {
+    scan_workspace_parallel_with_stats(root, config, cancel).items
+}
+
+/// Same as [`scan_workspace_parallel`], also returning diagnostic counts for
+/// non-UTF-8 filenames and per-entry I/O errors skipped during traversal.
+pub fn scan_workspace_parallel_with_stats(
+    root: &Path,
+    config: &WorkspaceConfig,
+    cancel: &AtomicBool,
+) -> ScanReport {
     scan_dir_rec(root, root, "", config, cancel)
 }
 
@@ -35,30 +66,41 @@ fn scan_dir_rec(
     rel_prefix: &str,
     config: &WorkspaceConfig,
     cancel: &AtomicBool,
-) -> Vec<ScannedItem> {
+) -> ScanReport {
+    let mut report = ScanReport::default();
     if cancel.load(Ordering::Relaxed) {
-        return Vec::new();
+        return report;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            report.stats.skipped_errors += 1;
+            return report;
+        }
     };
 
-    let mut local_items = Vec::new();
     let mut subdirs = Vec::new();
 
     for entry in rd {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(entry) = entry else { continue };
+        let Ok(entry) = entry else {
+            report.stats.skipped_errors += 1;
+            continue;
+        };
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {
+            report.stats.skipped_non_utf8 += 1;
             continue;
         };
         if name == TAGGY_DIR || config.should_ignore_name(name) {
             continue;
         }
-        let Ok(ft) = entry.file_type() else { continue };
+        let Ok(ft) = entry.file_type() else {
+            report.stats.skipped_errors += 1;
+            continue;
+        };
         let abs = entry.path();
         let kind = if ft.is_dir() {
             if is_nested_workspace_dir(root, &abs) {
@@ -77,6 +119,7 @@ fn scan_dir_rec(
             format!("{rel_prefix}/{name}")
         };
         let Ok(rel_path) = normalize_rel_str(&raw_rel) else {
+            report.stats.skipped_errors += 1;
             continue;
         };
 
@@ -91,7 +134,7 @@ fn scan_dir_rec(
         if kind == EntryKind::Dir {
             subdirs.push((abs, rel_path.clone()));
         }
-        local_items.push(ScannedItem {
+        report.items.push(ScannedItem {
             rel_path,
             kind,
             ino,
@@ -99,20 +142,21 @@ fn scan_dir_rec(
     }
 
     if cancel.load(Ordering::Relaxed) || subdirs.is_empty() {
-        return local_items;
+        return report;
     }
 
-    let child_items: Vec<Vec<ScannedItem>> = subdirs
+    let child_reports: Vec<ScanReport> = subdirs
         .into_par_iter()
         .map(|(abs, rel)| scan_dir_rec(root, &abs, &rel, config, cancel))
         .collect();
 
-    let total_extra: usize = child_items.iter().map(Vec::len).sum();
-    local_items.reserve(total_extra);
-    for mut chunk in child_items {
-        local_items.append(&mut chunk);
+    let total_extra: usize = child_reports.iter().map(|r| r.items.len()).sum();
+    report.items.reserve(total_extra);
+    for mut child in child_reports {
+        report.items.append(&mut child.items);
+        report.stats.merge(child.stats);
     }
-    local_items
+    report
 }
 
 #[cfg(test)]

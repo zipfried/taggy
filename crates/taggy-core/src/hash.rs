@@ -68,15 +68,20 @@ impl DirSignature {
     pub fn from_dir(dir: &Path, config: &WorkspaceConfig) -> Result<Self> {
         let mut children = Vec::new();
         for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
+            let Ok(entry) = entry else { continue };
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == crate::path::TAGGY_DIR || config.should_ignore_name(&name) {
                 continue;
             }
-            let meta = entry.metadata()?;
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             if meta.is_dir() {
                 children.push((name, EntryKind::Dir, None));
-            } else {
+            } else if meta.is_file() {
                 children.push((name, EntryKind::File, Some(meta.len())));
             }
         }
@@ -168,5 +173,31 @@ mod tests {
         let json = sa.to_json().unwrap();
         let roundtrip = DirSignature::from_json(&json).unwrap();
         assert_eq!(sa, roundtrip);
+    }
+
+    #[test]
+    fn dir_signature_skips_symlinks_including_broken_links() {
+        let dir = tempdir().unwrap();
+        let sub = dir.path().join("folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("real.wav"), b"audio").unwrap();
+
+        let broken_link = sub.join("broken_link.wav");
+        let missing_target = dir.path().join("does_not_exist.wav");
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&missing_target, &broken_link);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_file(&missing_target, &broken_link);
+
+        let cfg = WorkspaceConfig::default();
+        let sig = DirSignature::from_dir(&sub, &cfg).unwrap();
+        assert_eq!(
+            sig.children,
+            vec![("real.wav".to_string(), EntryKind::File, Some(5))]
+        );
+        // Clean up if symlink creation succeeded on this host.
+        if link_res.is_ok() {
+            assert!(std::fs::symlink_metadata(&broken_link).is_ok());
+        }
     }
 }

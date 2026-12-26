@@ -32,7 +32,9 @@ pub use reconciler::{
     ComputedFingerprint, MissingReconcileInput, ReconcilePlan, ReconcileReport, VerifyReport,
     compute_entry_fingerprints, plan_reconcile_missing,
 };
-pub use scanner::{ScannedItem, scan_workspace_parallel};
+pub use scanner::{
+    ScanReport, ScanStats, ScannedItem, scan_workspace_parallel, scan_workspace_parallel_with_stats,
+};
 pub use undo::MAX_UNDO_STEPS;
 pub use watcher::{WatchEvent, WorkspaceWatcher};
 pub use workspace::{

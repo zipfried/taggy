@@ -924,11 +924,10 @@ impl Workspace {
             )));
         }
 
-        if let Some(&target_id) = self
+        if let Some(target_id) = self
             .state
-            .present_path_to_entry
-            .get(&target_rel)
-            .filter(|&&id| id != missing_entry_id)
+            .find_present_entry_by_path(&target_rel)
+            .filter(|&id| id != missing_entry_id)
         {
             let tag_ids: Vec<TagId> = self.state.active_entry_tags(missing_entry_id).to_vec();
             let mut patch = DomainPatch::default();
@@ -1033,6 +1032,64 @@ impl Workspace {
     }
 }
 
+/// Maximum unmanaged candidates eagerly opened via `OsFileId::from_path` per tier on Windows
+/// (where `readdir` does not provide `ino`), preventing 100k+ handle opens when a file is missing.
+const MAX_WINDOWS_L2_TIER_PROBES: usize = 4096;
+
+fn probe_os_file_ids_map(
+    root: &Path,
+    scanned: &[ScannedItem],
+    indices: &[usize],
+) -> HashMap<OsFileId, Vec<usize>> {
+    let pairs: Vec<(OsFileId, usize)> = indices
+        .par_iter()
+        .filter_map(|&si| {
+            let abs = join_rel_path(root, &scanned[si].rel_path);
+            OsFileId::from_path(&abs).ok().map(|fid| (fid, si))
+        })
+        .collect();
+    let mut map: HashMap<OsFileId, Vec<usize>> = HashMap::new();
+    for (fid, si) in pairs {
+        map.entry(fid).or_default().push(si);
+    }
+    map
+}
+
+fn match_l2_windows_tier(
+    root: &Path,
+    input: &MissingReconcileInput,
+    scanned: &[ScannedItem],
+    tier_indices: &[usize],
+    matched_scan: &mut HashSet<usize>,
+    matched_db: &mut HashSet<EntryId>,
+    l2_moves: &mut Vec<(DbEntry, usize)>,
+) {
+    if tier_indices.is_empty() {
+        return;
+    }
+    let by_full_os_id = probe_os_file_ids_map(root, scanned, tier_indices);
+    for db in &input.missing {
+        if matched_db.contains(&db.id) {
+            continue;
+        }
+        let Some(ref oid) = db.os_id else { continue };
+        if let Some(cands) = by_full_os_id.get(oid) {
+            for &si in cands {
+                if matched_scan.contains(&si)
+                    || scanned[si].kind != db.kind
+                    || is_reused_os_id_collision(root, db, si, scanned, input)
+                {
+                    continue;
+                }
+                matched_scan.insert(si);
+                matched_db.insert(db.id);
+                l2_moves.push((db.clone(), si));
+                break;
+            }
+        }
+    }
+}
+
 /// Pure background-safe L2/L3 planner operating on a `MissingReconcileInput` snapshot
 /// and parallel `ScannedItem` list. Never touches SQLite.
 pub fn plan_reconcile_missing(
@@ -1061,22 +1118,6 @@ pub fn plan_reconcile_missing(
     }
 
     let has_missing_os_ids = input.missing.iter().any(|m| m.os_id.is_some());
-    let by_full_os_id: HashMap<OsFileId, Vec<usize>> = if !has_any_ino && has_missing_os_ids {
-        let pairs: Vec<(OsFileId, usize)> = candidate_indices
-            .par_iter()
-            .filter_map(|&si| {
-                let abs = join_rel_path(root, &scanned[si].rel_path);
-                OsFileId::from_path(&abs).ok().map(|fid| (fid, si))
-            })
-            .collect();
-        let mut map: HashMap<OsFileId, Vec<usize>> = HashMap::new();
-        for (fid, si) in pairs {
-            map.entry(fid).or_default().push(si);
-        }
-        map
-    } else {
-        HashMap::new()
-    };
 
     let by_path: HashMap<&str, usize> = candidate_indices
         .iter()
@@ -1087,17 +1128,19 @@ pub fn plan_reconcile_missing(
     let mut matched_db: HashSet<EntryId> = HashSet::new();
     let mut l2_moves: Vec<(DbEntry, usize)> = Vec::new();
 
-    // Pass 2: L2 OS File ID match (O(1) lookup).
+    // Pass 2: L2 OS File ID match.
     // Never blindly match by rel_path alone, otherwise a renamed/replaced file at the
     // same path steals the missing/mismatched entry's identity and tags.
-    for db in &input.missing {
-        let Some(ref oid) = db.os_id else { continue };
-        let target_ino = oid
-            .file_id
-            .strip_prefix("ino:")
-            .and_then(|s| s.parse::<u64>().ok());
-        if let Some(ino) = target_ino {
-            if let Some(cands) = by_ino.get(&ino) {
+    if has_any_ino && has_missing_os_ids {
+        for db in &input.missing {
+            let Some(ref oid) = db.os_id else { continue };
+            let target_ino = oid
+                .file_id
+                .strip_prefix("ino:")
+                .and_then(|s| s.parse::<u64>().ok());
+            if let Some(ino) = target_ino
+                && let Some(cands) = by_ino.get(&ino)
+            {
                 for &si in cands {
                     if matched_scan.contains(&si) || scanned[si].kind != db.kind {
                         continue;
@@ -1114,19 +1157,100 @@ pub fn plan_reconcile_missing(
                     }
                 }
             }
-        } else if let Some(cands) = by_full_os_id.get(oid) {
-            for &si in cands {
-                if matched_scan.contains(&si)
-                    || scanned[si].kind != db.kind
-                    || is_reused_os_id_collision(root, db, si, scanned, input)
-                {
-                    continue;
-                }
-                matched_scan.insert(si);
-                matched_db.insert(db.id);
-                l2_moves.push((db.clone(), si));
-                break;
-            }
+        }
+    } else if !has_any_ino && has_missing_os_ids {
+        // On Windows (where `readdir` has no `ino`), prioritize narrow candidate tiers
+        // instead of opening `CreateFileW` on all 100k+ unmanaged workspace files.
+        let mut probed: HashSet<usize> = HashSet::new();
+
+        // Tier 1: same parent directory OR matching lowercased basename (zero extra stat syscalls).
+        let missing_parents: HashSet<Option<&str>> = input
+            .missing
+            .iter()
+            .filter(|m| m.os_id.is_some())
+            .map(|m| rel_parent(&m.rel_path))
+            .collect();
+        let missing_names: HashSet<String> = input
+            .missing
+            .iter()
+            .filter(|m| m.os_id.is_some())
+            .map(|m| rel_name(&m.rel_path).to_lowercase())
+            .collect();
+        let mut tier1: Vec<usize> = candidate_indices
+            .iter()
+            .copied()
+            .filter(|&si| {
+                let rel = &scanned[si].rel_path;
+                missing_parents.contains(&rel_parent(rel))
+                    || missing_names.contains(&rel_name(rel).to_lowercase())
+            })
+            .take(MAX_WINDOWS_L2_TIER_PROBES)
+            .collect();
+        probed.extend(tier1.iter().copied());
+        match_l2_windows_tier(
+            root,
+            input,
+            scanned,
+            &tier1,
+            &mut matched_scan,
+            &mut matched_db,
+            &mut l2_moves,
+        );
+        tier1.clear();
+
+        // Tier 2: if missing entries with OS IDs still remain, probe size-matched files
+        // (and remaining candidates if the total unprobed pool is small).
+        let unresolved_os_missing: Vec<&DbEntry> = input
+            .missing
+            .iter()
+            .filter(|m| m.os_id.is_some() && !matched_db.contains(&m.id))
+            .collect();
+        if !unresolved_os_missing.is_empty() {
+            let unprobed: Vec<usize> = candidate_indices
+                .iter()
+                .copied()
+                .filter(|si| !matched_scan.contains(si) && !probed.contains(si))
+                .collect();
+            let tier2: Vec<usize> = if unprobed.len() <= MAX_WINDOWS_L2_TIER_PROBES {
+                unprobed
+            } else {
+                let needed_sizes: HashSet<u64> = unresolved_os_missing
+                    .iter()
+                    .filter(|m| m.kind == EntryKind::File)
+                    .filter_map(|m| m.size)
+                    .collect();
+                let need_dirs = unresolved_os_missing
+                    .iter()
+                    .any(|m| m.kind == EntryKind::Dir);
+                unprobed
+                    .par_iter()
+                    .copied()
+                    .filter(|&si| match scanned[si].kind {
+                        EntryKind::Dir => need_dirs,
+                        EntryKind::File => {
+                            if needed_sizes.is_empty() {
+                                return false;
+                            }
+                            let abs = join_rel_path(root, &scanned[si].rel_path);
+                            std::fs::symlink_metadata(&abs)
+                                .ok()
+                                .is_some_and(|m| needed_sizes.contains(&m.len()))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .take(MAX_WINDOWS_L2_TIER_PROBES)
+                    .collect()
+            };
+            match_l2_windows_tier(
+                root,
+                input,
+                scanned,
+                &tier2,
+                &mut matched_scan,
+                &mut matched_db,
+                &mut l2_moves,
+            );
         }
     }
 
@@ -1241,6 +1365,38 @@ pub fn plan_reconcile_missing(
 
 type MatchPair = (DbEntry, usize);
 
+fn rel_ext_lower(rel: &str) -> Option<String> {
+    Path::new(rel_name(rel))
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+/// For large files (`> eager_hash_max_bytes`) lacking a full `content_hash`, require
+/// corroborating evidence beyond the 48 KiB `quick_hash` to avoid false L3 collisions:
+/// matching filename (case-insensitive), matching `mtime_ms`, or same parent directory
+/// with matching file extension.
+fn large_file_quick_match_corroborated(
+    db: &DbEntry,
+    cand_rel: &str,
+    cand_mtime_ms: Option<i64>,
+) -> bool {
+    if rel_name(&db.rel_path).eq_ignore_ascii_case(rel_name(cand_rel)) {
+        return true;
+    }
+    if db.mtime_ms.is_some() && db.mtime_ms == cand_mtime_ms {
+        return true;
+    }
+    if rel_parent(&db.rel_path) == rel_parent(cand_rel) {
+        let db_ext = rel_ext_lower(&db.rel_path);
+        let cand_ext = rel_ext_lower(cand_rel);
+        if db_ext.is_some() && db_ext == cand_ext {
+            return true;
+        }
+    }
+    false
+}
+
 fn match_l3(
     root: &Path,
     config: &WorkspaceConfig,
@@ -1248,8 +1404,6 @@ fn match_l3(
     scanned: &[ScannedItem],
     unmatched_scan: &[usize],
 ) -> (Vec<MatchPair>, Vec<MatchPair>) {
-    let mut quick_cache: HashMap<usize, Option<String>> = HashMap::new();
-    let mut full_cache: HashMap<usize, Option<String>> = HashMap::new();
     let mut used_scan: HashSet<usize> = HashSet::new();
     let mut file_matches: Vec<MatchPair> = Vec::new();
 
@@ -1259,8 +1413,9 @@ fn match_l3(
         .filter_map(|m| m.size)
         .collect();
     let mut scan_files_by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut scan_file_mtime: HashMap<usize, Option<i64>> = HashMap::new();
     if !needed_sizes.is_empty() {
-        let sized: Vec<(u64, usize)> = unmatched_scan
+        let sized: Vec<(u64, usize, Option<i64>)> = unmatched_scan
             .par_iter()
             .filter_map(|&si| {
                 if scanned[si].kind != EntryKind::File {
@@ -1269,13 +1424,61 @@ fn match_l3(
                 let abs = join_rel_path(root, &scanned[si].rel_path);
                 let meta = std::fs::symlink_metadata(&abs).ok()?;
                 let len = meta.len();
-                needed_sizes.contains(&len).then_some((len, si))
+                needed_sizes
+                    .contains(&len)
+                    .then(|| (len, si, meta_mtime_ms(&meta)))
             })
             .collect();
-        for (len, si) in sized {
+        for (len, si, mt) in sized {
             scan_files_by_size.entry(len).or_default().push(si);
+            scan_file_mtime.insert(si, mt);
         }
     }
+
+    // Parallel quick-hash computation across all size-matched candidates.
+    let all_size_cands: Vec<usize> = scan_files_by_size
+        .values()
+        .flatten()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let quick_cache: HashMap<usize, Option<String>> = all_size_cands
+        .par_iter()
+        .map(|&si| {
+            let abs = join_rel_path(root, &scanned[si].rel_path);
+            (si, compute_quick_hash(&abs).ok())
+        })
+        .collect();
+
+    // Parallel full-hash computation only for candidates whose quick_hash matches
+    // a missing entry that carries a full content_hash.
+    let needed_full_qhs: HashSet<&str> = missing
+        .iter()
+        .filter(|m| m.kind == EntryKind::File && m.content_hash.is_some())
+        .filter_map(|m| m.quick_hash.as_deref())
+        .collect();
+    let full_cand_indices: Vec<usize> = if needed_full_qhs.is_empty() {
+        Vec::new()
+    } else {
+        all_size_cands
+            .iter()
+            .copied()
+            .filter(|si| {
+                quick_cache
+                    .get(si)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(|qh| needed_full_qhs.contains(qh))
+            })
+            .collect()
+    };
+    let full_cache: HashMap<usize, Option<String>> = full_cand_indices
+        .par_iter()
+        .map(|&si| {
+            let abs = join_rel_path(root, &scanned[si].rel_path);
+            (si, compute_full_hash(&abs).ok())
+        })
+        .collect();
 
     for db in missing {
         if db.kind != EntryKind::File {
@@ -1294,20 +1497,21 @@ fn match_l3(
             if used_scan.contains(&si) {
                 continue;
             }
-            let abs = join_rel_path(root, &scanned[si].rel_path);
-            let qh = quick_cache
-                .entry(si)
-                .or_insert_with(|| compute_quick_hash(&abs).ok());
-            if qh.as_deref() != Some(db_qh.as_str()) {
+            if quick_cache.get(&si).and_then(|o| o.as_deref()) != Some(db_qh.as_str()) {
                 continue;
             }
             if let Some(ref db_ch) = db.content_hash {
-                let ch = full_cache
-                    .entry(si)
-                    .or_insert_with(|| compute_full_hash(&abs).ok());
-                if ch.as_deref() != Some(db_ch.as_str()) {
+                if full_cache.get(&si).and_then(|o| o.as_deref()) != Some(db_ch.as_str()) {
                     continue;
                 }
+            } else if sz > config.eager_hash_max_bytes
+                && !large_file_quick_match_corroborated(
+                    db,
+                    &scanned[si].rel_path,
+                    scan_file_mtime.get(&si).copied().flatten(),
+                )
+            {
+                continue;
             }
             scored.push((path_affinity_score(&db.rel_path, &scanned[si].rel_path), si));
         }
@@ -2172,5 +2376,60 @@ mod tests {
                 .collect()
         };
         assert_eq!(raw_tags_2, vec![child.to_string()]);
+    }
+
+    #[test]
+    fn l3_large_file_without_content_hash_requires_corroboration() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+
+        // Lower eager_hash_max_bytes to 64 KiB so a 100 KiB file exercises the >64 MB
+        // quick_hash-only path without writing 65 MB to disk in tests.
+        crate::workspace_fs::init_workspace(root).unwrap();
+        let cfg_path = crate::workspace_fs::config_path(root);
+        let mut cfg = WorkspaceConfig::load(&cfg_path).unwrap();
+        cfg.eager_hash_max_bytes = 64 * 1024;
+        cfg.save(&cfg_path).unwrap();
+
+        // Build two 100 KiB files with IDENTICAL head/mid/tail 16 KiB chunks (same quick_hash)
+        // but different bytes outside the 3 sampled windows.
+        let mut data_a = vec![0xAA_u8; 100 * 1024];
+        let mut data_b = data_a.clone();
+        data_a[20 * 1024] = 0x11;
+        data_b[20 * 1024] = 0x22;
+
+        std::fs::create_dir_all(root.join("dir_a")).unwrap();
+        std::fs::create_dir_all(root.join("dir_b")).unwrap();
+        std::fs::write(root.join("dir_a/original.bin"), &data_a).unwrap();
+
+        let mut ws = Workspace::open(root).unwrap();
+        let tag = ws.ensure_tag_path("large").unwrap();
+        let eid = ws
+            .tag_path("dir_a/original.bin", EntryKind::File, tag)
+            .unwrap();
+        assert!(ws.state().entries[&eid].quick_hash.is_some());
+        assert!(ws.state().entries[&eid].content_hash.is_none());
+
+        // Remove original and write an unrelated file in a different directory with a different name
+        // and different mtime (sleep briefly so mtime differs).
+        std::fs::remove_file(root.join("dir_a/original.bin")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(root.join("dir_b/unrelated.dat"), &data_b).unwrap();
+
+        // Must NOT falsely match solely on 48 KiB quick_hash without corroboration.
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l3, 0);
+        assert_eq!(ws.state().entries[&eid].status, EntryStatus::Missing);
+
+        // Moving with matching basename (`dir_b/original.bin`) corroborates the L3 match.
+        std::fs::rename(
+            root.join("dir_b/unrelated.dat"),
+            root.join("dir_b/original.bin"),
+        )
+        .unwrap();
+        let rep2 = ws.reconcile().unwrap();
+        assert_eq!(rep2.moved_l3, 1);
+        assert_eq!(ws.state().entries[&eid].status, EntryStatus::Present);
+        assert_eq!(ws.state().entries[&eid].rel_path, "dir_b/original.bin");
     }
 }

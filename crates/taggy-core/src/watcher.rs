@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
@@ -12,8 +12,11 @@ use crate::config::WorkspaceConfig;
 use crate::error::Result;
 use crate::path::{TAGGY_DIR, strip_workspace_prefix};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const MAX_WATCHED_DIRS: usize = 512;
+
+/// Maximum distinct changed paths buffered per debounce window before escalating to a full rescan.
+const MAX_WATCH_BATCH_PATHS: usize = 2000;
 
 enum WorkerMsg {
     Raw(notify::Result<Event>),
@@ -23,23 +26,114 @@ enum WorkerMsg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
     FsChanged(Vec<PathBuf>),
+    RescanNeeded { reason: String },
 }
 
 /// Filesystem watcher with platform-appropriate watch strategy:
-/// - On Windows, watches the workspace root recursively with a single handle so
-///   `ReadDirectoryChangesW` never blocks external renames of subdirectories.
-/// - On Linux/macOS, watches the workspace root and prioritized active/managed
+/// - On Windows and macOS, watches the workspace root recursively with a single handle
+///   (`ReadDirectoryChangesW` / FSEvents) so subdirectories are never locked or capped.
+/// - On Linux/other Unix, watches the workspace root and prioritized active/managed
 ///   directories non-recursively (capped at `MAX_WATCHED_DIRS`) so giant repositories
 ///   never exhaust OS `inotify` watch limits.
 pub struct WorkspaceWatcher {
     #[allow(dead_code)]
     watcher: RecommendedWatcher,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fixed_dirs: HashSet<PathBuf>,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     dynamic_dirs: HashSet<PathBuf>,
+    watch_limit_reached: bool,
     stop_tx: Option<mpsc::Sender<WorkerMsg>>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct NestedWorkspaceCache {
+    /// Cached `dir_path -> is_nested_workspace` (has `.taggy/` directory).
+    cache: HashMap<PathBuf, bool>,
+}
+
+impl NestedWorkspaceCache {
+    fn is_nested(&mut self, dir: &Path) -> bool {
+        if let Some(&cached) = self.cache.get(dir) {
+            return cached;
+        }
+        let nested = dir.join(TAGGY_DIR).is_dir();
+        self.cache.insert(dir.to_path_buf(), nested);
+        nested
+    }
+
+    fn invalidate(&mut self, dir: &Path) {
+        self.cache.remove(dir);
+    }
+}
+
+#[derive(Default)]
+struct BatchAccumulator {
+    pending_fs: BTreeSet<PathBuf>,
+    pending_rescan: Option<String>,
+    first_pending: Option<Instant>,
+    nested_cache: NestedWorkspaceCache,
+}
+
+impl BatchAccumulator {
+    fn has_pending(&self) -> bool {
+        self.pending_rescan.is_some() || !self.pending_fs.is_empty()
+    }
+
+    fn ingest(&mut self, root: &Path, cfg: &WorkspaceConfig, msg: notify::Result<Event>) {
+        match msg {
+            Err(err) => {
+                self.pending_fs.clear();
+                self.pending_rescan = Some(format!("watcher error: {err}"));
+                if self.first_pending.is_none() {
+                    self.first_pending = Some(Instant::now());
+                }
+            }
+            Ok(event) => {
+                if event.need_rescan() {
+                    self.pending_fs.clear();
+                    self.pending_rescan = Some("watcher queue overflow (need_rescan)".to_string());
+                    if self.first_pending.is_none() {
+                        self.first_pending = Some(Instant::now());
+                    }
+                    return;
+                }
+                if self.pending_rescan.is_some() {
+                    return;
+                }
+                for path in event.paths {
+                    if is_workspace_fs_event(root, &path, cfg, &mut self.nested_cache) {
+                        self.pending_fs.insert(path);
+                        if self.first_pending.is_none() {
+                            self.first_pending = Some(Instant::now());
+                        }
+                        if self.pending_fs.len() > MAX_WATCH_BATCH_PATHS {
+                            self.pending_fs.clear();
+                            self.pending_rescan = Some(format!(
+                                "watcher event batch exceeded {MAX_WATCH_BATCH_PATHS} paths"
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_event(&mut self) -> Option<WatchEvent> {
+        self.first_pending = None;
+        if let Some(reason) = self.pending_rescan.take() {
+            self.pending_fs.clear();
+            return Some(WatchEvent::RescanNeeded { reason });
+        }
+        if !self.pending_fs.is_empty() {
+            let batch: Vec<PathBuf> = self.pending_fs.iter().cloned().collect();
+            self.pending_fs.clear();
+            return Some(WatchEvent::FsChanged(batch));
+        }
+        None
+    }
 }
 
 impl WorkspaceWatcher {
@@ -57,28 +151,41 @@ impl WorkspaceWatcher {
             let _ = msg_tx.send(WorkerMsg::Raw(res));
         })?;
 
-        #[cfg(windows)]
-        {
+        #[cfg(any(windows, target_os = "macos"))]
+        let watch_limit_reached = {
             let _ = initial_dirs;
             if root.is_dir() {
                 watcher.watch(&root, RecursiveMode::Recursive)?;
             }
-        }
+            false
+        };
 
-        #[cfg(not(windows))]
-        let (fixed_dirs, dynamic_dirs) = {
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let (fixed_dirs, dynamic_dirs, watch_limit_reached) = {
             let mut fixed_dirs = HashSet::new();
-            if root.is_dir() && watcher.watch(&root, RecursiveMode::NonRecursive).is_ok() {
-                fixed_dirs.insert(root.clone());
+            let mut limit_reached = false;
+            if root.is_dir() {
+                if watcher.watch(&root, RecursiveMode::NonRecursive).is_ok() {
+                    fixed_dirs.insert(root.clone());
+                } else {
+                    limit_reached = true;
+                }
             }
 
             let mut dynamic_dirs = HashSet::new();
-            for dir in select_prioritized_dirs(initial_dirs, &fixed_dirs, MAX_WATCHED_DIRS) {
-                if dynamic_dirs.insert(dir.clone()) {
-                    let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+            let (selected, capped) =
+                select_prioritized_dirs(initial_dirs, &fixed_dirs, MAX_WATCHED_DIRS);
+            if capped {
+                limit_reached = true;
+            }
+            for dir in selected {
+                if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                    dynamic_dirs.insert(dir);
+                } else {
+                    limit_reached = true;
                 }
             }
-            (fixed_dirs, dynamic_dirs)
+            (fixed_dirs, dynamic_dirs, limit_reached)
         };
 
         let cfg = WorkspaceConfig {
@@ -88,19 +195,17 @@ impl WorkspaceWatcher {
         let worker_root = root.clone();
 
         let worker = thread::spawn(move || {
-            let mut pending_fs: BTreeSet<PathBuf> = BTreeSet::new();
-            let mut first_pending: Option<Instant> = None;
+            let mut acc = BatchAccumulator::default();
             let max_wait = debounce.saturating_mul(3);
 
             loop {
-                let has_pending = !pending_fs.is_empty();
-                let received = if !has_pending {
+                let received = if !acc.has_pending() {
                     match msg_rx.recv() {
                         Ok(msg) => Ok(msg),
                         Err(_) => break,
                     }
                 } else {
-                    let timeout = if let Some(start) = first_pending {
+                    let timeout = if let Some(start) = acc.first_pending {
                         max_wait.saturating_sub(start.elapsed()).min(debounce)
                     } else {
                         debounce
@@ -110,29 +215,20 @@ impl WorkspaceWatcher {
 
                 let flush = match received {
                     Ok(WorkerMsg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                    Ok(WorkerMsg::Raw(Ok(event))) => {
-                        for path in event.paths {
-                            if is_workspace_fs_event(&worker_root, &path, &cfg) {
-                                pending_fs.insert(path);
-                                if first_pending.is_none() {
-                                    first_pending = Some(Instant::now());
-                                }
-                            }
-                        }
-                        first_pending.is_some_and(|start| start.elapsed() >= max_wait)
+                    Ok(WorkerMsg::Raw(res)) => {
+                        acc.ingest(&worker_root, &cfg, res);
+                        acc.pending_rescan.is_some()
+                            || acc
+                                .first_pending
+                                .is_some_and(|start| start.elapsed() >= max_wait)
                     }
-                    Ok(WorkerMsg::Raw(Err(_))) => false,
                     Err(RecvTimeoutError::Timeout) => true,
                 };
-                if flush {
-                    first_pending = None;
-                    if !pending_fs.is_empty() {
-                        let batch: Vec<PathBuf> = pending_fs.iter().cloned().collect();
-                        pending_fs.clear();
-                        if out_tx.send(WatchEvent::FsChanged(batch)).is_err() {
-                            break;
-                        }
-                    }
+                if flush
+                    && let Some(ev) = acc.take_event()
+                    && out_tx.send(ev).is_err()
+                {
+                    break;
                 }
             }
         });
@@ -140,10 +236,11 @@ impl WorkspaceWatcher {
         Ok((
             Self {
                 watcher,
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 fixed_dirs,
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 dynamic_dirs,
+                watch_limit_reached,
                 stop_tx: Some(stop_tx),
                 worker: Some(worker),
             },
@@ -151,21 +248,26 @@ impl WorkspaceWatcher {
         ))
     }
 
+    /// Returns true on platforms with non-recursive directory watch caps (Linux `inotify`)
+    /// when requested directories exceeded `MAX_WATCHED_DIRS` or an OS watch call failed.
+    pub fn watch_limit_reached(&self) -> bool {
+        self.watch_limit_reached
+    }
+
     /// Incrementally update the dynamic non-recursive watched directory set,
     /// preserving caller priority order (so active dir is never evicted by the cap).
-    /// On Windows, the workspace root is already watched recursively to avoid locking
-    /// subdirectories against external renames, so this is a no-op.
+    /// On Windows and macOS, the workspace root is already watched recursively, so this is a no-op.
     pub fn update_watched_dirs(&mut self, dirs: Vec<PathBuf>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let _ = dirs;
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let desired: HashSet<PathBuf> =
-                select_prioritized_dirs(dirs, &self.fixed_dirs, MAX_WATCHED_DIRS)
-                    .into_iter()
-                    .collect();
+            let (selected, capped) =
+                select_prioritized_dirs(dirs, &self.fixed_dirs, MAX_WATCHED_DIRS);
+            let desired: HashSet<PathBuf> = selected.into_iter().collect();
+            let mut limit_reached = capped;
 
             let to_remove: Vec<PathBuf> = self.dynamic_dirs.difference(&desired).cloned().collect();
             for dir in to_remove {
@@ -181,8 +283,11 @@ impl WorkspaceWatcher {
                     .is_ok()
                 {
                     self.dynamic_dirs.insert(dir);
+                } else {
+                    limit_reached = true;
                 }
             }
+            self.watch_limit_reached = limit_reached;
         }
     }
 }
@@ -198,26 +303,33 @@ impl Drop for WorkspaceWatcher {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn select_prioritized_dirs(
     dirs: Vec<PathBuf>,
     fixed: &HashSet<PathBuf>,
     cap: usize,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, bool) {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut capped = false;
     for dir in dirs {
-        if out.len() >= cap {
-            break;
-        }
         if dir.is_dir() && !fixed.contains(&dir) && seen.insert(dir.clone()) {
+            if out.len() >= cap {
+                capped = true;
+                break;
+            }
             out.push(dir);
         }
     }
-    out
+    (out, capped)
 }
 
-fn is_workspace_fs_event(root: &Path, path: &Path, cfg: &WorkspaceConfig) -> bool {
+fn is_workspace_fs_event(
+    root: &Path,
+    path: &Path,
+    cfg: &WorkspaceConfig,
+    nested_cache: &mut NestedWorkspaceCache,
+) -> bool {
     let Some(rel) = strip_workspace_prefix(root, path) else {
         return false;
     };
@@ -240,13 +352,19 @@ fn is_workspace_fs_event(root: &Path, path: &Path, cfg: &WorkspaceConfig) -> boo
         return false;
     }
 
-    if comps.iter().skip(1).any(|c| c == TAGGY_DIR) {
+    if let Some(taggy_idx) = comps.iter().skip(1).position(|c| c == TAGGY_DIR) {
+        // Invalidate cached nested-workspace status for the parent dir of `.taggy`.
+        let mut parent = root.to_path_buf();
+        for seg in &comps[..=taggy_idx] {
+            parent.push(seg);
+        }
+        nested_cache.invalidate(&parent);
         return false;
     }
     let mut prefix = root.to_path_buf();
     for seg in comps.iter().take(comps.len().saturating_sub(1)) {
         prefix.push(seg);
-        if prefix.join(TAGGY_DIR).is_dir() {
+        if nested_cache.is_nested(&prefix) {
             return false;
         }
     }
@@ -283,8 +401,9 @@ mod tests {
         std::fs::write(root.join("sample.wav"), b"audio").unwrap();
         let mut saw_fs = false;
         while let Ok(ev) = rx.recv_timeout(Duration::from_millis(400)) {
-            let WatchEvent::FsChanged(paths) = ev;
-            if paths.iter().any(|p| p.ends_with("sample.wav")) {
+            if let WatchEvent::FsChanged(paths) = ev
+                && paths.iter().any(|p| p.ends_with("sample.wav"))
+            {
                 saw_fs = true;
                 break;
             }
@@ -298,8 +417,9 @@ mod tests {
         std::fs::write(sub.join("kick.wav"), b"kick").unwrap();
         let mut saw_sub = false;
         while let Ok(ev) = rx.recv_timeout(Duration::from_millis(400)) {
-            let WatchEvent::FsChanged(paths) = ev;
-            if paths.iter().any(|p| p.ends_with("kick.wav")) {
+            if let WatchEvent::FsChanged(paths) = ev
+                && paths.iter().any(|p| p.ends_with("kick.wav"))
+            {
                 saw_sub = true;
                 break;
             }
@@ -336,10 +456,10 @@ mod tests {
         std::fs::rename(root.join("a/b"), root.join("a/b_renamed")).unwrap();
         let mut saw_rename = false;
         while let Ok(ev) = rx.recv_timeout(Duration::from_millis(500)) {
-            let WatchEvent::FsChanged(paths) = ev;
-            if paths
-                .iter()
-                .any(|p| p.ends_with("b") || p.ends_with("b_renamed"))
+            if let WatchEvent::FsChanged(paths) = ev
+                && paths
+                    .iter()
+                    .any(|p| p.ends_with("b") || p.ends_with("b_renamed"))
             {
                 saw_rename = true;
                 break;
@@ -369,5 +489,69 @@ mod tests {
             "watcher drop blocked too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn batch_accumulator_emits_rescan_on_error_overflow_and_batch_cap() {
+        let dir = tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let cfg = init_workspace(&root).unwrap();
+
+        // 1. Raw notify error -> RescanNeeded.
+        let mut acc = BatchAccumulator::default();
+        acc.ingest(&root, &cfg, Err(notify::Error::generic("queue overflow")));
+        match acc.take_event() {
+            Some(WatchEvent::RescanNeeded { reason }) => assert!(reason.contains("queue overflow")),
+            other => panic!("expected RescanNeeded on error, got {other:?}"),
+        }
+
+        // 2. Event with Flag::Rescan (`need_rescan()`) -> RescanNeeded.
+        let mut acc = BatchAccumulator::default();
+        let mut ev = Event::new(notify::EventKind::Any).set_flag(notify::event::Flag::Rescan);
+        ev.paths.push(root.join("a.png"));
+        acc.ingest(&root, &cfg, Ok(ev));
+        match acc.take_event() {
+            Some(WatchEvent::RescanNeeded { reason }) => assert!(reason.contains("need_rescan")),
+            other => panic!("expected RescanNeeded on Flag::Rescan, got {other:?}"),
+        }
+
+        // 3. Exceeding MAX_WATCH_BATCH_PATHS -> RescanNeeded instead of huge FsChanged batch.
+        let mut acc = BatchAccumulator::default();
+        let mut big = Event::new(notify::EventKind::Any);
+        for i in 0..=(MAX_WATCH_BATCH_PATHS + 5) {
+            big.paths.push(root.join(format!("file_{i}.png")));
+        }
+        acc.ingest(&root, &cfg, Ok(big));
+        match acc.take_event() {
+            Some(WatchEvent::RescanNeeded { reason }) => {
+                assert!(reason.contains(&MAX_WATCH_BATCH_PATHS.to_string()));
+            }
+            other => panic!("expected RescanNeeded on batch cap, got {other:?}"),
+        }
+
+        // 4. Cached nested-workspace filtering suppresses nested files and invalidates on `.taggy`.
+        let nested = root.join("child_ws");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut cache = NestedWorkspaceCache::default();
+        assert!(is_workspace_fs_event(
+            &root,
+            &nested.join("a.wav"),
+            &cfg,
+            &mut cache
+        ));
+        init_workspace(&nested).unwrap();
+        // Invalidate cache via `.taggy` event inside `child_ws`.
+        assert!(!is_workspace_fs_event(
+            &root,
+            &nested.join(".taggy").join("config.toml"),
+            &cfg,
+            &mut cache
+        ));
+        assert!(!is_workspace_fs_event(
+            &root,
+            &nested.join("a.wav"),
+            &cfg,
+            &mut cache
+        ));
     }
 }

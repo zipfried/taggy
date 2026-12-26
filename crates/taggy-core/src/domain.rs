@@ -108,6 +108,7 @@ pub struct DomainState {
     pub tag_paths: HashMap<TagId, String>,
     pub effective_status: HashMap<EntryId, EntryStatus>,
     pub present_path_to_entry: HashMap<String, EntryId>,
+    pub present_path_lower_to_entry: HashMap<String, EntryId>,
     pub explicit_tags: HashMap<EntryId, Vec<TagId>>,
     pub tag_counts: HashMap<TagId, TagCounts>,
 }
@@ -256,6 +257,7 @@ impl DomainState {
         self.tag_paths.clear();
         self.effective_status.clear();
         self.present_path_to_entry.clear();
+        self.present_path_lower_to_entry.clear();
         self.explicit_tags.clear();
         self.tag_counts.clear();
 
@@ -348,6 +350,8 @@ impl DomainState {
             self.effective_status.insert(id, e.status);
             if e.status == EntryStatus::Present {
                 self.present_path_to_entry.insert(e.rel_path.clone(), id);
+                self.present_path_lower_to_entry
+                    .insert(e.rel_path.to_lowercase(), id);
             }
         }
 
@@ -428,5 +432,22 @@ impl DomainState {
 
     pub fn entry_status(&self, entry_id: EntryId) -> Option<EntryStatus> {
         self.effective_status.get(&entry_id).copied()
+    }
+
+    /// Look up a `Present` entry by relative path. On case-insensitive filesystems
+    /// (Windows/macOS), falls back to case-folded lookup so case-only variants reuse
+    /// the existing managed entry instead of creating duplicates.
+    pub fn find_present_entry_by_path(&self, rel_path: &str) -> Option<EntryId> {
+        if let Some(&id) = self.present_path_to_entry.get(rel_path) {
+            return Some(id);
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.present_path_lower_to_entry
+                .get(&rel_path.to_lowercase())
+                .copied()
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        None
     }
 }

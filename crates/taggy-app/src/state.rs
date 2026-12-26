@@ -1394,6 +1394,7 @@ impl TaggyApp {
                         WatchEvent::FsChanged(paths) => {
                             fs_paths.extend(paths);
                         }
+                        WatchEvent::RescanNeeded { .. } => {}
                     }
                 }
 

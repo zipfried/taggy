@@ -1341,7 +1341,7 @@ impl Workspace {
             )));
         }
 
-        if let Some(&existing_id) = self.state.present_path_to_entry.get(&norm) {
+        if let Some(existing_id) = self.state.find_present_entry_by_path(&norm) {
             self.tag_entry(existing_id, tag_id)?;
             return Ok(existing_id);
         }
@@ -1421,7 +1421,7 @@ impl Workspace {
         for &(rel_path, kind) in items {
             let norm = normalize_rel_str(rel_path)?;
 
-            if let Some(&existing_id) = self.state.present_path_to_entry.get(&norm) {
+            if let Some(existing_id) = self.state.find_present_entry_by_path(&norm) {
                 let mut changed = false;
                 for &tid in &minimal_tag_ids {
                     if !self.is_covered_by_tag(existing_id, tid) {
@@ -1436,14 +1436,18 @@ impl Workspace {
                 result_ids.push(existing_id);
                 continue;
             }
-            if let Some(&new_id) = seen_new.get(&norm) {
+            #[cfg(any(windows, target_os = "macos"))]
+            let seen_key = norm.to_lowercase();
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let seen_key = norm.clone();
+            if let Some(&new_id) = seen_new.get(&seen_key) {
                 result_ids.push(new_id);
                 continue;
             }
 
             let (entry, os_file_id) = self.probe_new_entry(&norm, kind)?;
             let entry_id = entry.id;
-            seen_new.insert(norm.clone(), entry_id);
+            seen_new.insert(seen_key, entry_id);
             affected_entries.insert(entry_id);
             last_affected_name = rel_name(&norm).to_string();
             patch.record_entry(&self.state, entry_id, Some(entry));
@@ -2870,5 +2874,31 @@ mod tests {
             ws.rename_path("folder/a.txt", "bad:file.txt"),
             Err(TaggyError::InvalidPath(_))
         ));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn case_variant_tag_calls_reuse_existing_present_entry() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("Foo.png"), b"img").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t1 = ws.ensure_tag_path("alpha").unwrap();
+        let t2 = ws.ensure_tag_path("beta").unwrap();
+
+        let e1 = ws.tag_path("Foo.png", EntryKind::File, t1).unwrap();
+        let e2 = ws.tag_path("foo.png", EntryKind::File, t2).unwrap();
+        assert_eq!(e1, e2);
+        assert_eq!(ws.state().entries.len(), 1);
+        assert_eq!(ws.entry_explicit_tags(e1), vec![t1, t2]);
+
+        let batch = ws
+            .tag_paths(
+                &[("FOO.PNG", EntryKind::File), ("foo.png", EntryKind::File)],
+                t1,
+            )
+            .unwrap();
+        assert_eq!(batch, vec![e1, e1]);
+        assert_eq!(ws.state().entries.len(), 1);
     }
 }
