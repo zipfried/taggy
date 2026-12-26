@@ -21,34 +21,6 @@ const MOD: &str = "⌘";
 #[cfg(not(target_os = "macos"))]
 const MOD: &str = "Ctrl+";
 
-fn reveal_path_on_disk(abs: &std::path::Path, ws_root: &std::path::Path) -> Result<(), String> {
-    if !abs.exists() {
-        return Err("path does not exist on disk".to_string());
-    }
-    #[cfg(target_os = "windows")]
-    let res = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer")
-            .raw_arg(format!("/select,\"{}\"", abs.display()))
-            .spawn()
-            .map(|_| ())
-    };
-    #[cfg(target_os = "macos")]
-    let res = std::process::Command::new("open")
-        .arg("-R")
-        .arg(abs)
-        .spawn()
-        .map(|_| ());
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let res = open::that(if abs.is_dir() {
-        abs
-    } else {
-        abs.parent().unwrap_or(ws_root)
-    });
-    let _ = ws_root;
-    res.map_err(|e| format!("reveal failed: {e}"))
-}
-
 fn empty_list_row(message: &'static str, p: ThemePalette) -> impl IntoElement {
     div()
         .flex()
@@ -1532,7 +1504,7 @@ pub fn render_context_menu(
                         this.close_context_menu(cx);
                         if let Some(ws) = &this.workspace {
                             let abs = join_rel_path(ws.root(), &rel_reveal);
-                            if let Err(err) = reveal_path_on_disk(&abs, ws.root()) {
+                            if let Err(err) = crate::platform::reveal_path_on_disk(&abs) {
                                 this.set_flash(FlashSeverity::Error, err, cx);
                                 cx.notify();
                             }

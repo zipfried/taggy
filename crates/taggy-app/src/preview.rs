@@ -1562,7 +1562,7 @@ mod tests {
         #[cfg(windows)]
         tree.args([
             "/C",
-            "powershell -NoProfile -Command \"Start-Sleep -Seconds 30\"",
+            "powershell -NoProfile -Command Start-Sleep -Seconds 30",
         ]);
         #[cfg(not(windows))]
         let mut tree = hidden_command("sh");

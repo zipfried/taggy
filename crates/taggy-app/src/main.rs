@@ -4,6 +4,7 @@ mod actions;
 mod app_config;
 mod logging;
 mod model;
+mod platform;
 mod preview;
 mod state;
 mod state_index;
@@ -470,6 +471,115 @@ enum CliAction {
     Exit,
 }
 
+const DEFAULT_WINDOW_W: f32 = 1200.0;
+const DEFAULT_WINDOW_H: f32 = 760.0;
+const DEFAULT_WINDOW_X: f32 = 120.0;
+const DEFAULT_WINDOW_Y: f32 = 80.0;
+const MIN_WINDOW_W: f32 = 640.0;
+const MIN_WINDOW_H: f32 = 420.0;
+const MIN_VISIBLE_INTERSECTION_W: f32 = 120.0;
+const MIN_VISIBLE_INTERSECTION_H: f32 = 80.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScreenRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl ScreenRect {
+    fn intersection(self, other: Self) -> (f32, f32) {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        ((x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
+}
+
+fn sanitize_finite(v: Option<f32>) -> Option<f32> {
+    v.filter(|x| x.is_finite())
+}
+
+/// Validate saved window geometry against active display bounds.
+/// Preserves valid positions on negative-coordinate (left/above) and 5K/ultrawide displays,
+/// and centers on the primary display when no saved position exists or the target monitor
+/// was disconnected.
+fn resolve_window_bounds(
+    saved: &app_config::UiPrefs,
+    displays: &[ScreenRect],
+    primary_index: Option<usize>,
+) -> ScreenRect {
+    let raw_w = sanitize_finite(saved.window_w)
+        .unwrap_or(DEFAULT_WINDOW_W)
+        .max(MIN_WINDOW_W);
+    let raw_h = sanitize_finite(saved.window_h)
+        .unwrap_or(DEFAULT_WINDOW_H)
+        .max(MIN_WINDOW_H);
+
+    let Some(primary) = primary_index
+        .and_then(|idx| displays.get(idx))
+        .or_else(|| displays.first())
+        .copied()
+    else {
+        return ScreenRect {
+            x: sanitize_finite(saved.window_x).unwrap_or(DEFAULT_WINDOW_X),
+            y: sanitize_finite(saved.window_y).unwrap_or(DEFAULT_WINDOW_Y),
+            w: raw_w,
+            h: raw_h,
+        };
+    };
+
+    if let (Some(sx), Some(sy)) = (
+        sanitize_finite(saved.window_x),
+        sanitize_finite(saved.window_y),
+    ) {
+        let candidate = ScreenRect {
+            x: sx,
+            y: sy,
+            w: raw_w,
+            h: raw_h,
+        };
+        let best_display = displays
+            .iter()
+            .copied()
+            .filter_map(|d| {
+                let (iw, ih) = candidate.intersection(d);
+                if iw >= MIN_VISIBLE_INTERSECTION_W && ih >= MIN_VISIBLE_INTERSECTION_H {
+                    Some((iw * ih, d))
+                } else {
+                    None
+                }
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, d)| d);
+
+        if let Some(display) = best_display {
+            let max_w = display.w.max(MIN_WINDOW_W);
+            let max_h = display.h.max(MIN_WINDOW_H);
+            let w = raw_w.clamp(MIN_WINDOW_W, max_w);
+            let h = raw_h.clamp(MIN_WINDOW_H, max_h);
+            // Keep titlebar reachable on the chosen display while preserving saved placement.
+            let min_x = display.x + MIN_VISIBLE_INTERSECTION_W - w;
+            let max_x = display.x + display.w - MIN_VISIBLE_INTERSECTION_W;
+            let min_y = display.y;
+            let max_y = (display.y + display.h - MIN_VISIBLE_INTERSECTION_H).max(min_y);
+            let x = sx.clamp(min_x, max_x);
+            let y = sy.clamp(min_y, max_y);
+            return ScreenRect { x, y, w, h };
+        }
+    }
+
+    let max_w = primary.w.max(MIN_WINDOW_W);
+    let max_h = primary.h.max(MIN_WINDOW_H);
+    let w = raw_w.clamp(MIN_WINDOW_W, max_w);
+    let h = raw_h.clamp(MIN_WINDOW_H, max_h);
+    let x = primary.x + ((primary.w - w) * 0.5).max(0.0);
+    let y = primary.y + ((primary.h - h) * 0.5).max(0.0);
+    ScreenRect { x, y, w, h }
+}
+
 fn parse_cli_args() -> CliAction {
     let mut args = std::env::args_os().skip(1);
     let Some(first) = args.next() else {
@@ -477,10 +587,12 @@ fn parse_cli_args() -> CliAction {
     };
     match first.to_str() {
         Some("-V" | "--version") => {
+            platform::attach_parent_console();
             println!("taggy {}", env!("CARGO_PKG_VERSION"));
             CliAction::Exit
         }
         Some("-h" | "--help") => {
+            platform::attach_parent_console();
             println!(
                 "taggy {}\n\nUsage: taggy [WORKSPACE_DIR]\n\nOptions:\n  -V, --version  Print version\n  -h, --help     Print help",
                 env!("CARGO_PKG_VERSION")
@@ -508,17 +620,30 @@ fn main() {
             let prefs = app_config::UiPrefs::load();
             theme::apply_theme_preference(prefs.theme, None, cx);
             actions::bind_keys(cx);
-            let w = prefs.window_w.unwrap_or(1200.0).clamp(640.0, 4096.0);
-            let h = prefs.window_h.unwrap_or(760.0).clamp(420.0, 2160.0);
-            let x = prefs.window_x.unwrap_or(120.0).clamp(-200.0, 4096.0);
-            let y = prefs.window_y.unwrap_or(80.0).clamp(-100.0, 2160.0);
+            let displays = cx.displays();
+            let primary_id = cx.primary_display().map(|d| d.id());
+            let primary_index =
+                primary_id.and_then(|pid| displays.iter().position(|d| d.id() == pid));
+            let display_rects: Vec<ScreenRect> = displays
+                .iter()
+                .map(|d| {
+                    let b = d.bounds();
+                    ScreenRect {
+                        x: b.origin.x.into(),
+                        y: b.origin.y.into(),
+                        w: b.size.width.into(),
+                        h: b.size.height.into(),
+                    }
+                })
+                .collect();
+            let resolved = resolve_window_bounds(&prefs, &display_rects, primary_index);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds(
-                    point(px(x), px(y)),
-                    size(px(w), px(h)),
+                    point(px(resolved.x), px(resolved.y)),
+                    size(px(resolved.w), px(resolved.h)),
                 ))),
                 app_id: Some("dev.taggy.Taggy".to_string()),
-                window_min_size: Some(size(px(640.0), px(420.0))),
+                window_min_size: Some(size(px(MIN_WINDOW_W), px(MIN_WINDOW_H))),
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
@@ -528,4 +653,137 @@ fn main() {
             })
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(test)]
+mod window_bounds_tests {
+    use super::*;
+
+    fn prefs_with(
+        x: Option<f32>,
+        y: Option<f32>,
+        w: Option<f32>,
+        h: Option<f32>,
+    ) -> app_config::UiPrefs {
+        app_config::UiPrefs {
+            window_x: x,
+            window_y: y,
+            window_w: w,
+            window_h: h,
+            ..app_config::UiPrefs::default()
+        }
+    }
+
+    #[test]
+    fn preserves_negative_coordinate_left_and_top_monitors() {
+        let primary = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let left = ScreenRect {
+            x: -1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let top = ScreenRect {
+            x: 0.0,
+            y: -1080.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let displays = [primary, left, top];
+
+        let on_left = resolve_window_bounds(
+            &prefs_with(Some(-1600.0), Some(120.0), Some(1200.0), Some(800.0)),
+            &displays,
+            Some(0),
+        );
+        assert_eq!(
+            on_left,
+            ScreenRect {
+                x: -1600.0,
+                y: 120.0,
+                w: 1200.0,
+                h: 800.0,
+            }
+        );
+
+        let on_top = resolve_window_bounds(
+            &prefs_with(Some(200.0), Some(-920.0), Some(1280.0), Some(760.0)),
+            &displays,
+            Some(0),
+        );
+        assert_eq!(
+            on_top,
+            ScreenRect {
+                x: 200.0,
+                y: -920.0,
+                w: 1280.0,
+                h: 760.0,
+            }
+        );
+    }
+
+    #[test]
+    fn supports_5k_and_ultrawide_displays_without_4k_clamp() {
+        let display_5k = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            w: 5120.0,
+            h: 2880.0,
+        };
+        let resolved = resolve_window_bounds(
+            &prefs_with(Some(4200.0), Some(2200.0), Some(4800.0), Some(2600.0)),
+            &[display_5k],
+            Some(0),
+        );
+        assert_eq!(resolved.w, 4800.0);
+        assert_eq!(resolved.h, 2600.0);
+        assert_eq!(resolved.x, 4200.0);
+        assert_eq!(resolved.y, 2200.0);
+    }
+
+    #[test]
+    fn centers_on_primary_display_when_saved_monitor_unplugged() {
+        let primary = ScreenRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        // Saved position was on a disconnected monitor to the right (x=2560) with 5K size.
+        let resolved = resolve_window_bounds(
+            &prefs_with(Some(2800.0), Some(200.0), Some(2400.0), Some(1400.0)),
+            &[primary],
+            Some(0),
+        );
+        assert_eq!(
+            resolved,
+            ScreenRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            }
+        );
+
+        // Disconnected monitor with normal window size centers neatly on primary.
+        let centered = resolve_window_bounds(
+            &prefs_with(Some(-3000.0), Some(100.0), Some(1200.0), Some(760.0)),
+            &[primary],
+            Some(0),
+        );
+        assert_eq!(
+            centered,
+            ScreenRect {
+                x: 360.0,
+                y: 160.0,
+                w: 1200.0,
+                h: 760.0,
+            }
+        );
+    }
 }
