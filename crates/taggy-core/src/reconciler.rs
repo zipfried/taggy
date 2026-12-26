@@ -14,7 +14,7 @@ use crate::id::{EntryId, TagId};
 use crate::os_id::OsFileId;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::path::normalize_rel_path;
-use crate::path::{join_rel_path, normalize_rel_str, rel_name, rel_parent};
+use crate::path::{join_rel_path, normalize_rel_str, rel_name, rel_parent, validate_fs_name};
 use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::Workspace;
 
@@ -541,7 +541,7 @@ impl Workspace {
             let mut rel_or_status_changed = false;
 
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            if let Ok(canon) = abs.canonicalize()
+            if let Ok(canon) = dunce::canonicalize(&abs)
                 && let Ok(disk_rel) = normalize_rel_path(&self.root, &canon)
                 && disk_rel != db.rel_path
                 && disk_rel.eq_ignore_ascii_case(&db.rel_path)
@@ -869,10 +869,7 @@ impl Workspace {
     // -------------------------------------------------------------------------
 
     pub fn create_dir(&mut self, parent_rel: Option<&str>, name: &str) -> Result<String> {
-        let seg = name.trim();
-        if seg.is_empty() || seg.contains('/') || seg.contains('\\') || seg == "." || seg == ".." {
-            return Err(TaggyError::InvalidPath(format!("invalid dir name: {name}")));
-        }
+        let seg = validate_fs_name(name)?;
         let rel = match parent_rel.filter(|p| !p.trim().is_empty()) {
             Some(p) => normalize_rel_str(&format!("{p}/{seg}"))?,
             None => normalize_rel_str(seg)?,

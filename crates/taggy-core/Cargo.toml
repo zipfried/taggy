@@ -9,7 +9,9 @@ description = "Core workspace, tagging, query, and reconciliation engine for Tag
 
 [dependencies]
 blake3 = "1"
+dunce = "1"
 file-id = "0.2"
+jiff = "1.1"
 notify = "9"
 rayon = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }

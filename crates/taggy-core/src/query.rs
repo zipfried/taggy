@@ -1237,74 +1237,85 @@ fn parse_resolution_filter(raw: &str) -> Option<Term> {
 const MS_PER_HOUR: i64 = 3_600_000;
 const MS_PER_DAY: i64 = 86_400_000;
 
-/// Howard Hinnant's civil-to-days algorithm (UTC, Gregorian proleptic calendar).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let m = m as u64;
-    let d = d as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
+fn local_day_range_ms(
+    start_date: jiff::civil::Date,
+    end_date_exclusive: jiff::civil::Date,
+    tz: &jiff::tz::TimeZone,
+) -> Option<(i64, i64)> {
+    let start_ms = start_date
+        .to_zoned_datetime(tz.clone())
+        .ok()?
+        .timestamp()
+        .as_millisecond();
+    let end_ms = end_date_exclusive
+        .to_zoned_datetime(tz.clone())
+        .ok()?
+        .timestamp()
+        .as_millisecond()
+        .saturating_sub(1);
+    Some((start_ms, end_ms))
 }
 
-fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
-            if leap { 29 } else { 28 }
-        }
-        _ => 30,
-    }
-}
-
-/// Parse `YYYY`, `YYYY-MM`, or `YYYY-MM-DD` (UTC) into inclusive `(start_ms, end_ms)`.
-fn parse_date_bounds(raw: &str) -> Option<(i64, i64)> {
+/// Parse `today`, `yesterday`, `YYYY`, `YYYY-MM`, or `YYYY-MM-DD` in the given timezone
+/// into inclusive `(start_ms, end_ms)` epoch milliseconds (exact across DST transitions).
+pub(crate) fn parse_date_bounds_in_tz(
+    raw: &str,
+    now_ms: i64,
+    tz: &jiff::tz::TimeZone,
+) -> Option<(i64, i64)> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("today") {
-        let now = current_now_ms();
-        let day_start = now.div_euclid(MS_PER_DAY) * MS_PER_DAY;
-        return Some((day_start, day_start + MS_PER_DAY - 1));
+        let today = jiff::Timestamp::from_millisecond(now_ms)
+            .ok()?
+            .to_zoned_datetime(tz.clone())
+            .date();
+        return local_day_range_ms(today, today.tomorrow().ok()?, tz);
     }
     if s.eq_ignore_ascii_case("yesterday") {
-        let now = current_now_ms();
-        let day_start = (now.div_euclid(MS_PER_DAY) - 1) * MS_PER_DAY;
-        return Some((day_start, day_start + MS_PER_DAY - 1));
+        let today = jiff::Timestamp::from_millisecond(now_ms)
+            .ok()?
+            .to_zoned_datetime(tz.clone())
+            .date();
+        let yday = today.yesterday().ok()?;
+        return local_day_range_ms(yday, today, tz);
     }
     let parts: Vec<&str> = s.split('-').collect();
     match parts.as_slice() {
         [ys] if ys.len() == 4 => {
-            let y: i64 = ys.parse().ok()?;
-            let start = days_from_civil(y, 1, 1) * MS_PER_DAY;
-            let end = days_from_civil(y + 1, 1, 1) * MS_PER_DAY - 1;
-            Some((start, end))
+            let y: i16 = ys.parse().ok()?;
+            let start = jiff::civil::Date::new(y, 1, 1).ok()?;
+            let end_excl = jiff::civil::Date::new(y.checked_add(1)?, 1, 1).ok()?;
+            local_day_range_ms(start, end_excl, tz)
         }
         [ys, ms] if ys.len() == 4 && ms.len() == 2 => {
-            let y: i64 = ys.parse().ok()?;
-            let m: u32 = ms.parse().ok()?;
-            if !(1..=12).contains(&m) {
-                return None;
-            }
-            let start = days_from_civil(y, m, 1) * MS_PER_DAY;
-            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-            let end = days_from_civil(ny, nm, 1) * MS_PER_DAY - 1;
-            Some((start, end))
+            let y: i16 = ys.parse().ok()?;
+            let m: i8 = ms.parse().ok()?;
+            let start = jiff::civil::Date::new(y, m, 1).ok()?;
+            let (ny, nm) = if m == 12 {
+                (y.checked_add(1)?, 1)
+            } else {
+                (y, m + 1)
+            };
+            let end_excl = jiff::civil::Date::new(ny, nm, 1).ok()?;
+            local_day_range_ms(start, end_excl, tz)
         }
         [ys, ms, ds] if ys.len() == 4 && ms.len() == 2 && ds.len() == 2 => {
-            let y: i64 = ys.parse().ok()?;
-            let m: u32 = ms.parse().ok()?;
-            let d: u32 = ds.parse().ok()?;
-            if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
-                return None;
-            }
-            let start = days_from_civil(y, m, d) * MS_PER_DAY;
-            Some((start, start + MS_PER_DAY - 1))
+            let y: i16 = ys.parse().ok()?;
+            let m: i8 = ms.parse().ok()?;
+            let d: i8 = ds.parse().ok()?;
+            let start = jiff::civil::Date::new(y, m, d).ok()?;
+            let end_excl = start.tomorrow().ok()?;
+            local_day_range_ms(start, end_excl, tz)
         }
         _ => None,
     }
+}
+
+/// Parse `today`, `yesterday`, `YYYY`, `YYYY-MM`, or `YYYY-MM-DD` in the system local timezone
+/// into inclusive `(start_ms, end_ms)`.
+fn parse_date_bounds(raw: &str) -> Option<(i64, i64)> {
+    let tz = jiff::tz::TimeZone::system();
+    parse_date_bounds_in_tz(raw, current_now_ms(), &tz)
 }
 
 fn parse_relative_duration_ms(raw: &str) -> Option<i64> {
@@ -1423,8 +1434,8 @@ mod tests {
         let mut ws = Workspace::init_and_open(root).unwrap();
         let disk = scan_workspace_parallel(root, ws.config(), &AtomicBool::new(false));
 
-        let t_2024 = days_from_civil(2024, 6, 15) * MS_PER_DAY + 1000;
-        let t_2025 = days_from_civil(2025, 3, 20) * MS_PER_DAY + 1000;
+        let t_2024 = parse_date_bounds("2024-06-15").unwrap().0 + 1000;
+        let t_2025 = parse_date_bounds("2025-03-20").unwrap().0 + 1000;
 
         let mut meta_cache = HashMap::new();
         meta_cache.insert("wide.png".into(), (2 * 1024 * 1024, t_2025));
@@ -1713,5 +1724,47 @@ mod tests {
 
         let (_, warns_neg_dir_unk) = ws.parse_query_with_warnings("-=#nope").unwrap();
         assert_eq!(warns_neg_dir_unk, vec!["Unknown tag '-=#nope'"]);
+    }
+
+    #[test]
+    fn date_bounds_respect_non_utc_timezones_and_dst() {
+        // Invalid leap day still rejected.
+        assert!(parse_date_bounds("2025-02-29").is_none());
+
+        // UTC+8 (fixed +08:00): 2025-06-15 17:00:00Z is already 2025-06-16 01:00:00+08:00.
+        let tz_plus8 = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+        let now_utc: jiff::Timestamp = "2025-06-15T17:00:00Z".parse().unwrap();
+        let (today_start, today_end) =
+            parse_date_bounds_in_tz("today", now_utc.as_millisecond(), &tz_plus8).unwrap();
+        let expected_start: jiff::Timestamp = "2025-06-15T16:00:00Z".parse().unwrap();
+        let expected_end: jiff::Timestamp = "2025-06-16T15:59:59.999Z".parse().unwrap();
+        assert_eq!(today_start, expected_start.as_millisecond());
+        assert_eq!(today_end, expected_end.as_millisecond());
+
+        let (yday_start, yday_end) =
+            parse_date_bounds_in_tz("yesterday", now_utc.as_millisecond(), &tz_plus8).unwrap();
+        let exp_yday_start: jiff::Timestamp = "2025-06-14T16:00:00Z".parse().unwrap();
+        let exp_yday_end: jiff::Timestamp = "2025-06-15T15:59:59.999Z".parse().unwrap();
+        assert_eq!(yday_start, exp_yday_start.as_millisecond());
+        assert_eq!(yday_end, exp_yday_end.as_millisecond());
+
+        // UTC-7 (fixed -07:00): 2025-06-16 02:00:00Z is still 2025-06-15 19:00:00-07:00.
+        let tz_minus7 = jiff::tz::TimeZone::fixed(jiff::tz::offset(-7));
+        let now_utc2: jiff::Timestamp = "2025-06-16T02:00:00Z".parse().unwrap();
+        let (t2_start, t2_end) =
+            parse_date_bounds_in_tz("today", now_utc2.as_millisecond(), &tz_minus7).unwrap();
+        let exp2_start: jiff::Timestamp = "2025-06-15T07:00:00Z".parse().unwrap();
+        let exp2_end: jiff::Timestamp = "2025-06-16T06:59:59.999Z".parse().unwrap();
+        assert_eq!(t2_start, exp2_start.as_millisecond());
+        assert_eq!(t2_end, exp2_end.as_millisecond());
+
+        // DST spring-forward day in America/New_York (2025-03-09 has 23 hours).
+        if let Ok(ny_tz) = jiff::tz::TimeZone::get("America/New_York") {
+            let (s, e) = parse_date_bounds_in_tz("2025-03-09", 0, &ny_tz).unwrap();
+            assert_eq!(e - s + 1, 23 * MS_PER_HOUR);
+            // Fall-back day (2025-11-02 has 25 hours).
+            let (s2, e2) = parse_date_bounds_in_tz("2025-11-02", 0, &ny_tz).unwrap();
+            assert_eq!(e2 - s2 + 1, 25 * MS_PER_HOUR);
+        }
     }
 }

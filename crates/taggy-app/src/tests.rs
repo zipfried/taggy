@@ -2405,8 +2405,6 @@ fn thumbnail_cache_validates_meta_invalidates_and_tracks_renamed_content(cx: &mu
     rgb3.save(&img3).unwrap();
 
     let qh3 = taggy_core::compute_quick_hash(&img3).unwrap();
-    let expected_thumb3 = taggy_core::workspace_fs::thumbs_dir(&dir.path().canonicalize().unwrap())
-        .join(format!("th_{qh3}.png"));
 
     let app = setup(cx, Some(dir.path().to_path_buf()));
     app.update(cx, |app, cx| {
@@ -2462,6 +2460,8 @@ fn thumbnail_cache_validates_meta_invalidates_and_tracks_renamed_content(cx: &mu
         let t2 = ws.resolve_tag_path("two").unwrap().unwrap();
         assert_eq!(present.explicit_tags, vec![t3]);
         assert_eq!(missing.explicit_tags, vec![t2]);
+        let expected_thumb3 =
+            taggy_core::workspace_fs::thumbs_dir(ws.root()).join(format!("th_{qh3}.png"));
         assert_eq!(
             app.preview
                 .get_thumb("2.png", present.size, present.mtime_ms),

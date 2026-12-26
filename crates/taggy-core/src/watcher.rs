@@ -10,7 +10,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::config::WorkspaceConfig;
 use crate::error::Result;
-use crate::path::TAGGY_DIR;
+use crate::path::{TAGGY_DIR, strip_workspace_prefix};
 
 #[cfg(not(windows))]
 const MAX_WATCHED_DIRS: usize = 512;
@@ -218,7 +218,7 @@ fn select_prioritized_dirs(
 }
 
 fn is_workspace_fs_event(root: &Path, path: &Path, cfg: &WorkspaceConfig) -> bool {
-    let Ok(rel) = path.strip_prefix(root) else {
+    let Some(rel) = strip_workspace_prefix(root, path) else {
         return false;
     };
     let comps: Vec<String> = rel
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn watcher_emits_fs_changes_and_ignores_dot_taggy() {
         let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let cfg = init_workspace(&root).unwrap();
 
         let (mut watcher, rx) = WorkspaceWatcher::start(
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn watcher_detects_ancestor_dir_rename() {
         let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let deep = root.join("a/b/c");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("track.wav"), b"t").unwrap();
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn watcher_drop_returns_without_blocking() {
         let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let cfg = init_workspace(&root).unwrap();
 
         let (watcher, _rx) = WorkspaceWatcher::start(

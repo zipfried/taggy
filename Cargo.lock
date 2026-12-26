@@ -7301,7 +7301,9 @@ name = "taggy-core"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "dunce",
  "file-id",
+ "jiff 1.1.1",
  "notify",
  "rayon",
  "rusqlite",

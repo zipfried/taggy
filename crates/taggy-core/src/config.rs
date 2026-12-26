@@ -119,6 +119,19 @@ pub fn default_ignore_patterns() -> Vec<String> {
 }
 
 fn matches_simple_glob(pattern: &str, name: &str) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let pat_lower = pattern.to_lowercase();
+        let name_lower = name.to_lowercase();
+        matches_simple_glob_exact(&pat_lower, &name_lower)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        matches_simple_glob_exact(pattern, name)
+    }
+}
+
+fn matches_simple_glob_exact(pattern: &str, name: &str) -> bool {
     if !pattern.contains('*') {
         return pattern == name;
     }
@@ -159,6 +172,14 @@ mod tests {
         assert!(cfg.should_ignore_name(".syncthing.foo.wav.tmp"));
         assert!(cfg.should_ignore_name("~$doc.docx"));
         assert!(!cfg.should_ignore_name("kick_01.wav"));
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert!(cfg.should_ignore_name("thumbs.db"));
+            assert!(cfg.should_ignore_name("THUMBS.DB"));
+            assert!(cfg.should_ignore_name("DESKTOP.INI"));
+            assert!(cfg.should_ignore_name(".SYNCTHING.foo.TMP"));
+        }
     }
 
     #[test]

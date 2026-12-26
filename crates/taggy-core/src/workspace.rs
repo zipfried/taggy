@@ -23,7 +23,7 @@ use crate::migrate::{has_legacy_local_db, has_legacy_oplogs, migrate_legacy_work
 use crate::os_id::OsFileId;
 use crate::path::{
     TAGGY_DIR, join_rel_path, normalize_rel_path, normalize_rel_str, rel_name, rel_parent,
-    split_tag_path, validate_divider_name, validate_tag_name,
+    split_tag_path, validate_divider_name, validate_fs_name, validate_tag_name,
 };
 use crate::query::SortOrder;
 use crate::undo::{MAX_UNDO_STEPS, UndoStack};
@@ -114,9 +114,7 @@ impl Drop for Workspace {
 
 impl Workspace {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root
-            .as_ref()
-            .canonicalize()
+        let root = dunce::canonicalize(root.as_ref())
             .map_err(|_| TaggyError::NotAWorkspace(root.as_ref().to_path_buf()))?;
         let config = load_workspace_config(&root)?;
 
@@ -1817,10 +1815,7 @@ impl Workspace {
 
     pub fn rename_path(&mut self, rel_path: &str, new_name: &str) -> Result<String> {
         let old_rel = normalize_rel_str(rel_path)?;
-        let seg = new_name.trim();
-        if seg.is_empty() || seg.contains('/') || seg.contains('\\') || seg == "." || seg == ".." {
-            return Err(TaggyError::InvalidPath(format!("invalid name: {new_name}")));
-        }
+        let seg = validate_fs_name(new_name)?;
         let new_rel = match rel_parent(&old_rel) {
             Some(parent) => normalize_rel_str(&format!("{parent}/{seg}"))?,
             None => normalize_rel_str(seg)?,
@@ -1844,6 +1839,23 @@ impl Workspace {
         self.sync_if_externally_modified()?;
         if old_rel == new_rel {
             return Ok(());
+        }
+        let is_descendant_self_move = {
+            let prefix = format!("{old_rel}/");
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                new_rel.len() >= prefix.len()
+                    && new_rel[..prefix.len()].eq_ignore_ascii_case(&prefix)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                new_rel.starts_with(&prefix)
+            }
+        };
+        if is_descendant_self_move {
+            return Err(TaggyError::InvalidPath(format!(
+                "cannot move '{old_rel}' into its own descendant '{new_rel}'"
+            )));
         }
         let old_abs = join_rel_path(&self.root, old_rel);
         let new_abs = join_rel_path(&self.root, new_rel);
@@ -2817,6 +2829,45 @@ mod tests {
         patch.record_entry(ws.state(), ea, Some(collided));
         assert!(matches!(
             ws.check_patch_entry_path_conflicts(&patch, true),
+            Err(TaggyError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn descendant_self_move_errors_without_creating_stray_dirs_and_reserved_names_rejected() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        std::fs::write(root.join("folder/a.txt"), b"hi").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+
+        // Moving folder into folder/sub must fail BEFORE create_dir_all creates folder/sub.
+        let err = ws.move_path("folder", Some("folder/sub")).unwrap_err();
+        assert!(matches!(err, TaggyError::InvalidPath(_)));
+        assert!(
+            !root.join("folder/sub").exists(),
+            "stray directory should not be created on rejected self-move"
+        );
+
+        let err2 = ws.move_path("folder", Some("folder")).unwrap_err();
+        assert!(matches!(err2, TaggyError::InvalidPath(_)));
+
+        // Reserved names and illegal characters rejected in create_dir and rename_path.
+        assert!(matches!(
+            ws.create_dir(None, "CON"),
+            Err(TaggyError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            ws.create_dir(None, "bad\0dir"),
+            Err(TaggyError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            ws.rename_path("folder/a.txt", "NUL.txt"),
+            Err(TaggyError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            ws.rename_path("folder/a.txt", "bad:file.txt"),
             Err(TaggyError::InvalidPath(_))
         ));
     }
