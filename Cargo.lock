@@ -7279,6 +7279,7 @@ version = "0.3.0"
 dependencies = [
  "async-channel",
  "directories",
+ "dunce",
  "embed-resource",
  "gpui-kit",
  "image",

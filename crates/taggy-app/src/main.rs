@@ -2,6 +2,7 @@
 
 mod actions;
 mod app_config;
+mod logging;
 mod model;
 mod preview;
 mod state;
@@ -496,6 +497,9 @@ fn main() {
         CliAction::Run(path) => path,
         CliAction::Exit => return,
     };
+    logging::init();
+    logging::install_panic_hook();
+    logging::info(format!("starting taggy {}", env!("CARGO_PKG_VERSION")));
     preview::init_decoders();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)

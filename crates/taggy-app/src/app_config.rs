@@ -1,9 +1,52 @@
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::logging;
+
 const MAX_RECENT: usize = 12;
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `content` to `path` via a unique sibling temp file, `sync_all`, and rename.
+fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let pid = std::process::id();
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RecentWorkspaces {
@@ -33,10 +76,28 @@ impl RecentWorkspaces {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return Self::default();
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    logging::warn(format!(
+                        "failed to read recent workspaces from {}: {err}",
+                        path.display()
+                    ));
+                }
+                return Self::default();
+            }
         };
-        toml::from_str(&content).unwrap_or_default()
+        match toml::from_str(&content) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                logging::warn(format!(
+                    "failed to parse recent workspaces from {}: {err}",
+                    path.display()
+                ));
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -47,16 +108,24 @@ impl RecentWorkspaces {
     }
 
     pub fn save_to(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(content) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(path, content);
+        match toml::to_string_pretty(self) {
+            Ok(content) => {
+                if let Err(err) = write_atomic(path, content.as_bytes()) {
+                    logging::warn(format!(
+                        "failed to save recent workspaces to {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                logging::warn(format!("failed to serialize recent workspaces: {err}"));
+            }
         }
     }
 
     pub fn push(&mut self, root: &Path) {
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical =
+            dunce::canonicalize(root).unwrap_or_else(|_| dunce::simplified(root).to_path_buf());
         self.recent.retain(|p| p != &canonical);
         self.recent.insert(0, canonical);
         self.recent.truncate(MAX_RECENT);
@@ -89,6 +158,64 @@ mod tests {
 
         recent.remove(&PathBuf::from("not-present"));
         assert_eq!(recent.recent, vec![keep]);
+    }
+
+    #[test]
+    fn push_normalizes_verbatim_paths_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recent = RecentWorkspaces::default();
+
+        recent.push(dir.path());
+        assert_eq!(recent.recent.len(), 1);
+        let stored = &recent.recent[0];
+        let stored_str = stored.to_string_lossy();
+        assert!(
+            !stored_str.starts_with(r"\\?\"),
+            "RecentWorkspaces::push must strip verbatim prefix: {stored_str}"
+        );
+
+        // Pushing the same path again (or via Windows verbatim prefix) must deduplicate.
+        #[cfg(windows)]
+        {
+            let verbatim = PathBuf::from(format!(r"\\?\{}", stored.display()));
+            recent.push(&verbatim);
+            assert_eq!(recent.recent.len(), 1);
+            assert!(!recent.recent[0].to_string_lossy().starts_with(r"\\?\"));
+        }
+        #[cfg(not(windows))]
+        {
+            recent.push(dir.path());
+            assert_eq!(recent.recent.len(), 1);
+        }
+    }
+
+    #[test]
+    fn atomic_config_save_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.toml");
+
+        let first = RecentWorkspaces {
+            recent: vec![PathBuf::from("ws-one")],
+        };
+        first.save_to(&path);
+        assert_eq!(RecentWorkspaces::load_from(&path).recent, first.recent);
+
+        // Overwrite existing file atomically.
+        let second = RecentWorkspaces {
+            recent: vec![PathBuf::from("ws-two"), PathBuf::from("ws-one")],
+        };
+        second.save_to(&path);
+        assert_eq!(RecentWorkspaces::load_from(&path).recent, second.recent);
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic save left temp files behind: {leftovers:?}"
+        );
     }
 }
 
@@ -204,10 +331,28 @@ impl UiPrefs {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return Self::default();
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    logging::warn(format!(
+                        "failed to read UI prefs from {}: {err}",
+                        path.display()
+                    ));
+                }
+                return Self::default();
+            }
         };
-        toml::from_str(&content).unwrap_or_default()
+        match toml::from_str(&content) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                logging::warn(format!(
+                    "failed to parse UI prefs from {}: {err}",
+                    path.display()
+                ));
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -218,11 +363,18 @@ impl UiPrefs {
     }
 
     pub fn save_to(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(content) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(path, content);
+        match toml::to_string_pretty(self) {
+            Ok(content) => {
+                if let Err(err) = write_atomic(path, content.as_bytes()) {
+                    logging::warn(format!(
+                        "failed to save UI prefs to {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                logging::warn(format!("failed to serialize UI prefs: {err}"));
+            }
         }
     }
 }
