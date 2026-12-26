@@ -1,0 +1,551 @@
+use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::{
+    ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+};
+
+use taggy_core::{EntryStatus, path::join_rel_path};
+
+use crate::model::{ContextMenuTarget, FlashSeverity, InlineEditState, ModalKind};
+use crate::state::TaggyApp;
+use crate::theme::{ThemePalette, palette};
+use crate::views::components::{menu_separator, shortcut_text};
+
+use super::MOD;
+pub fn render_context_menu(
+    app: &mut TaggyApp,
+    viewport: gpui_kit::Size<gpui_kit::Pixels>,
+    cx: &mut Context<TaggyApp>,
+) -> Option<gpui_kit::AnyElement> {
+    let menu = app.context_menu.clone()?;
+    let p = palette(cx);
+    let menu_w = 184.0_f32;
+    let mono_font = cx.theme().mono_font_family.clone();
+    let (item_count, sep_count, items): (usize, usize, gpui_kit::AnyElement) = match menu.target {
+        ContextMenuTarget::Tag(tid) => {
+            let tag_opt = app.tags.iter().find(|t| t.id == tid);
+            let is_divider = tag_opt.is_some_and(|t| t.is_divider);
+            let current_name = tag_opt.map(|t| t.name.clone()).unwrap_or_default();
+            let parent_id = tag_opt.and_then(|t| t.parent_id);
+
+            if is_divider {
+                let el = div()
+                    .flex()
+                    .flex_col()
+                    .child(menu_item(
+                        "cm-div-rename",
+                        "Rename",
+                        None,
+                        false,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            this.start_inline_edit(
+                                InlineEditState::RenameTag(tid),
+                                &current_name,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_separator(p))
+                    .child(menu_item(
+                        "cm-div-del",
+                        "Delete Divider",
+                        None,
+                        true,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            this.delete_tag(tid, taggy_core::DeleteTagMode::PromoteChildren, cx);
+                        }),
+                    ))
+                    .into_any_element();
+                (2, 1, el)
+            } else {
+                let el = div()
+                    .flex()
+                    .flex_col()
+                    .child(menu_item(
+                        "cm-tag-child",
+                        "New Child",
+                        None,
+                        false,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            this.start_inline_edit(
+                                InlineEditState::NewTag {
+                                    parent_id: Some(tid),
+                                },
+                                "",
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cm-tag-div-below",
+                        "Add Divider Below",
+                        None,
+                        false,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            this.create_divider(parent_id, Some(tid), cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cm-tag-rename",
+                        "Rename",
+                        None,
+                        false,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            this.start_inline_edit(
+                                InlineEditState::RenameTag(tid),
+                                &current_name,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item("cm-tag-color", "Recolor", None, false, p, {
+                        let color_anchor = menu.pos;
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_color_popover(tid, Some(color_anchor), window, cx);
+                        })
+                    }))
+                    .child(menu_item(
+                        "cm-tag-merge",
+                        "Merge…",
+                        None,
+                        false,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.open_modal(ModalKind::MergeTag(tid), "", window, cx);
+                        }),
+                    ))
+                    .child(menu_separator(p))
+                    .child(menu_item(
+                        "cm-tag-del",
+                        "Delete",
+                        None,
+                        true,
+                        p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            this.delete_tag(tid, taggy_core::DeleteTagMode::PromoteChildren, cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cm-tag-del-sub",
+                        "Delete Subtree…",
+                        None,
+                        true,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.request_delete_tag_subtree(tid, window, cx);
+                        }),
+                    ))
+                    .into_any_element();
+                (7, 1, el)
+            }
+        }
+        ContextMenuTarget::TagSidebarEmpty => (
+            2,
+            0,
+            div()
+                .flex()
+                .flex_col()
+                .child(menu_item(
+                    "cm-empty-new-tag",
+                    "New Tag",
+                    None,
+                    false,
+                    p,
+                    cx.listener(|this, _, window, cx| {
+                        this.start_inline_edit(
+                            InlineEditState::NewTag { parent_id: None },
+                            "",
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-empty-new-div",
+                    "New Divider",
+                    None,
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.create_divider(None, None, cx);
+                    }),
+                ))
+                .into_any_element(),
+        ),
+        ContextMenuTarget::Dir(rel_path) => {
+            let rel_open = rel_path.clone();
+            let rel_new = rel_path.clone();
+            let rel_reveal = rel_path.clone();
+            let rel_copy = rel_path;
+            let el = div()
+                .flex()
+                .flex_col()
+                .child(menu_item(
+                    "cm-dir-open",
+                    "Open",
+                    None,
+                    false,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        if this.active_dir.as_deref() != Some(rel_open.as_str()) {
+                            this.set_active_dir(Some(rel_open.clone()), cx);
+                        }
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-dir-new-folder",
+                    "New Folder",
+                    None,
+                    false,
+                    p,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        if this.active_dir.as_deref() != Some(rel_new.as_str()) {
+                            this.set_active_dir(Some(rel_new.clone()), cx);
+                        }
+                        this.start_inline_edit(
+                            InlineEditState::NewFolder {
+                                parent_dir: rel_new.clone(),
+                            },
+                            "",
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(menu_separator(p))
+                .child(menu_item(
+                    "cm-dir-reveal",
+                    #[cfg(target_os = "macos")]
+                    "Reveal in Finder",
+                    #[cfg(not(target_os = "macos"))]
+                    "Reveal in File Manager",
+                    None,
+                    false,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        if let Some(ws) = &this.workspace {
+                            let abs = join_rel_path(ws.root(), &rel_reveal);
+                            this.reveal_path_in_file_manager(abs, cx);
+                        }
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-dir-copy-path",
+                    "Copy Path",
+                    None,
+                    false,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        if let Some(ws) = &this.workspace {
+                            let abs = join_rel_path(ws.root(), &rel_copy);
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                abs.display().to_string(),
+                            ));
+                            this.set_flash(FlashSeverity::Info, "copied path", cx);
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .into_any_element();
+            (4, 1, el)
+        }
+        ContextMenuTarget::Entry(entry) => {
+            let rel = entry.rel_path.clone();
+            let base = taggy_core::path::rel_name(&rel).to_string();
+            let is_missing = entry.status == EntryStatus::Missing;
+            let eid = entry.entry_id;
+            let sel_count = app.selected_or_focused_targets().len().max(1);
+            let multi = sel_count > 1;
+
+            let tag_label = if multi {
+                format!("Tag {sel_count} items…")
+            } else {
+                "Tag…".to_string()
+            };
+            let copy_label = if multi {
+                format!("Copy {sel_count} items")
+            } else {
+                "Copy File".to_string()
+            };
+            let copy_path_label = if multi {
+                format!("Copy {sel_count} Paths")
+            } else {
+                "Copy Path".to_string()
+            };
+            let trash_label = if multi {
+                format!("Trash {sel_count} items")
+            } else {
+                "Trash".to_string()
+            };
+            let reveal_kbd = format!("{MOD}Alt+R");
+            let copy_kbd = format!("{MOD}C");
+            let copy_plain_kbd = format!("{MOD}Shift+C");
+            #[cfg(target_os = "macos")]
+            let trash_kbd = "⌘⌫";
+            #[cfg(not(target_os = "macos"))]
+            let trash_kbd = "Del";
+
+            let single_missing = !multi && is_missing && eid.is_some();
+
+            if single_missing {
+                let missing_id = eid.unwrap();
+                let rel_relink = entry.rel_path.clone();
+                let el = div()
+                    .flex()
+                    .flex_col()
+                    .child(menu_item(
+                        "cm-ent-relink",
+                        "Relink…",
+                        None,
+                        false,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.open_modal(
+                                ModalKind::RelinkEntry(missing_id),
+                                &rel_relink,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cm-ent-purge",
+                        "Purge…",
+                        None,
+                        true,
+                        p,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.request_purge_missing(missing_id, window, cx);
+                        }),
+                    ))
+                    .child(menu_separator(p))
+                    .child(menu_item(
+                        "cm-ent-tag",
+                        tag_label,
+                        Some(("T".to_string(), mono_font.clone())),
+                        false,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.open_modal(ModalKind::QuickTag, "", window, cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cm-ent-copy-path",
+                        copy_path_label,
+                        Some((copy_plain_kbd, mono_font.clone())),
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            this.copy_plain_paths(cx);
+                        }),
+                    ))
+                    .into_any_element();
+                (4, 1, el)
+            } else {
+                let show_rename = !multi;
+                let show_reveal = !multi && !is_missing;
+                let mut item_count = 4usize;
+                if show_rename {
+                    item_count += 1;
+                }
+                if show_reveal {
+                    item_count += 1;
+                }
+
+                let el = div()
+                    .flex()
+                    .flex_col()
+                    .child(menu_item(
+                        "cm-ent-tag",
+                        tag_label,
+                        Some(("T".to_string(), mono_font.clone())),
+                        false,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.open_modal(ModalKind::QuickTag, "", window, cx);
+                        }),
+                    ))
+                    .when(show_rename, |el| {
+                        el.child(menu_item(
+                            "cm-ent-rename",
+                            "Rename",
+                            Some(("F2".to_string(), mono_font.clone())),
+                            false,
+                            p,
+                            cx.listener(move |this, _, window, cx| {
+                                this.start_inline_edit(
+                                    InlineEditState::RenamePath(rel.clone()),
+                                    &base,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                    })
+                    .child(menu_separator(p))
+                    .when(show_reveal, |el| {
+                        el.child(menu_item(
+                            "cm-ent-reveal",
+                            #[cfg(target_os = "macos")]
+                            "Reveal in Finder",
+                            #[cfg(not(target_os = "macos"))]
+                            "Reveal in File Manager",
+                            Some((reveal_kbd, mono_font.clone())),
+                            false,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_context_menu(cx);
+                                this.reveal_selected_in_file_manager(cx);
+                            }),
+                        ))
+                    })
+                    .child(menu_item(
+                        "cm-ent-copy",
+                        copy_label,
+                        Some((copy_kbd, mono_font.clone())),
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            this.copy_selected_paths(cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cm-ent-copy-path",
+                        copy_path_label,
+                        Some((copy_plain_kbd, mono_font.clone())),
+                        false,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_context_menu(cx);
+                            this.copy_plain_paths(cx);
+                        }),
+                    ))
+                    .child(menu_separator(p))
+                    .child(menu_item(
+                        "cm-ent-trash",
+                        trash_label,
+                        Some((trash_kbd.to_string(), mono_font.clone())),
+                        true,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.trash_selected_entries(window, cx);
+                        }),
+                    ))
+                    .into_any_element();
+                (item_count, 2, el)
+            }
+        }
+    };
+
+    let vp_w: f32 = viewport.width.into();
+    let vp_h: f32 = viewport.height.into();
+    let menu_h = (item_count as f32) * 26.0 + (sep_count as f32) * 9.0 + 10.0;
+    let raw_x: f32 = menu.pos.x.into();
+    let raw_y: f32 = menu.pos.y.into();
+    let left = px(raw_x.clamp(4.0, (vp_w - menu_w - 4.0).max(4.0)));
+    let top = px(raw_y.clamp(4.0, (vp_h - menu_h - 4.0).max(4.0)));
+
+    Some(
+        div()
+            .id("context-menu-backdrop")
+            .occlude()
+            .cursor_default()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_context_menu(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("context-menu-card")
+                    .occlude()
+                    .cursor_default()
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(px(menu_w))
+                    .py_1()
+                    .bg(p.overlay)
+                    .border_1()
+                    .border_color(p.border_control)
+                    .rounded(px(6.0))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(items),
+            )
+            .into_any_element(),
+    )
+}
+
+pub(super) fn menu_item(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    shortcut: Option<(String, SharedString)>,
+    danger: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .h(px(26.0))
+        .px_2()
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .text_color(if danger { p.danger } else { p.text_primary })
+        .hover(move |s| {
+            s.bg(if danger {
+                p.danger_subtle
+            } else {
+                p.control_hover
+            })
+        })
+        .child(div().min_w_0().truncate().child(label))
+        .when_some(shortcut, |el, (sc, mono)| {
+            el.child(shortcut_text(&sc, mono, p))
+        })
+        .on_click(on_click)
+}

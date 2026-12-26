@@ -1,5 +1,6 @@
 pub mod components;
 pub mod file_list;
+pub mod icons;
 pub mod lightbox;
 pub mod overlays;
 pub mod preview_drawer;

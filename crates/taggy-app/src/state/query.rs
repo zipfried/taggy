@@ -1,0 +1,591 @@
+use std::path::Path;
+
+use gpui_kit::{Context, Window};
+use rayon::prelude::*;
+use taggy_core::{
+    DirScope, MediaDimsRow, QuerySpec, SortOrder, TagId, Term, list_child_dirs_with_children,
+    path::join_rel_path, read_dir_raw,
+};
+
+use super::TaggyApp;
+use crate::model::{
+    FlashSeverity, TagFilterChip, build_dir_tree_rows, build_sidebar_tag_rows,
+    build_tag_library_order, shortest_display_tag_path,
+};
+use crate::preview::{PreviewKind, probe_image_dimensions};
+use crate::theme::tag_color_for;
+
+impl TaggyApp {
+    pub fn toggle_dir_recursive(&mut self, cx: &mut Context<Self>) {
+        self.dir_recursive = !self.dir_recursive;
+        self.refresh_items(cx);
+        self.set_flash(
+            FlashSeverity::Info,
+            if self.dir_recursive {
+                "Including subfolders"
+            } else {
+                "Direct folder only"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn append_search_token(
+        &mut self,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.search_input.read(cx).value().to_string();
+        let next = if cur.is_empty() || cur.ends_with(' ') {
+            format!("{cur}{token}")
+        } else {
+            format!("{cur} {token}")
+        };
+        self.search_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+        self.search_epoch += 1;
+        self.refresh_items(cx);
+        cx.notify();
+    }
+
+    pub fn replace_trailing_search_token(
+        &mut self,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.search_input.read(cx).value().to_string();
+        let next = if cur.is_empty() || cur.ends_with(char::is_whitespace) {
+            format!("{cur}{token}")
+        } else if let Some(idx) = cur.rfind(char::is_whitespace) {
+            format!("{}{token}", &cur[..=idx])
+        } else {
+            token.to_string()
+        };
+        self.search_input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+        self.search_epoch += 1;
+        self.refresh_items(cx);
+        cx.notify();
+    }
+
+    fn store_dir_children_with_flags(
+        &mut self,
+        parent_key: String,
+        kids_with_flags: Vec<(String, bool)>,
+    ) {
+        let mut kids = Vec::with_capacity(kids_with_flags.len());
+        for (kid, has) in kids_with_flags {
+            self.dir_has_children.insert(kid.clone(), has);
+            kids.push(kid);
+        }
+        if !parent_key.is_empty() {
+            self.dir_has_children
+                .insert(parent_key.clone(), !kids.is_empty());
+        }
+        self.loaded_dir_children.insert(parent_key, kids);
+        self.rebuild_dir_rows();
+    }
+
+    fn spawn_load_dir_children(&mut self, parent_key: String, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        let cfg = ws.config().clone();
+        let epoch = self.dir_load_epoch;
+        let parent_for_bg = (!parent_key.is_empty()).then(|| parent_key.clone());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    list_child_dirs_with_children(&root, &cfg, parent_for_bg.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.dir_load_epoch != epoch {
+                    return;
+                }
+                match res {
+                    Ok(kids) => {
+                        app.store_dir_children_with_flags(parent_key, kids);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        crate::logging::warn(format!("list_child_dirs failed: {err}"));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn reload_root_dirs(&mut self, cx: &mut Context<Self>) {
+        self.spawn_load_dir_children(String::new(), cx);
+    }
+
+    pub(crate) fn reload_active_dir_children(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_dir.clone().unwrap_or_default();
+        self.spawn_load_dir_children(key, cx);
+    }
+
+    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        self.tags = ws.list_tags();
+        self.tag_paths = ws.state().tag_paths.clone();
+        self.tag_library_order = build_tag_library_order(&self.tags);
+        self.display_tag_names = self
+            .tags
+            .iter()
+            .filter(|t| !t.is_divider)
+            .map(|t| {
+                (
+                    t.id,
+                    shortest_display_tag_path(t.id, &self.tags, &self.tag_paths),
+                )
+            })
+            .collect();
+        self.tag_colors = self
+            .tags
+            .iter()
+            .filter(|t| !t.is_divider)
+            .enumerate()
+            .map(|(i, t)| (t.id, tag_color_for(t.color.as_deref(), i)))
+            .collect();
+        self.tag_counts = ws.tag_counts().clone();
+        self.recent_tags = ws.recent_tags().clone();
+        self.missing_count = ws.missing_count();
+        self.rebuild_tag_rows();
+        self.rebuild_dir_rows();
+        self.refresh_items(cx);
+    }
+
+    pub fn rebuild_tag_rows(&mut self) {
+        self.tag_rows = build_sidebar_tag_rows(
+            &self.tags,
+            &self.tag_counts,
+            &self.expanded_tags,
+            &self.collapsed_dividers,
+        );
+    }
+
+    /// Return `tags` ordered like the tag library tree in the sidebar,
+    /// independent of the order in which they were attached to an entry.
+    pub fn tags_in_library_order(&self, tags: &[TagId]) -> Vec<TagId> {
+        let mut ordered = tags.to_vec();
+        ordered.sort_by_key(|tag_id| {
+            self.tag_library_order
+                .get(tag_id)
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        ordered
+    }
+
+    pub fn rebuild_dir_rows(&mut self) {
+        self.dir_rows = build_dir_tree_rows(
+            &self.loaded_dir_children,
+            &self.dir_has_children,
+            &self.expanded_dirs,
+        );
+    }
+
+    pub fn refresh_items(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            self.items.clear();
+            self.query_truncated = false;
+            self.query_total_matched = 0;
+            return;
+        };
+        let search_text = self.search_input.read(cx).value().trim().to_string();
+
+        // Case 1: Pure lazy directory browse (single-level read_dir + DomainState tags).
+        if self.filter_chips.is_empty() && self.special_terms.is_empty() && search_text.is_empty() {
+            self.browse_epoch = self.browse_epoch.wrapping_add(1);
+            let browse_epoch = self.browse_epoch;
+            if !self.runtime.async_browse {
+                match ws.read_dir_merged(self.active_dir.as_deref(), self.sort_order) {
+                    Ok(items) => {
+                        self.items = items;
+                    }
+                    Err(err) => {
+                        crate::logging::warn(format!("read_dir_merged failed: {err}"));
+                        self.items.clear();
+                    }
+                }
+                self.query_truncated = false;
+                self.query_total_matched = self.items.len();
+                self.last_query_warning = None;
+                self.clamp_selection();
+                self.sync_preview_with_focus(cx);
+                return;
+            }
+            let root = ws.root().to_path_buf();
+            let cfg = ws.config().clone();
+            let active_dir = self.active_dir.clone();
+            let sort_order = self.sort_order;
+            self.query_truncated = false;
+            self.last_query_warning = None;
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { read_dir_raw(&root, &cfg, active_dir.as_deref()) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.browse_epoch != browse_epoch || !app.is_browse_mode(cx) {
+                        return;
+                    }
+                    match res {
+                        Ok((norm_dir, raw)) => {
+                            if let Some(ws) = &app.workspace {
+                                app.items =
+                                    ws.merge_dir_entries(norm_dir.as_deref(), raw, sort_order);
+                                app.query_truncated = false;
+                                app.query_total_matched = app.items.len();
+                                app.clamp_selection();
+                                app.sync_preview_with_focus(cx);
+                                cx.notify();
+                            }
+                        }
+                        Err(err) => {
+                            crate::logging::warn(format!("read_dir_raw failed: {err}"));
+                            app.set_flash(
+                                FlashSeverity::Warn,
+                                format!("Failed to read folder: {err}"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.browse_epoch = self.browse_epoch.wrapping_add(1);
+
+        let (mut spec, warnings) = if search_text.is_empty() {
+            (QuerySpec::all(), Vec::new())
+        } else {
+            ws.parse_query_with_warnings(&search_text)
+                .unwrap_or_else(|e| (QuerySpec::default(), vec![e.to_string()]))
+        };
+        spec.sort = self.sort_order;
+        for chip in &self.filter_chips {
+            let term = match (chip.negated, chip.direct_only) {
+                (false, false) => Term::TagSubtree(chip.tag_id),
+                (false, true) => Term::TagDirect(chip.tag_id),
+                (true, false) => Term::NotTagSubtree(chip.tag_id),
+                (true, true) => Term::NotTagDirect(chip.tag_id),
+            };
+            spec.groups.push(vec![term]);
+        }
+        for st in &self.special_terms {
+            spec.groups.push(vec![st.clone()]);
+        }
+        if let Some(dir) = &self.active_dir {
+            spec.dir_scope = Some(DirScope {
+                rel_path: dir.clone(),
+                recursive: self.dir_recursive,
+            });
+        }
+
+        const MAX_PROBE_BATCH: usize = 20_000;
+        let need_dims = spec.needs_image_dims();
+        let to_probe = ws.collect_unprobed_candidates(
+            &spec,
+            self.index.items(),
+            &self.index.meta_cache,
+            &self.index.media_meta_cache,
+            |rel| PreviewKind::classify(rel, false) == PreviewKind::Image,
+            MAX_PROBE_BATCH,
+        );
+        if !to_probe.is_empty() {
+            if to_probe.len() <= self.runtime.sync_probe_threshold {
+                self.probe_media_sync(to_probe, need_dims);
+            } else {
+                self.spawn_media_probe(to_probe, need_dims, cx);
+            }
+        }
+
+        let mut all_warnings = warnings;
+        if let Some(ws) = &self.workspace {
+            let output = ws.eval_query_output(
+                &spec,
+                self.index.items(),
+                &self.index.meta_cache,
+                &self.index.media_meta_cache,
+            );
+            self.items = output.items;
+            self.query_truncated = output.truncated;
+            self.query_total_matched = output.total_matched;
+            for w in output.warnings {
+                if !all_warnings.contains(&w) {
+                    all_warnings.push(w);
+                }
+            }
+        }
+
+        let warning_msg = if all_warnings.is_empty() {
+            None
+        } else {
+            Some(all_warnings.join(" · "))
+        };
+        if warning_msg != self.last_query_warning {
+            if let Some(msg) = &warning_msg {
+                self.set_flash(FlashSeverity::Warn, msg.clone(), cx);
+            }
+            self.last_query_warning = warning_msg;
+        }
+        self.clamp_selection();
+        self.sync_preview_with_focus(cx);
+    }
+
+    fn sync_preview_with_focus(&mut self, cx: &mut Context<Self>) {
+        if !self.preview.open && !self.lightbox.open {
+            return;
+        }
+        let focused_rel = self.focused_item().map(|i| i.rel_path.as_str());
+        if self.preview.rel_path.as_deref() != focused_rel || self.preview.data.is_none() {
+            self.refresh_preview(cx);
+        }
+    }
+
+    fn probe_media_sync(&mut self, rels: Vec<String>, need_dims: bool) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        let rows: Vec<MediaDimsRow> = probe_media_batch(&root, &rels, need_dims);
+        let to_persist = self.index.apply_probed_rows(rows, need_dims);
+        if !to_persist.is_empty()
+            && let Err(err) = ws.upsert_media_dims(&to_persist)
+        {
+            crate::logging::warn(format!("upsert_media_dims failed: {err}"));
+        }
+    }
+
+    fn spawn_media_probe(&mut self, rels: Vec<String>, need_dims: bool, cx: &mut Context<Self>) {
+        if self.probing_media {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        self.probing_media = true;
+        self.probe_epoch += 1;
+        let epoch = self.probe_epoch;
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_executor()
+                .spawn(async move { probe_media_batch(&root, &rels, need_dims) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.probe_epoch != epoch {
+                    return;
+                }
+                app.probing_media = false;
+                let to_persist = app.index.apply_probed_rows(rows, need_dims);
+                if !to_persist.is_empty()
+                    && let Some(ws) = &mut app.workspace
+                    && let Err(err) = ws.upsert_media_dims(&to_persist)
+                {
+                    crate::logging::warn(format!("upsert_media_dims failed: {err}"));
+                }
+                app.refresh_items(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        if self.sort_order != order {
+            self.sort_order = order;
+            self.save_ui_prefs();
+            self.refresh_items(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn cycle_sort_order(&mut self, cx: &mut Context<Self>) {
+        self.sort_order = match self.sort_order {
+            SortOrder::NameAsc => SortOrder::NameDesc,
+            SortOrder::NameDesc => SortOrder::SizeDesc,
+            SortOrder::SizeDesc => SortOrder::ModifiedDesc,
+            SortOrder::ModifiedDesc => SortOrder::NameAsc,
+        };
+        self.save_ui_prefs();
+        self.refresh_items(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_tag_expanded(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
+        if !self.expanded_tags.remove(&tag_id) {
+            self.expanded_tags.insert(tag_id);
+        }
+        self.rebuild_tag_rows();
+        cx.notify();
+    }
+
+    pub fn toggle_divider_collapsed(&mut self, divider_id: TagId, cx: &mut Context<Self>) {
+        if !self.collapsed_dividers.remove(&divider_id) {
+            self.collapsed_dividers.insert(divider_id);
+        }
+        self.rebuild_tag_rows();
+        cx.notify();
+    }
+
+    pub fn toggle_dir_expanded(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        if !self.expanded_dirs.remove(&rel_path) {
+            if !self.loaded_dir_children.contains_key(&rel_path) {
+                self.spawn_load_dir_children(rel_path.clone(), cx);
+            }
+            self.expanded_dirs.insert(rel_path);
+        }
+        self.rebuild_dir_rows();
+        cx.notify();
+    }
+
+    pub fn set_tag_filter(
+        &mut self,
+        tag_id: TagId,
+        direct_only: bool,
+        negated: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pos) = self.filter_chips.iter().position(|c| c.tag_id == tag_id) {
+            let existing = &self.filter_chips[pos];
+            if existing.direct_only == direct_only && existing.negated == negated {
+                self.filter_chips.remove(pos);
+            } else {
+                self.filter_chips[pos].direct_only = direct_only;
+                self.filter_chips[pos].negated = negated;
+            }
+        } else {
+            let full_path = self.tag_paths.get(&tag_id).cloned().unwrap_or_default();
+            self.filter_chips.push(TagFilterChip {
+                tag_id,
+                full_path,
+                direct_only,
+                negated,
+            });
+        }
+        self.refresh_items(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn cycle_tag_chip(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
+        if let Some(chip) = self.filter_chips.iter_mut().find(|c| c.tag_id == tag_id) {
+            match (chip.negated, chip.direct_only) {
+                // "" -> "="
+                (false, false) => chip.direct_only = true,
+                // "=" -> "-"
+                (false, true) => {
+                    chip.direct_only = false;
+                    chip.negated = true;
+                }
+                // "-" -> "-="
+                (true, false) => chip.direct_only = true,
+                // "-=" -> ""
+                (true, true) => {
+                    chip.negated = false;
+                    chip.direct_only = false;
+                }
+            }
+            self.refresh_items(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn remove_tag_chip(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
+        self.filter_chips.retain(|c| c.tag_id != tag_id);
+        self.refresh_items(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_special_term(&mut self, term: Term, cx: &mut Context<Self>) {
+        if let Some(pos) = self.special_terms.iter().position(|t| t == &term) {
+            self.special_terms.remove(pos);
+        } else {
+            self.special_terms.push(term);
+        }
+        self.refresh_items(cx);
+        cx.notify();
+    }
+
+    pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_chips.clear();
+        self.special_terms.clear();
+        self.active_dir = None;
+        self.last_query_warning = None;
+        self.search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.refresh_items(cx);
+        self.sync_watcher_dirs(cx);
+        cx.notify();
+    }
+
+    pub fn set_active_dir(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
+        if self.active_dir == dir {
+            return;
+        }
+        self.active_dir = dir;
+        self.preview.cancel_pending_thumbs();
+        self.refresh_items(cx);
+        self.sync_watcher_dirs(cx);
+        cx.notify();
+    }
+
+    pub fn go_parent_dir(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .active_dir
+            .as_deref()
+            .and_then(taggy_core::path::rel_parent)
+            .map(ToString::to_string);
+        self.active_dir = next;
+        self.preview.cancel_pending_thumbs();
+        self.refresh_items(cx);
+        self.sync_watcher_dirs(cx);
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Selection, Preview & Thumbnails
+    // -------------------------------------------------------------------------
+}
+
+fn probe_media_batch(root: &Path, rels: &[String], need_dims: bool) -> Vec<MediaDimsRow> {
+    rels.par_iter()
+        .filter_map(|rel| {
+            let abs = join_rel_path(root, rel);
+            let meta = std::fs::symlink_metadata(&abs).ok()?;
+            let sz = if meta.is_file() { meta.len() } else { 0 };
+            let mt = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let dims = if need_dims
+                && meta.is_file()
+                && PreviewKind::classify(rel, false) == PreviewKind::Image
+            {
+                probe_image_dimensions(&abs)
+            } else {
+                None
+            };
+            Some((rel.clone(), sz, mt, dims))
+        })
+        .collect()
+}

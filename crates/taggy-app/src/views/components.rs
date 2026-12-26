@@ -209,22 +209,6 @@ pub fn shortcut_text(text: &str, mono_font: SharedString, p: ThemePalette) -> im
         .child(SharedString::from(text.to_string()))
 }
 
-/// Compact keyboard-shortcut badge (`Ctrl+K`, `⇧Enter`, etc.).
-#[allow(dead_code)]
-pub fn kbd_badge(text: &str, p: ThemePalette) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .px(px(4.0))
-        .py(px(1.0))
-        .rounded(px(3.0))
-        .bg(p.control)
-        .border_1()
-        .border_color(p.border_control)
-        .text_size(px(11.0))
-        .text_color(p.text_muted)
-        .child(SharedString::from(text.to_string()))
-}
-
 #[derive(IntoElement)]
 pub struct EmptyState {
     icon: IconName,

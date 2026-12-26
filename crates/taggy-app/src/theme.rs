@@ -28,8 +28,6 @@ pub struct ThemePalette {
     // Accents & semantic states
     pub accent: Hsla,
     pub accent_subtle: Hsla,
-    #[allow(dead_code)]
-    pub info: Hsla,
     pub info_subtle: Hsla,
     pub danger: Hsla,
     pub danger_subtle: Hsla,
@@ -56,7 +54,6 @@ impl ThemePalette {
             text_muted: c(0x8a93a6),
             accent: c(0xd98a3c),
             accent_subtle: rgba_f(217, 138, 60, 0.16),
-            info: c(0x5fa8d3),
             info_subtle: rgba_f(95, 168, 211, 0.16),
             danger: c(0xe86f6b),
             danger_subtle: rgba_f(232, 111, 107, 0.16),
@@ -83,7 +80,6 @@ impl ThemePalette {
             text_muted: c(0x697182),
             accent: c(0xc4721f),
             accent_subtle: rgba_f(196, 114, 31, 0.13),
-            info: c(0x3178a8),
             info_subtle: rgba_f(49, 120, 168, 0.13),
             danger: c(0xc93b37),
             danger_subtle: rgba_f(201, 59, 55, 0.12),
