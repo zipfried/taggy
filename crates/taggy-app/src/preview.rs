@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,12 +14,85 @@ use taggy_core::workspace_fs::thumbs_dir;
 const MAX_TEXT_PREVIEW_BYTES: usize = 16 * 1024;
 const THUMB_MAX_DIM: u32 = 256;
 const PREVIEW_IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const PREVIEW_IMAGE_DOWNSCALE_THRESHOLD: u32 = 2048;
 const PREVIEW_IMAGE_MAX_DIM: u32 = 1024;
 const LIGHTBOX_IMAGE_MAX_DIM: u32 = 4096;
+const MAX_DECODE_IMAGE_DIM: u32 = 16_384;
+const MAX_DECODE_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 1024 * 1024;
+const MAX_MAGICK_STAGE_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const PREVIEW_VIDEO_MAX_DIM: u32 = 640;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(10);
+const STALE_TEMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 pub const DEFAULT_THUMBS_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_THUMBS_MAX_FILES: usize = 2_000;
+#[allow(dead_code)] // Wired by Wave 2b (state.rs).
+pub const THUMBS_EVICT_INTERVAL: usize = 200;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_temp_suffix() -> String {
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("tmp.{pid}.{seq}")
+}
+
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Tracks generated thumbnails so callers (e.g. `state.rs`) can schedule periodic
+/// cache eviction every `THUMBS_EVICT_INTERVAL` (~200) thumbnails.
+#[allow(dead_code)] // Wired by Wave 2b (state.rs).
+#[derive(Debug, Default)]
+pub struct ThumbEvictionCounter(AtomicUsize);
+
+#[allow(dead_code)] // Wired by Wave 2b (state.rs).
+impl ThumbEvictionCounter {
+    pub const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// Increment the counter and return `true` whenever a periodic eviction should run.
+    pub fn record_and_should_evict(&self) -> bool {
+        self.record_and_should_evict_every(THUMBS_EVICT_INTERVAL)
+    }
+
+    pub fn record_and_should_evict_every(&self, interval: usize) -> bool {
+        let interval = interval.max(1);
+        let n = self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        n.is_multiple_of(interval)
+    }
+
+    /// Increment the counter and run `evict_thumbs_cache_if_needed` when due.
+    pub fn record_and_maybe_evict(
+        &self,
+        thumbs_dir: &Path,
+        max_bytes: u64,
+        max_files: usize,
+    ) -> bool {
+        if self.record_and_should_evict() {
+            evict_thumbs_cache_if_needed(thumbs_dir, max_bytes, max_files);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -37,29 +111,141 @@ fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-/// Run an external command with a wall-clock timeout, killing and reaping it if it hangs.
-/// Captures stdout and stderr like `Command::output()` while avoiding pipe deadlocks.
+#[cfg(windows)]
+struct ProcessJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl ProcessJob {
+    fn create_kill_on_close() -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: Passing null pointers creates an anonymous job object with default security.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `handle` is valid and `info` matches `JobObjectExtendedLimitInformation`.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `handle` is a valid Win32 handle owned by this function.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    fn assign_child(&self, child: &std::process::Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let proc_handle = child.as_raw_handle() as HANDLE;
+        // SAFETY: Both `self.handle` and `proc_handle` are valid kernel handles.
+        let _ = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is owned by `ProcessJob` and closed once on drop.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+fn spawn_capped_pipe_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut pipe)
+            .take(MAX_SUBPROCESS_OUTPUT_BYTES)
+            .read_to_end(&mut buf);
+        // Drain any remaining bytes into a sink so noisy tools don't abort with broken pipe
+        // while keeping memory bounded to `MAX_SUBPROCESS_OUTPUT_BYTES`.
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        buf
+    })
+}
+
+/// Run an external command with a wall-clock timeout, killing the entire subprocess tree
+/// and reaping it if it hangs. Captures stdout and stderr up to 1 MiB each while avoiding
+/// pipe deadlocks.
 pub fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Option<std::process::Output> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setpgid` is async-signal-safe and isolates the child in its own
+        // process group so timeout termination can kill the entire process tree.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    let job = ProcessJob::create_kill_on_close();
+
     let mut child = cmd.spawn().ok()?;
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
+    #[cfg(windows)]
+    if let Some(ref j) = job {
+        j.assign_child(&child);
+    }
+
+    let stdout_handle = child.stdout.take().map(spawn_capped_pipe_reader);
+    let stderr_handle = child.stderr.take().map(spawn_capped_pipe_reader);
+
+    let terminate_tree = |child: &mut std::process::Child,
+                          #[cfg(windows)] job: Option<ProcessJob>| {
+        #[cfg(windows)]
+        {
+            // Dropping the job closes its handle with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+            // terminating the child and every descendant process.
+            drop(job);
+        }
+        #[cfg(unix)]
+        {
+            let pgid = child.id() as libc::pid_t;
+            if pgid > 0 {
+                // SAFETY: `pgid` is the child's own process group from `setpgid(0, 0)`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -68,20 +254,42 @@ pub fn run_command_with_timeout(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_tree(
+                        &mut child,
+                        #[cfg(windows)]
+                        job,
+                    );
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return None;
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(remaining.min(Duration::from_millis(10)));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_tree(
+                    &mut child,
+                    #[cfg(windows)]
+                    job,
+                );
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return None;
             }
         }
     };
+
+    // Ensure any lingering grandchildren are terminated before joining pipe readers.
+    #[cfg(windows)]
+    drop(job);
 
     let stdout = stdout_handle
         .and_then(|h| h.join().ok())
@@ -98,7 +306,8 @@ pub fn run_command_with_timeout(
 }
 
 /// Lazily evict the oldest cached thumbnails (by modification time) until the cache directory
-/// fits within both `max_bytes` and `max_files`. Safe to call from a background thread.
+/// fits within both `max_bytes` and `max_files`, and clean up stale temp files older than 1 hour.
+/// Safe to call from a background thread.
 pub fn evict_thumbs_cache_if_needed(thumbs_dir: &Path, max_bytes: u64, max_files: usize) {
     let Ok(read_dir) = std::fs::read_dir(thumbs_dir) else {
         return;
@@ -110,6 +319,7 @@ pub fn evict_thumbs_cache_if_needed(thumbs_dir: &Path, max_bytes: u64, max_files
         mtime: SystemTime,
     }
 
+    let now = SystemTime::now();
     let mut entries: Vec<EntryInfo> = Vec::new();
     let mut total_bytes: u64 = 0;
 
@@ -117,19 +327,29 @@ pub fn evict_thumbs_cache_if_needed(thumbs_dir: &Path, max_bytes: u64, max_files
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
         let path = entry.path();
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if name.contains(".tmp.") || name.contains(".cli_dec.") {
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if name.contains(".tmp.") || name.contains(".cli_dec.") || name.contains(".ql_tmp") {
+            let is_stale = now
+                .duration_since(mtime)
+                .is_ok_and(|age| age >= STALE_TEMP_MAX_AGE);
+            if is_stale {
+                if meta.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            continue;
+        }
+        if !meta.is_file() {
             continue;
         }
         let size = meta.len();
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         total_bytes = total_bytes.saturating_add(size);
         entries.push(EntryInfo { path, size, mtime });
     }
@@ -259,9 +479,85 @@ pub struct PreviewLoadResult {
     pub probed_meta: Option<taggy_core::MediaMeta>,
 }
 
+fn image_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_IMAGE_ALLOC_BYTES);
+    limits
+}
+
+fn dimensions_exceed_decode_limit(dims: Option<(u32, u32)>) -> bool {
+    dims.is_some_and(|(w, h)| w > MAX_DECODE_IMAGE_DIM || h > MAX_DECODE_IMAGE_DIM)
+}
+
+fn jxl_dimensions_safe(w: u32, h: u32) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_DECODE_IMAGE_DIM
+        && h <= MAX_DECODE_IMAGE_DIM
+        && u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4)
+            <= MAX_DECODE_IMAGE_ALLOC_BYTES
+}
+
+/// Stage an input file under `stage_dir` with a strictly benign ASCII filename so
+/// ImageMagick cannot interpret coder prefixes (`vid:`), frame selectors (`[0]`),
+/// `@file` lists, globs (`*`/`?`), or leading `-` flags.
+fn stage_safe_magick_input(abs_path: &Path, stage_dir: &Path) -> Option<(TempFileGuard, String)> {
+    let ext = abs_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+
+    let suffix = next_temp_suffix();
+    let file_name = match ext {
+        Some(ext) => format!("magick_in.{suffix}.{ext}"),
+        None => format!("magick_in.{suffix}"),
+    };
+    let staged_path = stage_dir.join(&file_name);
+
+    if std::fs::hard_link(abs_path, &staged_path).is_err() {
+        let len = std::fs::metadata(abs_path).ok()?.len();
+        if len > MAX_MAGICK_STAGE_COPY_BYTES {
+            return None;
+        }
+        std::fs::copy(abs_path, &staged_path).ok()?;
+    }
+
+    Some((TempFileGuard::new(staged_path), file_name))
+}
+
+fn open_image_with_limits(abs_path: &Path) -> Option<image::DynamicImage> {
+    let ext = abs_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    // Guard `jxl-oxide` before full decode because its `image` hook ignores `image::Limits`.
+    if ext == "jxl" {
+        let jxl = jxl_oxide::JxlImage::builder().open(abs_path).ok()?;
+        if !jxl_dimensions_safe(jxl.width(), jxl.height()) {
+            return None;
+        }
+    } else if let Ok(dims) = image::image_dimensions(abs_path)
+        && dimensions_exceed_decode_limit(Some(dims))
+    {
+        return None;
+    }
+
+    let reader = image::ImageReader::open(abs_path).ok()?;
+    let mut reader = reader.with_guessed_format().ok()?;
+    reader.limits(image_decode_limits());
+    reader.decode().ok()
+}
+
 /// Load a high-resolution image path for the in-app Lightbox.
-/// Native GPUI formats are returned directly without downsampling; non-native
-/// formats (e.g. `.jxl`, `.avif`, `.heic`) are transcoded up to 4096px.
+/// Native GPUI formats within `LIGHTBOX_IMAGE_MAX_DIM` are returned directly without
+/// downsampling; oversized images (`> 4096` px) and non-native formats (e.g. `.jxl`,
+/// `.avif`, `.heic`) are downscaled/transcoded up to 4096px. Images exceeding the
+/// maximum safe decode dimension (`16_384` px) are rejected to prevent OOM/GPU crashes.
 pub fn load_lightbox_image_in_workspace(
     workspace_root: Option<&Path>,
     abs_path: &Path,
@@ -270,9 +566,14 @@ pub fn load_lightbox_image_in_workspace(
     init_decoders();
     let ext = file_ext_lower(rel_path);
     let needs_transcode = !is_gpui_native_image(&ext);
-    let mut dimensions = image::image_dimensions(abs_path).ok();
+    let mut dimensions = probe_image_dimensions(abs_path);
+    if dimensions_exceed_decode_limit(dimensions) {
+        return (PathBuf::new(), dimensions);
+    }
+    let dims_too_large =
+        dimensions.is_some_and(|(w, h)| w > LIGHTBOX_IMAGE_MAX_DIM || h > LIGHTBOX_IMAGE_MAX_DIM);
     let display_path = if let Some(root) = workspace_root
-        && needs_transcode
+        && (needs_transcode || dims_too_large)
     {
         let (len, mtime) = std::fs::symlink_metadata(abs_path)
             .ok()
@@ -302,8 +603,11 @@ pub fn load_lightbox_image_in_workspace(
                 }
                 cached
             }
+            None if dims_too_large || needs_transcode => PathBuf::new(),
             None => abs_path.to_path_buf(),
         }
+    } else if dims_too_large {
+        PathBuf::new()
     } else {
         abs_path.to_path_buf()
     };
@@ -322,14 +626,23 @@ pub fn load_preview_in_workspace(
             init_decoders();
             let ext = file_ext_lower(rel_path);
             let needs_transcode = !is_gpui_native_image(&ext);
-            let mut dimensions = image::image_dimensions(abs_path).ok();
+            let mut dimensions = probe_image_dimensions(abs_path);
+            if dimensions_exceed_decode_limit(dimensions) {
+                return PreviewLoadResult {
+                    data: PreviewData::MetaOnly,
+                    probed_meta: None,
+                };
+            }
             let meta = std::fs::symlink_metadata(abs_path).ok();
             let too_large = meta
                 .as_ref()
                 .is_some_and(|m| m.len() > PREVIEW_IMAGE_MAX_BYTES);
+            let dims_too_large = dimensions.is_some_and(|(w, h)| {
+                w > PREVIEW_IMAGE_DOWNSCALE_THRESHOLD || h > PREVIEW_IMAGE_DOWNSCALE_THRESHOLD
+            });
 
             let display_path = if let Some(root) = workspace_root
-                && (needs_transcode || too_large)
+                && (needs_transcode || too_large || dims_too_large)
             {
                 let (len, mtime) = meta
                     .as_ref()
@@ -358,8 +671,19 @@ pub fn load_preview_in_workspace(
                         }
                         cached
                     }
+                    None if dims_too_large || needs_transcode => {
+                        return PreviewLoadResult {
+                            data: PreviewData::MetaOnly,
+                            probed_meta: None,
+                        };
+                    }
                     None => abs_path.to_path_buf(),
                 }
+            } else if dims_too_large {
+                return PreviewLoadResult {
+                    data: PreviewData::MetaOnly,
+                    probed_meta: None,
+                };
             } else {
                 abs_path.to_path_buf()
             };
@@ -462,21 +786,24 @@ pub fn probe_image_dimensions(abs_path: &Path) -> Option<(u32, u32)> {
         if let Some(dims) = probe_video_meta(abs_path).and_then(|meta| meta.dimensions) {
             return Some(dims);
         }
-        if tool_available("magick")
-            && let Some(out) = run_command_with_timeout(
-                hidden_command("magick")
-                    .args(["identify", "-format", "%w %h"])
-                    .arg(abs_path),
-                SUBPROCESS_TIMEOUT,
-            )
-            && out.status.success()
-        {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            let mut it = txt.split_whitespace();
-            if let (Some(w), Some(h)) = (it.next(), it.next())
-                && let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>())
+        if tool_available("magick") {
+            let stage_dir = std::env::temp_dir();
+            if let Some((_guard, safe_name)) = stage_safe_magick_input(abs_path, &stage_dir)
+                && let Some(out) = run_command_with_timeout(
+                    hidden_command("magick")
+                        .current_dir(&stage_dir)
+                        .args(["identify", "-format", "%w %h", "--", &safe_name]),
+                    SUBPROCESS_TIMEOUT,
+                )
+                && out.status.success()
             {
-                return Some((w, h));
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let mut it = txt.split_whitespace();
+                if let (Some(w), Some(h)) = (it.next(), it.next())
+                    && let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>())
+                {
+                    return Some((w, h));
+                }
             }
         }
     }
@@ -528,7 +855,12 @@ fn decode_image_with_fallback(
     cache_key: &str,
 ) -> Option<image::DynamicImage> {
     init_decoders();
-    if let Ok(img) = image::open(abs_path) {
+
+    if dimensions_exceed_decode_limit(probe_image_dimensions(abs_path)) {
+        return None;
+    }
+
+    if let Some(img) = open_image_with_limits(abs_path) {
         return Some(img);
     }
 
@@ -539,42 +871,38 @@ fn decode_image_with_fallback(
         .unwrap_or_default();
 
     // Direct jxl-oxide fallback in case hook resolution failed.
-    if ext == "jxl"
-        && let Ok(file) = File::open(abs_path)
-        && let Ok(decoder) = jxl_oxide::integration::JxlDecoder::new(file)
-        && let Ok(img) = image::DynamicImage::from_decoder(decoder)
-    {
-        return Some(img);
+    if ext == "jxl" {
+        let jxl = jxl_oxide::JxlImage::builder().open(abs_path).ok()?;
+        if !jxl_dimensions_safe(jxl.width(), jxl.height()) {
+            return None;
+        }
+        if let Ok(file) = File::open(abs_path)
+            && let Ok(decoder) = jxl_oxide::integration::JxlDecoder::new(file)
+            && let Ok(img) = image::DynamicImage::from_decoder(decoder)
+        {
+            return Some(img);
+        }
     }
 
     // External CLI fallback for exotic/codec-dependent formats (AVIF/HEIC/HEIF/JXL).
-    let tmp_png = temp_dir.join(format!("{cache_key}.cli_dec.png"));
-    let _ = std::fs::remove_file(&tmp_png);
+    let tmp_png_guard = TempFileGuard::new(
+        temp_dir.join(format!("{cache_key}.cli_dec.{}.png", next_temp_suffix())),
+    );
+    let tmp_png = tmp_png_guard.path();
 
-    let ok = try_cli_decode_to_png(abs_path, &ext, &tmp_png);
-    let result = if ok && tmp_png.is_file() {
-        image::open(&tmp_png).ok()
+    let ok = try_cli_decode_to_png(abs_path, &ext, temp_dir, tmp_png);
+    if ok && tmp_png.is_file() {
+        open_image_with_limits(tmp_png)
     } else {
         None
-    };
-    let _ = std::fs::remove_file(&tmp_png);
-    result
+    }
 }
 
-fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
+fn try_cli_decode_to_png(abs_path: &Path, ext: &str, temp_dir: &Path, out_png: &Path) -> bool {
     if ext == "jxl"
         && tool_available("djxl")
         && run_command_with_timeout(
             hidden_command("djxl").arg(abs_path).arg(out_png),
-            SUBPROCESS_TIMEOUT,
-        )
-        .is_some_and(|o| o.status.success())
-    {
-        return true;
-    }
-    if tool_available("magick")
-        && run_command_with_timeout(
-            hidden_command("magick").arg(abs_path).arg(out_png),
             SUBPROCESS_TIMEOUT,
         )
         .is_some_and(|o| o.status.success())
@@ -610,7 +938,43 @@ fn try_cli_decode_to_png(abs_path: &Path, ext: &str, out_png: &Path) -> bool {
             return true;
         }
     }
+    if tool_available("magick")
+        && let Some((_in_guard, safe_in_name)) = stage_safe_magick_input(abs_path, temp_dir)
+    {
+        let safe_out_name = format!("magick_out.{}.png", next_temp_suffix());
+        let safe_out_guard = TempFileGuard::new(temp_dir.join(&safe_out_name));
+        let ok = run_command_with_timeout(
+            hidden_command("magick")
+                .current_dir(temp_dir)
+                .args([safe_in_name.as_str(), safe_out_name.as_str()]),
+            SUBPROCESS_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success());
+        if ok && safe_out_guard.path().is_file() {
+            if std::fs::rename(safe_out_guard.path(), out_png).is_ok() {
+                return true;
+            }
+            if std::fs::copy(safe_out_guard.path(), out_png).is_ok() {
+                return true;
+            }
+        }
+    }
     false
+}
+
+fn finalize_temp_file(tmp: &Path, out: &Path) -> Option<PathBuf> {
+    match std::fs::rename(tmp, out) {
+        Ok(()) => Some(out.to_path_buf()),
+        Err(_) => {
+            let _ = std::fs::remove_file(tmp);
+            // Another worker racing on the same cache key may have already placed `out`.
+            if out.is_file() {
+                Some(out.to_path_buf())
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn ensure_scaled_image(
@@ -634,7 +998,7 @@ fn ensure_scaled_image(
     } else {
         img
     };
-    let tmp = dir.join(format!("{cache_key}.tmp.{ext}"));
+    let tmp = dir.join(format!("{cache_key}.{}.{ext}", next_temp_suffix()));
     let saved = match format {
         image::ImageFormat::Jpeg => scaled.to_rgb8().save_with_format(&tmp, format),
         _ => {
@@ -649,8 +1013,7 @@ fn ensure_scaled_image(
         let _ = std::fs::remove_file(&tmp);
         return None;
     }
-    std::fs::rename(&tmp, &out).ok()?;
-    Some(out)
+    finalize_temp_file(&tmp, &out)
 }
 
 /// Generate (or reuse cached) video poster thumbnail under `.taggy/local/thumbs/<cache_key>.jpg|png`.
@@ -671,8 +1034,7 @@ pub fn ensure_video_thumbnail(
     }
     std::fs::create_dir_all(&dir).ok()?;
 
-    let tmp_jpg = dir.join(format!("{cache_key}.tmp.jpg"));
-    let _ = std::fs::remove_file(&tmp_jpg);
+    let tmp_jpg = dir.join(format!("{cache_key}.{}.jpg", next_temp_suffix()));
 
     // Tier 1: ffmpegthumbnailer (fastest, smart seek)
     if tool_available("ffmpegthumbnailer") {
@@ -687,7 +1049,7 @@ pub fn ensure_video_thumbnail(
         )
         .is_some_and(|o| o.status.success());
         if ok_t1 && tmp_jpg.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-            return std::fs::rename(&tmp_jpg, &out_jpg).ok().map(|_| out_jpg);
+            return finalize_temp_file(&tmp_jpg, &out_jpg);
         }
         let _ = std::fs::remove_file(&tmp_jpg);
     }
@@ -708,7 +1070,7 @@ pub fn ensure_video_thumbnail(
             )
             .is_some_and(|o| o.status.success());
             if ok && tmp_jpg.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-                return std::fs::rename(&tmp_jpg, &out_jpg).ok().map(|_| out_jpg);
+                return finalize_temp_file(&tmp_jpg, &out_jpg);
             }
             let _ = std::fs::remove_file(&tmp_jpg);
         }
@@ -717,7 +1079,7 @@ pub fn ensure_video_thumbnail(
     // Tier 3: macOS QuickLook
     #[cfg(target_os = "macos")]
     if tool_available("qlmanage") {
-        let tmp_dir = dir.join(format!("{cache_key}.ql_tmp"));
+        let tmp_dir = dir.join(format!("{cache_key}.ql_tmp.{}", next_temp_suffix()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         if std::fs::create_dir_all(&tmp_dir).is_ok() {
             let ok = run_command_with_timeout(
@@ -734,7 +1096,7 @@ pub fn ensure_video_thumbnail(
                     .filter_map(|e| e.ok().map(|e| e.path()))
                     .find(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
             {
-                let res = std::fs::rename(&generated, &out_png).ok().map(|_| out_png);
+                let res = finalize_temp_file(&generated, &out_png);
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 if res.is_some() {
                     return res;
@@ -1021,19 +1383,19 @@ mod tests {
         let dir = tempdir().unwrap();
         let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
-        let write_with_age = |name: &str, size: usize, secs_offset: u64| {
+        let write_with_time = |name: &str, size: usize, mtime: SystemTime| {
             let p = dir.path().join(name);
             let f = File::create(&p).unwrap();
             f.set_len(size as u64).unwrap();
-            f.set_modified(base + Duration::from_secs(secs_offset))
-                .unwrap();
+            f.set_modified(mtime).unwrap();
             p
         };
 
-        let old = write_with_age("old.png", 10, 1);
-        let mid = write_with_age("mid.png", 10, 2);
-        let new = write_with_age("new.png", 10, 3);
-        let tmp = write_with_age("wip.tmp.png", 100, 0);
+        let old = write_with_time("old.png", 10, base + Duration::from_secs(1));
+        let mid = write_with_time("mid.png", 10, base + Duration::from_secs(2));
+        let new = write_with_time("new.png", 10, base + Duration::from_secs(3));
+        // Fresh in-flight temp file should not be evicted.
+        let tmp = write_with_time("wip.tmp.123.0.png", 100, SystemTime::now());
 
         // Under limits: nothing deleted.
         evict_thumbs_cache_if_needed(dir.path(), 30, 3);
@@ -1054,5 +1416,233 @@ mod tests {
 
         // Missing directory: safe no-op.
         evict_thumbs_cache_if_needed(&dir.path().join("does-not-exist"), 10, 1);
+    }
+
+    #[test]
+    fn evict_thumbs_cache_deletes_stale_temp_files_and_counter_triggers() {
+        let dir = tempdir().unwrap();
+        let stale_time = SystemTime::now() - Duration::from_secs(7200);
+        let fresh_time = SystemTime::now();
+
+        let make = |name: &str, mtime: SystemTime| {
+            let p = dir.path().join(name);
+            let f = File::create(&p).unwrap();
+            f.set_len(16).unwrap();
+            f.set_modified(mtime).unwrap();
+            p
+        };
+
+        let stale_tmp = make("abc.tmp.99.1.png", stale_time);
+        let stale_cli = make("abc.cli_dec.tmp.99.2.png", stale_time);
+        let fresh_tmp = make("abc.tmp.99.3.png", fresh_time);
+        let keep = make("keep.png", stale_time);
+
+        evict_thumbs_cache_if_needed(dir.path(), 10_000, 100);
+        assert!(!stale_tmp.exists(), "stale .tmp. file should be removed");
+        assert!(
+            !stale_cli.exists(),
+            "stale .cli_dec. file should be removed"
+        );
+        assert!(fresh_tmp.exists(), "fresh .tmp. file should be kept");
+        assert!(keep.exists(), "regular cached thumbnail should be kept");
+
+        let counter = ThumbEvictionCounter::new();
+        assert!(!counter.record_and_should_evict_every(3));
+        assert!(!counter.record_and_should_evict_every(3));
+        assert!(counter.record_and_should_evict_every(3));
+        assert!(!counter.record_and_should_evict_every(3));
+    }
+
+    fn write_minimal_png_header(path: &Path, width: u32, height: u32) {
+        // Start from a genuine 1x1 PNG so signature, IDAT, and IEND are valid, then
+        // patch IHDR width/height + CRC32 to simulate a 20k×20k image bomb header.
+        image::RgbImage::new(1, 1).save(path).unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[12..16], b"IHDR");
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in &bytes[12..29] {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn oversized_png_downscales_and_rejects_above_decode_limit() {
+        let dir = tempdir().unwrap();
+
+        // 1. Small file size (< 4 MiB) but width > PREVIEW_IMAGE_DOWNSCALE_THRESHOLD (2048):
+        //    must trigger downscaling in inspector preview.
+        let wide_preview = dir.path().join("wide_preview.png");
+        image::RgbImage::new(2200, 16).save(&wide_preview).unwrap();
+        assert!(std::fs::metadata(&wide_preview).unwrap().len() < PREVIEW_IMAGE_MAX_BYTES);
+
+        match load_preview_in_workspace(
+            Some(dir.path()),
+            &wide_preview,
+            "wide_preview.png",
+            false,
+            None,
+        )
+        .data
+        {
+            PreviewData::Image { path, dimensions } => {
+                assert_ne!(path, wide_preview, "oversized preview must be downscaled");
+                assert!(path.is_file());
+                assert_eq!(dimensions, Some((2200, 16)));
+                let (cw, ch) = image::image_dimensions(&path).unwrap();
+                assert!(cw <= PREVIEW_IMAGE_MAX_DIM && ch <= PREVIEW_IMAGE_MAX_DIM);
+            }
+            other => panic!("expected downscaled Image preview, got {other:?}"),
+        }
+
+        // 2. Small file size but width > LIGHTBOX_IMAGE_MAX_DIM (4096):
+        //    must trigger downscaling in lightbox.
+        let wide_lb = dir.path().join("wide_lb.png");
+        image::RgbImage::new(4200, 16).save(&wide_lb).unwrap();
+        let (lb_path, lb_dims) =
+            load_lightbox_image_in_workspace(Some(dir.path()), &wide_lb, "wide_lb.png");
+        assert_ne!(
+            lb_path, wide_lb,
+            "oversized lightbox image must be downscaled"
+        );
+        assert!(lb_path.is_file());
+        assert_eq!(lb_dims, Some((4200, 16)));
+        let (lw, lh) = image::image_dimensions(&lb_path).unwrap();
+        assert!(lw <= LIGHTBOX_IMAGE_MAX_DIM && lh <= LIGHTBOX_IMAGE_MAX_DIM);
+
+        // 3. Header dimensions > MAX_DECODE_IMAGE_DIM (16_384):
+        //    must be rejected safely without full decode or raw path passthrough.
+        let bomb = dir.path().join("bomb.png");
+        write_minimal_png_header(&bomb, 20_000, 20_000);
+        assert_eq!(probe_image_dimensions(&bomb), Some((20_000, 20_000)));
+        assert!(ensure_thumbnail(dir.path(), &bomb, "bomb_key").is_none());
+        match load_preview_in_workspace(Some(dir.path()), &bomb, "bomb.png", false, None).data {
+            PreviewData::MetaOnly => {}
+            other => panic!("expected MetaOnly for >16384px image, got {other:?}"),
+        }
+        let (bomb_lb_path, bomb_lb_dims) =
+            load_lightbox_image_in_workspace(Some(dir.path()), &bomb, "bomb.png");
+        assert!(bomb_lb_path.as_os_str().is_empty());
+        assert_eq!(bomb_lb_dims, Some((20_000, 20_000)));
+    }
+
+    #[test]
+    fn run_command_with_timeout_caps_output_at_1mib_and_kills_tree() {
+        // 1. Verify stdout is strictly capped at 1 MiB.
+        #[cfg(windows)]
+        let mut noisy = hidden_command("powershell");
+        #[cfg(windows)]
+        noisy.args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::Out.Write(('A' * 1300000))",
+        ]);
+        #[cfg(not(windows))]
+        let mut noisy = hidden_command("sh");
+        #[cfg(not(windows))]
+        noisy.args(["-c", "head -c 1300000 /dev/zero | tr '\\0' 'A'"]);
+
+        let out = run_command_with_timeout(&mut noisy, Duration::from_secs(10)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), MAX_SUBPROCESS_OUTPUT_BYTES as usize);
+
+        // 2. Verify timeout terminates grandchild processes holding inherited stdout pipes.
+        #[cfg(windows)]
+        let mut tree = hidden_command("cmd");
+        #[cfg(windows)]
+        tree.args([
+            "/C",
+            "powershell -NoProfile -Command \"Start-Sleep -Seconds 30\"",
+        ]);
+        #[cfg(not(windows))]
+        let mut tree = hidden_command("sh");
+        #[cfg(not(windows))]
+        tree.args(["-c", "sleep 30 & wait"]);
+
+        let started = Instant::now();
+        let res = run_command_with_timeout(&mut tree, Duration::from_millis(250));
+        assert!(res.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "process tree termination took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn concurrent_ensure_thumbnail_has_no_temp_file_collision() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("shared.png");
+        image::RgbImage::new(64, 64).save(&src).unwrap();
+
+        let workers = 8;
+        let barrier = Arc::new(Barrier::new(workers));
+        let root = Arc::new(dir.path().to_path_buf());
+        let src = Arc::new(src);
+
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let b = Arc::clone(&barrier);
+                let r = Arc::clone(&root);
+                let s = Arc::clone(&src);
+                std::thread::spawn(move || {
+                    b.wait();
+                    ensure_thumbnail(&r, &s, "shared_concurrent_key")
+                })
+            })
+            .collect();
+
+        for h in handles {
+            let p = h.join().unwrap().expect("thumbnail generation failed");
+            assert!(p.is_file());
+        }
+
+        let leftover_temps: Vec<_> = std::fs::read_dir(thumbs_dir(dir.path()))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "leftover temp files found: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn stage_safe_magick_input_sanitizes_special_filenames() {
+        let dir = tempdir().unwrap();
+        let stage_dir = tempdir().unwrap();
+        let weird = dir.path().join("@list [0] a,b 'c'.png");
+        std::fs::write(&weird, b"fake-png-bytes").unwrap();
+
+        let staged_path = {
+            let (guard, safe_name) = stage_safe_magick_input(&weird, stage_dir.path()).unwrap();
+            assert!(safe_name.starts_with("magick_in.tmp."));
+            assert!(safe_name.ends_with(".png"));
+            assert!(
+                safe_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'),
+                "unsafe staged name: {safe_name}"
+            );
+            assert_eq!(std::fs::read(guard.path()).unwrap(), b"fake-png-bytes");
+            guard.path().to_path_buf()
+        };
+        assert!(
+            !staged_path.exists(),
+            "TempFileGuard must clean up staged file"
+        );
     }
 }
