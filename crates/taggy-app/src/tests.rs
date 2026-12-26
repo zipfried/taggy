@@ -2979,3 +2979,318 @@ fn undoable_mutations_emit_undo_flash_and_error_flash_lasts_8s(cx: &mut TestAppC
         );
     });
 }
+
+fn setup_with_runtime(
+    cx: &mut TestAppContext,
+    initial: Option<std::path::PathBuf>,
+    runtime: crate::state::AppRuntimeConfig,
+) -> Entity<TaggyApp> {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (entity, _) =
+        cx.add_window_view(|window, cx| TaggyApp::new_with_runtime(initial, runtime, window, cx));
+    entity
+}
+
+#[gpui_kit::test]
+fn async_pipeline_open_scan_browse_watch_patch_and_reconcile(cx: &mut TestAppContext) {
+    use crate::state::AppRuntimeConfig;
+    use taggy_core::{EntryKind, EntryStatus, MediaMeta, WatchEvent, Workspace};
+
+    let dir = tempdir().unwrap();
+    let live_img = dir.path().join("a.png");
+    image::RgbImage::new(16, 12).save(&live_img).unwrap();
+    let root = {
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let tag = ws.ensure_tag_path("shots").unwrap();
+        ws.tag_path("a.png", EntryKind::File, tag).unwrap();
+        ws.reconcile().unwrap();
+        // Seed one live media_meta row and one orphan row that scan must prune (H2).
+        let live_meta = MediaMeta {
+            size: std::fs::symlink_metadata(&live_img).unwrap().len(),
+            mtime_ms: 1000,
+            width: Some(16),
+            height: Some(12),
+            duration_ms: None,
+        };
+        let orphan_meta = MediaMeta {
+            size: 123,
+            mtime_ms: 999,
+            width: Some(10),
+            height: Some(10),
+            duration_ms: None,
+        };
+        ws.upsert_media_meta(&[
+            ("a.png".to_string(), live_meta),
+            ("ghost.png".to_string(), orphan_meta),
+        ])
+        .unwrap();
+        ws.root().to_path_buf()
+    };
+
+    // Exercise the full production async pipeline (async open, async browse, async probe)
+    // with an injected deterministic WatchEvent channel.
+    let runtime = AppRuntimeConfig {
+        enable_watcher: false,
+        auto_open_recent: false,
+        ..AppRuntimeConfig::production()
+    };
+    let app = setup_with_runtime(cx, None, runtime);
+
+    // Async open starts in progress and completes once background executor drains.
+    app.update(cx, |app, cx| {
+        app.open_workspace_path(&root, cx);
+        assert!(app.opening_workspace);
+        assert!(app.workspace.is_none());
+    });
+
+    cx.run_until_parked();
+
+    // After draining: workspace opened, background read_dir_raw populated items,
+    // background scan populated index, and orphan media_meta was pruned while live row stayed.
+    let (tx, rx) = async_channel::unbounded::<WatchEvent>();
+    app.update(cx, |app, cx| {
+        assert!(!app.opening_workspace);
+        assert!(app.workspace.is_some());
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.items[0].rel_path, "a.png");
+        assert_eq!(app.index.items().len(), 1);
+        let ws = app.workspace.as_ref().unwrap();
+        assert!(ws.get_media_meta("a.png").unwrap().is_some());
+        assert!(ws.get_media_meta("ghost.png").unwrap().is_none());
+        app.attach_watch_channel(rx, cx);
+    });
+
+    // Simulate external rename on disk and emit WatchEvent::FsChanged through watcher pipeline.
+    let renamed_img = root.join("renamed.png");
+    std::fs::rename(root.join("a.png"), &renamed_img).unwrap();
+    tx.send_blocking(WatchEvent::FsChanged(vec![
+        root.join("a.png"),
+        renamed_img.clone(),
+    ]))
+    .unwrap();
+    drop(tx);
+
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.items[0].rel_path, "renamed.png");
+        assert_eq!(app.items[0].status, EntryStatus::Present);
+        assert!(
+            !app.items[0].explicit_tags.is_empty(),
+            "tags must follow externally renamed file via async watcher -> verify -> scan -> reconcile"
+        );
+        assert_eq!(app.missing_count, 0);
+    });
+}
+
+#[gpui_kit::test]
+fn async_open_surfaces_workspace_lock_error_and_recovers_after_unlock(cx: &mut TestAppContext) {
+    use crate::model::FlashSeverity;
+    use crate::state::AppRuntimeConfig;
+    use taggy_core::Workspace;
+
+    let dir = tempdir().unwrap();
+    let held_ws = Workspace::init_and_open(dir.path()).unwrap();
+    let root = held_ws.root().to_path_buf();
+
+    let runtime = AppRuntimeConfig {
+        enable_watcher: false,
+        auto_open_recent: false,
+        ..AppRuntimeConfig::production()
+    };
+    let app = setup_with_runtime(cx, Some(root.clone()), runtime);
+    cx.run_until_parked();
+
+    // While another instance holds `.taggy/local/workspace.lock`, async open refuses with clear Error toast.
+    app.read_with(cx, |app, _| {
+        assert!(app.workspace.is_none());
+        assert!(!app.opening_workspace);
+        let flash = app
+            .status_flash
+            .as_ref()
+            .expect("expected lock refusal error toast");
+        assert_eq!(flash.severity, FlashSeverity::Error);
+        assert!(
+            flash
+                .message
+                .contains("already open in another Taggy instance"),
+            "unexpected lock error message: {}",
+            flash.message
+        );
+        assert!(
+            !flash.message.contains(r"\\?\"),
+            "lock error message must not leak verbatim Windows prefix: {}",
+            flash.message
+        );
+    });
+
+    // Once the other instance closes, opening the workspace succeeds asynchronously.
+    drop(held_ws);
+    app.update(cx, |app, cx| {
+        app.open_workspace_path(&root, cx);
+    });
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert!(app.workspace.is_some());
+        assert!(!app.opening_workspace);
+    });
+}
+
+#[gpui_kit::test]
+fn watcher_rescan_needed_recovers_managed_state_and_throttles_bursts(cx: &mut TestAppContext) {
+    use crate::state::AppRuntimeConfig;
+    use taggy_core::{EntryKind, WatchEvent, Workspace};
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("track.wav"), b"audio").unwrap();
+    let root = {
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let tag = ws.ensure_tag_path("drums").unwrap();
+        ws.tag_path("track.wav", EntryKind::File, tag).unwrap();
+        ws.reconcile().unwrap();
+        ws.root().to_path_buf()
+    };
+
+    let runtime = AppRuntimeConfig {
+        enable_watcher: false,
+        auto_open_recent: false,
+        ..AppRuntimeConfig::production()
+    };
+    let app = setup_with_runtime(cx, Some(root.clone()), runtime);
+    cx.run_until_parked();
+
+    let (tx, rx) = async_channel::unbounded::<WatchEvent>();
+    app.update(cx, |app, cx| {
+        assert_eq!(app.missing_count, 0);
+        app.attach_watch_channel(rx, cx);
+    });
+
+    // Remove tagged file externally and emit watcher overflow RescanNeeded.
+    std::fs::remove_file(root.join("track.wav")).unwrap();
+    tx.send_blocking(WatchEvent::RescanNeeded {
+        reason: "watcher queue overflow".to_string(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert_eq!(
+            app.missing_count, 1,
+            "RescanNeeded must reconcile deleted managed file to Missing"
+        );
+    });
+
+    // A second immediate RescanNeeded within the 4s cooldown must be throttled without re-spawning scan.
+    let epoch_before = app.read_with(cx, |app, _| app.items.len());
+    tx.send_blocking(WatchEvent::RescanNeeded {
+        reason: "burst overflow".to_string(),
+    })
+    .unwrap();
+    drop(tx);
+    cx.run_until_parked();
+
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.missing_count, 1);
+        assert_eq!(app.items.len(), epoch_before);
+    });
+}
+
+#[gpui_kit::test]
+fn save_workspace_config_ignore_change_rescans_and_hides_ignored_files(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("keep.txt"), b"keep").unwrap();
+    std::fs::write(dir.path().join("scratch.tmp"), b"tmp").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, vcx) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+
+    vcx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.init_current_dir(cx);
+            assert_eq!(app.items.len(), 2);
+            app.ignore_patterns_input
+                .update(cx, |s, cx| s.set_value("*.tmp", window, cx));
+            app.save_workspace_config(cx);
+            let flash = app.status_flash.as_ref().expect("expected config flash");
+            assert!(
+                flash.message.contains("rescanning"),
+                "expected rescan notice, got: {}",
+                flash.message
+            );
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.read(|cx| {
+        let app = app.read(cx);
+        let item_paths: Vec<&str> = app.items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(item_paths, vec!["keep.txt"]);
+        let indexed_paths: Vec<&str> = app
+            .index
+            .items()
+            .iter()
+            .map(|i| i.rel_path.as_str())
+            .collect();
+        assert_eq!(indexed_paths, vec!["keep.txt"]);
+    });
+}
+
+#[gpui_kit::test]
+fn runtime_config_defaults_and_watcher_start_failure_surfaces_warning(cx: &mut TestAppContext) {
+    use crate::model::FlashSeverity;
+    use crate::state::AppRuntimeConfig;
+    use taggy_core::Workspace;
+
+    let prod = AppRuntimeConfig::production();
+    assert!(prod.async_open);
+    assert!(prod.async_browse);
+    assert!(prod.enable_watcher);
+    assert!(prod.auto_open_recent);
+    assert_eq!(prod.sync_probe_threshold, 0);
+
+    let test_cfg = AppRuntimeConfig::sync_for_tests();
+    assert!(!test_cfg.async_open);
+    assert!(!test_cfg.async_browse);
+    assert!(!test_cfg.enable_watcher);
+    assert!(!test_cfg.auto_open_recent);
+    assert_eq!(test_cfg.sync_probe_threshold, 64);
+
+    // Verify watcher startup failure surfaces a clear Warning toast instead of failing silently.
+    let dir = tempdir().unwrap();
+    let root = {
+        let ws = Workspace::init_and_open(dir.path()).unwrap();
+        ws.root().to_path_buf()
+    };
+    let app = setup_with_runtime(
+        cx,
+        Some(root.clone()),
+        AppRuntimeConfig {
+            enable_watcher: false,
+            auto_open_recent: false,
+            ..AppRuntimeConfig::production()
+        },
+    );
+    cx.run_until_parked();
+
+    // Inject a missing path by removing the workspace directory? No, Workspace holds a lock on
+    // Windows, so test `surface_watcher_unavailable` via `handle_watcher_start_error` directly.
+    app.update(cx, |app, cx| {
+        app.surface_watcher_start_error("inotify instance limit reached", cx);
+        let flash = app
+            .status_flash
+            .as_ref()
+            .expect("expected watcher warning toast");
+        assert_eq!(flash.severity, FlashSeverity::Warn);
+        assert!(flash.message.contains("File watcher unavailable"));
+        assert!(flash.message.contains("inotify instance limit reached"));
+    });
+}

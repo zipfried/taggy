@@ -17,7 +17,7 @@ use taggy_core::{
     ScannedItem, SortOrder, TagCounts, TagId, TagRecord, TaggyError, Term, VerifyReport,
     WatchEvent, Workspace, WorkspaceWatcher, compute_entry_fingerprints, compute_quick_hash,
     list_child_dirs_with_children, path::join_rel_path, plan_reconcile_missing,
-    plan_verify_managed, scan_workspace_parallel, workspace_fs::is_workspace_root,
+    plan_verify_managed, read_dir_raw, scan_workspace_parallel, workspace_fs::is_workspace_root,
     workspace_fs::thumbs_dir,
 };
 
@@ -96,6 +96,41 @@ pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 pub const WATCHER_RESCAN_COOLDOWN: Duration = Duration::from_secs(4);
 pub const FLASH_INFO_DURATION: Duration = Duration::from_millis(3500);
 pub const FLASH_ERROR_DURATION: Duration = Duration::from_millis(8000);
+
+/// Injectable runtime pipeline configuration so production builds and async integration tests
+/// run the exact same open -> scan -> browse -> watcher -> patch -> reconcile pipeline while
+/// synchronous unit tests can opt into deterministic inline execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppRuntimeConfig {
+    pub async_open: bool,
+    pub async_browse: bool,
+    pub enable_watcher: bool,
+    pub auto_open_recent: bool,
+    pub sync_probe_threshold: usize,
+}
+
+impl AppRuntimeConfig {
+    pub const fn production() -> Self {
+        Self {
+            async_open: true,
+            async_browse: true,
+            enable_watcher: true,
+            auto_open_recent: true,
+            sync_probe_threshold: 0,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn sync_for_tests() -> Self {
+        Self {
+            async_open: false,
+            async_browse: false,
+            enable_watcher: false,
+            auto_open_recent: false,
+            sync_probe_threshold: 64,
+        }
+    }
+}
 
 pub(crate) fn format_workspace_error(err: &TaggyError) -> String {
     match err {
@@ -353,6 +388,7 @@ impl PreviewState {
 }
 
 pub struct TaggyApp {
+    pub runtime: AppRuntimeConfig,
     pub workspace: Option<Workspace>,
     pub uninitialized_dir: Option<PathBuf>,
     pub opening_workspace: bool,
@@ -462,6 +498,19 @@ pub struct TaggyApp {
 
 impl TaggyApp {
     pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(test)]
+        let runtime = AppRuntimeConfig::sync_for_tests();
+        #[cfg(not(test))]
+        let runtime = AppRuntimeConfig::production();
+        Self::new_with_runtime(initial_path, runtime, window, cx)
+    }
+
+    pub fn new_with_runtime(
+        initial_path: Option<PathBuf>,
+        runtime: AppRuntimeConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search files, #tag…"));
         let modal_input = cx.new(|cx| InputState::new(window, cx));
@@ -618,6 +667,7 @@ impl TaggyApp {
         };
 
         let mut app = Self {
+            runtime,
             workspace: None,
             uninitialized_dir: None,
             opening_workspace: false,
@@ -733,17 +783,15 @@ impl TaggyApp {
 
         if let Some(path) = initial_path {
             app.open_workspace_path(&path, cx);
-        } else {
-            #[cfg(not(test))]
-            if let Some(auto_path) = app
+        } else if app.runtime.auto_open_recent
+            && let Some(auto_path) = app
                 .recent
                 .recent
                 .iter()
                 .find(|p| p.is_dir() && is_workspace_root(p))
                 .cloned()
-            {
-                app.open_workspace_path(&auto_path, cx);
-            }
+        {
+            app.open_workspace_path(&auto_path, cx);
         }
         app.focus_handle.focus(window, cx);
 
@@ -1444,8 +1492,7 @@ impl TaggyApp {
             return;
         }
 
-        #[cfg(test)]
-        {
+        if !self.runtime.async_open {
             self.workspace = None;
             match Workspace::open(path) {
                 Ok(mut ws) => {
@@ -1474,10 +1521,7 @@ impl TaggyApp {
                 }
             }
             cx.notify();
-        }
-
-        #[cfg(not(test))]
-        {
+        } else {
             let target = path.to_path_buf();
             let epoch = self.open_epoch;
             self.workspace = None;
@@ -1736,9 +1780,17 @@ impl TaggyApp {
         .detach();
     }
 
+    pub(crate) fn surface_watcher_start_error(&mut self, err: &str, cx: &mut Context<Self>) {
+        crate::logging::warn(format!("workspace watcher failed to start: {err}"));
+        self.set_flash(
+            FlashSeverity::Warn,
+            format!("File watcher unavailable: {err}"),
+            cx,
+        );
+    }
+
     fn start_watcher(&mut self, cx: &mut Context<Self>) {
-        // Real OS notify + std::thread wakeups violate GPUI TestScheduler determinism.
-        if cfg!(test) {
+        if !self.runtime.enable_watcher {
             return;
         }
         let Some(ws) = &self.workspace else {
@@ -1755,12 +1807,7 @@ impl TaggyApp {
         ) {
             Ok(pair) => pair,
             Err(err) => {
-                crate::logging::warn(format!("workspace watcher failed to start: {err}"));
-                self.set_flash(
-                    FlashSeverity::Warn,
-                    format!("File watcher unavailable: {err}"),
-                    cx,
-                );
+                self.surface_watcher_start_error(&err.to_string(), cx);
                 return;
             }
         };
@@ -1777,7 +1824,6 @@ impl TaggyApp {
                 cx,
             );
         }
-        let epoch = self.watcher_epoch;
 
         let (atx, arx) = async_channel::unbounded::<WatchEvent>();
         std::thread::spawn(move || {
@@ -1788,6 +1834,15 @@ impl TaggyApp {
             }
         });
 
+        self.attach_watch_channel(arx, cx);
+    }
+
+    pub(crate) fn attach_watch_channel(
+        &mut self,
+        arx: async_channel::Receiver<WatchEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.watcher_epoch;
         cx.spawn(async move |this, cx| {
             while let Ok(first) = arx.recv().await {
                 let mut fs_paths = Vec::new();
@@ -2265,9 +2320,7 @@ impl TaggyApp {
         if self.filter_chips.is_empty() && self.special_terms.is_empty() && search_text.is_empty() {
             self.browse_epoch = self.browse_epoch.wrapping_add(1);
             let browse_epoch = self.browse_epoch;
-            #[cfg(test)]
-            {
-                let _ = browse_epoch;
+            if !self.runtime.async_browse {
                 match ws.read_dir_merged(self.active_dir.as_deref(), self.sort_order) {
                     Ok(items) => {
                         self.items = items;
@@ -2284,52 +2337,47 @@ impl TaggyApp {
                 self.sync_preview_with_focus(cx);
                 return;
             }
-            #[cfg(not(test))]
-            {
-                let root = ws.root().to_path_buf();
-                let cfg = ws.config().clone();
-                let active_dir = self.active_dir.clone();
-                let sort_order = self.sort_order;
-                self.query_truncated = false;
-                self.last_query_warning = None;
-                cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            taggy_core::read_dir_raw(&root, &cfg, active_dir.as_deref())
-                        })
-                        .await;
-                    let _ = this.update(cx, |app, cx| {
-                        if app.browse_epoch != browse_epoch || !app.is_browse_mode(cx) {
-                            return;
-                        }
-                        match res {
-                            Ok((norm_dir, raw)) => {
-                                if let Some(ws) = &app.workspace {
-                                    app.items =
-                                        ws.merge_dir_entries(norm_dir.as_deref(), raw, sort_order);
-                                    app.query_truncated = false;
-                                    app.query_total_matched = app.items.len();
-                                    app.clamp_selection();
-                                    app.sync_preview_with_focus(cx);
-                                    cx.notify();
-                                }
-                            }
-                            Err(err) => {
-                                crate::logging::warn(format!("read_dir_raw failed: {err}"));
-                                app.set_flash(
-                                    FlashSeverity::Warn,
-                                    format!("Failed to read folder: {err}"),
-                                    cx,
-                                );
+            let root = ws.root().to_path_buf();
+            let cfg = ws.config().clone();
+            let active_dir = self.active_dir.clone();
+            let sort_order = self.sort_order;
+            self.query_truncated = false;
+            self.last_query_warning = None;
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { read_dir_raw(&root, &cfg, active_dir.as_deref()) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.browse_epoch != browse_epoch || !app.is_browse_mode(cx) {
+                        return;
+                    }
+                    match res {
+                        Ok((norm_dir, raw)) => {
+                            if let Some(ws) = &app.workspace {
+                                app.items =
+                                    ws.merge_dir_entries(norm_dir.as_deref(), raw, sort_order);
+                                app.query_truncated = false;
+                                app.query_total_matched = app.items.len();
+                                app.clamp_selection();
+                                app.sync_preview_with_focus(cx);
                                 cx.notify();
                             }
                         }
-                    });
-                })
-                .detach();
-                return;
-            }
+                        Err(err) => {
+                            crate::logging::warn(format!("read_dir_raw failed: {err}"));
+                            app.set_flash(
+                                FlashSeverity::Warn,
+                                format!("Failed to read folder: {err}"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
         }
         self.browse_epoch = self.browse_epoch.wrapping_add(1);
 
@@ -2370,14 +2418,11 @@ impl TaggyApp {
             MAX_PROBE_BATCH,
         );
         if !to_probe.is_empty() {
-            #[cfg(test)]
-            if to_probe.len() <= 64 {
+            if to_probe.len() <= self.runtime.sync_probe_threshold {
                 self.probe_media_sync(to_probe, need_dims);
             } else {
                 self.spawn_media_probe(to_probe, need_dims, cx);
             }
-            #[cfg(not(test))]
-            self.spawn_media_probe(to_probe, need_dims, cx);
         }
 
         let mut all_warnings = warnings;
@@ -2423,7 +2468,6 @@ impl TaggyApp {
         }
     }
 
-    #[cfg(test)]
     fn probe_media_sync(&mut self, rels: Vec<String>, need_dims: bool) {
         let Some(ws) = &mut self.workspace else {
             return;
