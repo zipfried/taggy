@@ -1,3 +1,4 @@
+#[cfg(any(windows, test))]
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
@@ -28,12 +29,14 @@ fn strip_verbatim_path(p: &Path) -> PathBuf {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum WinRootPrefix<'a> {
     Drive(u8),
     Unc { host: &'a str, share: &'a str },
 }
 
+#[cfg(any(windows, test))]
 fn parse_windows_path_parts(raw: &str) -> Option<(WinRootPrefix<'_>, Vec<&str>)> {
     let bytes = raw.as_bytes();
     let (prefix, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
