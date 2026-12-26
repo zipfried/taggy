@@ -684,38 +684,16 @@ impl Workspace {
         }
 
         let closure = self.tag_closure_ancestors();
-        let source_iter: Vec<(String, EntryKind, Option<u64>, Option<i64>)> =
-            if !disk_items.is_empty() {
-                disk_items
-                    .iter()
-                    .filter(|s| matches_dir_scope(&s.rel_path, scope))
-                    .map(|s| {
-                        let (sz, mt) = meta_cache
-                            .get(&s.rel_path)
-                            .map(|&(sz, mt)| (Some(sz), Some(mt)))
-                            .unwrap_or((None, None));
-                        (s.rel_path.clone(), s.kind, sz, mt)
-                    })
-                    .collect()
-            } else {
-                self.read_dir_merged(scope.map(|s| s.rel_path.as_str()), SortOrder::NameAsc)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|bi| bi.status == EntryStatus::Present)
-                    .map(|bi| (bi.rel_path, bi.kind, bi.size, bi.mtime_ms))
-                    .collect()
-            };
-
-        for (rel, kind, sz, mt) in source_iter {
-            let rel_lower = rel.to_lowercase();
+        let mut consider = |rel: &str, kind: EntryKind, sz: Option<u64>, mt: Option<i64>| -> bool {
             let explicit = self
                 .state
                 .present_path_to_entry
-                .get(&rel)
+                .get(rel)
                 .map(|&eid| self.state.active_entry_tags(eid))
                 .unwrap_or(&[]);
-            if !cheap_groups.is_empty()
-                && !eval_groups_in_mem(
+            if !cheap_groups.is_empty() {
+                let rel_lower = rel.to_lowercase();
+                if !eval_groups_in_mem(
                     &cheap_groups,
                     kind,
                     EntryStatus::Present,
@@ -725,18 +703,46 @@ impl Workspace {
                     None,
                     None,
                     None,
-                )
-            {
-                continue;
+                ) {
+                    return false;
+                }
             }
             let missing_meta = sz.is_none() || mt.is_none();
             let missing_dims = need_dims
                 && kind == EntryKind::File
-                && is_image(&rel)
-                && !has_valid_dims_entry(media_dims, &rel, sz, mt);
+                && is_image(rel)
+                && !has_valid_dims_entry(media_dims, rel, sz, mt);
             if missing_meta || missing_dims {
-                to_probe.push(rel);
+                to_probe.push(rel.to_string());
                 if to_probe.len() >= max_batch {
+                    return true;
+                }
+            }
+            false
+        };
+
+        if !disk_items.is_empty() {
+            for s in disk_items {
+                if !matches_dir_scope(&s.rel_path, scope) {
+                    continue;
+                }
+                let (sz, mt) = meta_cache
+                    .get(&s.rel_path)
+                    .map(|&(sz, mt)| (Some(sz), Some(mt)))
+                    .unwrap_or((None, None));
+                if consider(&s.rel_path, s.kind, sz, mt) {
+                    break;
+                }
+            }
+        } else {
+            for bi in self
+                .read_dir_merged(scope.map(|s| s.rel_path.as_str()), SortOrder::NameAsc)
+                .unwrap_or_default()
+            {
+                if bi.status != EntryStatus::Present {
+                    continue;
+                }
+                if consider(&bi.rel_path, bi.kind, bi.size, bi.mtime_ms) {
                     break;
                 }
             }
@@ -1766,5 +1772,51 @@ mod tests {
             let (s2, e2) = parse_date_bounds_in_tz("2025-11-02", 0, &ny_tz).unwrap();
             assert_eq!(e2 - s2 + 1, 25 * MS_PER_HOUR);
         }
+    }
+
+    #[test]
+    fn collect_unprobed_candidates_streams_lazily_and_stops_at_max_batch() {
+        let dir = tempdir().unwrap();
+        let ws = Workspace::init_and_open(dir.path()).unwrap();
+        let disk_items: Vec<ScannedItem> = (0..500)
+            .map(|i| ScannedItem {
+                rel_path: if i % 2 == 0 {
+                    format!("img/photo_{i:04}.png")
+                } else {
+                    format!("other/doc_{i:04}.txt")
+                },
+                kind: EntryKind::File,
+                ino: None,
+            })
+            .collect();
+
+        let mut meta_cache = HashMap::new();
+        meta_cache.insert("img/photo_0000.png".to_string(), (100, 1000));
+        let mut dims_cache = MediaDimsCache::new();
+        dims_cache.insert(
+            "img/photo_0000.png".to_string(),
+            (100, 1000, Some((1920, 1080))),
+        );
+
+        // `res:4k` needs image dims + meta; `photo_0000.png` is already cached, so batch starts at `0002`.
+        let spec = ws.parse_query("ext:png res:4k").unwrap();
+        let batch = ws.collect_unprobed_candidates(
+            &spec,
+            &disk_items,
+            &meta_cache,
+            &dims_cache,
+            |p| p.ends_with(".png"),
+            5,
+        );
+        assert_eq!(
+            batch,
+            vec![
+                "img/photo_0002.png",
+                "img/photo_0004.png",
+                "img/photo_0006.png",
+                "img/photo_0008.png",
+                "img/photo_0010.png",
+            ]
+        );
     }
 }

@@ -49,9 +49,10 @@ pub struct ComputedFingerprint {
     pub quick_hash: Option<String>,
     pub content_hash: Option<String>,
     pub dir_sig: Option<String>,
+    pub os_id: Option<OsFileId>,
 }
 
-/// Pure background-safe I/O computation of file hashes and directory signatures.
+/// Pure background-safe I/O computation of file hashes, directory signatures, and OS file IDs.
 pub fn compute_entry_fingerprints(
     root: &Path,
     config: &WorkspaceConfig,
@@ -65,6 +66,7 @@ pub fn compute_entry_fingerprints(
             if meta.file_type().is_symlink() {
                 return None;
             }
+            let os_id = os_id_from_meta(&abs, &meta);
             match kind {
                 EntryKind::File => {
                     if !meta.is_file() {
@@ -81,6 +83,7 @@ pub fn compute_entry_fingerprints(
                         quick_hash,
                         content_hash,
                         dir_sig: None,
+                        os_id,
                     })
                 }
                 EntryKind::Dir => {
@@ -95,6 +98,7 @@ pub fn compute_entry_fingerprints(
                         quick_hash: None,
                         content_hash: None,
                         dir_sig,
+                        os_id,
                     })
                 }
             }
@@ -600,13 +604,15 @@ impl Workspace {
         Ok(report)
     }
 
-    /// Persist background-computed fingerprints to SQLite and `DomainState`.
+    /// Persist background-computed fingerprints (and OS file IDs) to SQLite and `DomainState`.
     /// Does not push to or clear the Undo/Redo stack.
     pub fn apply_computed_fingerprints(&mut self, fps: &[ComputedFingerprint]) -> Result<usize> {
         self.sync_if_externally_modified()?;
         if fps.is_empty() {
             return Ok(0);
         }
+        let existing_fids = load_local_file_ids(&self.conn)?;
+        let now_ms = current_wall_ms();
         let mut patch = DomainPatch::default();
         let mut updated_count = 0;
         for fp in fps {
@@ -616,20 +622,28 @@ impl Workspace {
             let qh_changed = fp.quick_hash.is_some() && fp.quick_hash != e.quick_hash;
             let ch_changed = fp.content_hash.is_some() && fp.content_hash != e.content_hash;
             let ds_changed = fp.dir_sig.is_some() && fp.dir_sig != e.dir_sig;
-            if !qh_changed && !ch_changed && !ds_changed {
+            let fid_changed = fp.os_id.is_some() && existing_fids.get(&e.id) != fp.os_id.as_ref();
+            if !qh_changed && !ch_changed && !ds_changed && !fid_changed {
                 continue;
             }
-            let mut next = e.clone();
-            if fp.quick_hash.is_some() {
-                next.quick_hash = fp.quick_hash.clone();
+            if qh_changed || ch_changed || ds_changed {
+                let mut next = e.clone();
+                if fp.quick_hash.is_some() {
+                    next.quick_hash = fp.quick_hash.clone();
+                }
+                if fp.content_hash.is_some() {
+                    next.content_hash = fp.content_hash.clone();
+                }
+                if fp.dir_sig.is_some() {
+                    next.dir_sig = fp.dir_sig.clone();
+                }
+                patch.record_entry(&self.state, e.id, Some(next));
             }
-            if fp.content_hash.is_some() {
-                next.content_hash = fp.content_hash.clone();
+            if let Some(ref fid) = fp.os_id
+                && fid_changed
+            {
+                patch.record_file_id(e.id, None, Some((fid.clone(), now_ms)));
             }
-            if fp.dir_sig.is_some() {
-                next.dir_sig = fp.dir_sig.clone();
-            }
-            patch.record_entry(&self.state, e.id, Some(next));
             updated_count += 1;
         }
         self.commit_system_patch(patch)?;
@@ -1627,6 +1641,7 @@ mod tests {
         let t_stem = ws.ensure_tag_path("stem").unwrap();
         let ef = ws.tag_path("kick.wav", EntryKind::File, t_kick).unwrap();
         let ed = ws.tag_path("vocals", EntryKind::Dir, t_stem).unwrap();
+        ws.reconcile().unwrap();
 
         std::fs::create_dir_all(dir.path().join("sub")).unwrap();
         std::fs::rename(&f, dir.path().join("sub/kick_new.wav")).unwrap();
@@ -1654,6 +1669,7 @@ mod tests {
         let t_pack = ws.ensure_tag_path("pack").unwrap();
         let ef = ws.tag_path("pad.wav", EntryKind::File, t_synth).unwrap();
         let ed = ws.tag_path("stems", EntryKind::Dir, t_pack).unwrap();
+        ws.reconcile().unwrap();
 
         let f_new = dir.path().join("pad_moved.wav");
         std::fs::copy(&f, &f_new).unwrap();
@@ -1687,6 +1703,7 @@ mod tests {
             quick_hash: Some("qhash-updated".into()),
             content_hash: Some("chash-updated".into()),
             dir_sig: None,
+            os_id: None,
         };
         let n = ws.apply_computed_fingerprints(&[fp]).unwrap();
         assert_eq!(n, 1);
@@ -1842,6 +1859,7 @@ mod tests {
         let mut ws = Workspace::open(dir.path()).unwrap();
         let tag = ws.ensure_tag_path("music").unwrap();
         let ed = ws.tag_path("album", EntryKind::Dir, tag).unwrap();
+        ws.reconcile().unwrap();
 
         let d_new = dir.path().join("album_moved");
         std::fs::create_dir_all(&d_new).unwrap();
@@ -1866,6 +1884,7 @@ mod tests {
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
         let t = ws.ensure_tag_path("sfx").unwrap();
         let e = ws.tag_path("clip.wav", EntryKind::File, t).unwrap();
+        ws.reconcile().unwrap();
         let old_size = ws.state().entries.get(&e).unwrap().size;
         assert_eq!(old_size, Some(5));
 
@@ -1939,6 +1958,7 @@ mod tests {
             let e1 = ws.tag_path("1.png", EntryKind::File, t1).unwrap();
             let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
             let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+            ws.reconcile().unwrap();
 
             std::fs::remove_file(dir.path().join("2.png")).unwrap();
             std::fs::rename(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
@@ -1974,6 +1994,7 @@ mod tests {
             let _e1 = ws.tag_path("1.png", EntryKind::File, t1).unwrap();
             let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
             let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+            ws.reconcile().unwrap();
 
             std::fs::remove_file(dir.path().join("2.png")).unwrap();
             std::fs::copy(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
@@ -2039,6 +2060,7 @@ mod tests {
             let t = ws.ensure_tag_path("fav").unwrap();
             let e1 = ws.tag_path("1.png", EntryKind::File, t).unwrap();
             let e3 = ws.tag_path("3.png", EntryKind::File, t).unwrap();
+            ws.reconcile().unwrap();
 
             std::fs::remove_file(dir.path().join("2.png")).unwrap();
             std::fs::rename(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
@@ -2063,6 +2085,7 @@ mod tests {
             let t = ws.ensure_tag_path("fav").unwrap();
             let _e1 = ws.tag_path("1.png", EntryKind::File, t).unwrap();
             let e3 = ws.tag_path("3.png", EntryKind::File, t).unwrap();
+            ws.reconcile().unwrap();
 
             std::fs::remove_file(dir.path().join("2.png")).unwrap();
             std::fs::copy(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
@@ -2088,6 +2111,7 @@ mod tests {
         let t3 = ws.ensure_tag_path("three").unwrap();
         let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
         let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+        ws.reconcile().unwrap();
 
         ws.upsert_media_meta(&[
             (
@@ -2146,6 +2170,7 @@ mod tests {
         let mut ws = Workspace::init_and_open(dir.path()).unwrap();
         let t = ws.ensure_tag_path("orig").unwrap();
         let e = ws.tag_path("2.png", EntryKind::File, t).unwrap();
+        ws.reconcile().unwrap();
 
         std::fs::remove_file(dir.path().join("2.png")).unwrap();
         ws.reconcile().unwrap();
@@ -2181,6 +2206,7 @@ mod tests {
         let t3 = ws.ensure_tag_path("tag3").unwrap();
         let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
         let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+        ws.reconcile().unwrap();
 
         std::fs::remove_file(dir.path().join("2.png")).unwrap();
         std::fs::rename(dir.path().join("3.png"), dir.path().join("2.png")).unwrap();
@@ -2227,6 +2253,7 @@ mod tests {
             let t3 = ws.ensure_tag_path("tag3").unwrap();
             let e2 = ws.tag_path("2.png", EntryKind::File, t2).unwrap();
             let e3 = ws.tag_path("3.png", EntryKind::File, t3).unwrap();
+            ws.reconcile().unwrap();
 
             // Simulate Linux inode reuse: delete 2.png, copy 3.png -> target, delete 3.png,
             // and assign target's OS file ID to e2.
@@ -2265,6 +2292,7 @@ mod tests {
         let t2 = ws.ensure_tag_path("t2").unwrap();
         let ea = ws.tag_path("a.png", EntryKind::File, t1).unwrap();
         let eb = ws.tag_path("b.png", EntryKind::File, t2).unwrap();
+        ws.reconcile().unwrap();
 
         let meta_a = crate::db::MediaMeta {
             size: 15,
@@ -2407,6 +2435,7 @@ mod tests {
         let eid = ws
             .tag_path("dir_a/original.bin", EntryKind::File, tag)
             .unwrap();
+        ws.reconcile().unwrap();
         assert!(ws.state().entries[&eid].quick_hash.is_some());
         assert!(ws.state().entries[&eid].content_hash.is_none());
 

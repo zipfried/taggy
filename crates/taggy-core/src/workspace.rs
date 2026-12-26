@@ -17,9 +17,9 @@ use crate::domain::{
     TagState,
 };
 use crate::error::{Result, TaggyError};
-use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
 use crate::id::{EntryId, TagId};
 use crate::migrate::{has_legacy_local_db, has_legacy_oplogs, migrate_legacy_workspace};
+#[cfg(test)]
 use crate::os_id::OsFileId;
 use crate::path::{
     TAGGY_DIR, join_rel_path, normalize_rel_path, normalize_rel_str, rel_name, rel_parent,
@@ -1255,31 +1255,20 @@ impl Workspace {
         Ok(())
     }
 
-    fn probe_new_entry(
-        &self,
-        norm: &str,
-        kind: EntryKind,
-    ) -> Result<(EntryState, Option<OsFileId>)> {
+    /// Stat-only probe for newly tagged entries: reads `size` and `mtime_ms` via a single
+    /// `symlink_metadata` call and rejects symlinks, deferring file hashing and OS file-ID
+    /// probing to background fingerprinting so UI-thread tagging never blocks on disk I/O.
+    fn probe_new_entry(&self, norm: &str, kind: EntryKind) -> Result<EntryState> {
         let abs = join_rel_path(&self.root, norm);
-        if let Ok(meta) = std::fs::symlink_metadata(&abs)
-            && meta.file_type().is_symlink()
-        {
-            return Err(TaggyError::InvalidPath(format!(
-                "symlinks are not supported: {norm}"
-            )));
-        }
-
-        const SYNC_FULL_HASH_MAX_BYTES: u64 = 1024 * 1024;
         let mut size = None;
         let mut mtime_ms = None;
-        let mut quick_hash = None;
-        let mut content_hash = None;
-        let mut dir_sig = None;
-        let mut os_file_id = None;
 
-        if let Ok(meta) = std::fs::symlink_metadata(&abs)
-            && !meta.file_type().is_symlink()
-        {
+        if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+            if meta.file_type().is_symlink() {
+                return Err(TaggyError::InvalidPath(format!(
+                    "symlinks are not supported: {norm}"
+                )));
+            }
             if kind == EntryKind::File {
                 size = Some(meta.len());
             }
@@ -1288,40 +1277,20 @@ impl Workspace {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64);
-            os_file_id = OsFileId::from_path(&abs).ok();
-            match kind {
-                EntryKind::File => {
-                    let actual_size = meta.len();
-                    quick_hash = compute_quick_hash(&abs).ok();
-                    if actual_size <= self.config.eager_hash_max_bytes
-                        && actual_size <= SYNC_FULL_HASH_MAX_BYTES
-                    {
-                        content_hash = compute_full_hash(&abs).ok();
-                    }
-                }
-                EntryKind::Dir => {
-                    dir_sig = DirSignature::from_dir(&abs, &self.config)
-                        .ok()
-                        .and_then(|s| s.to_json().ok());
-                }
-            }
         }
 
         let entry_id = EntryId::new_v7();
-        Ok((
-            EntryState {
-                id: entry_id,
-                kind,
-                rel_path: norm.to_string(),
-                size,
-                mtime_ms,
-                quick_hash,
-                content_hash,
-                dir_sig,
-                status: EntryStatus::Present,
-            },
-            os_file_id,
-        ))
+        Ok(EntryState {
+            id: entry_id,
+            kind,
+            rel_path: norm.to_string(),
+            size,
+            mtime_ms,
+            quick_hash: None,
+            content_hash: None,
+            dir_sig: None,
+            status: EntryStatus::Present,
+        })
     }
 
     /// Tag a path on disk directly, creating an entry in SQLite only when tagged.
@@ -1346,16 +1315,13 @@ impl Workspace {
             return Ok(existing_id);
         }
 
-        let (entry, os_file_id) = self.probe_new_entry(&norm, kind)?;
+        let entry = self.probe_new_entry(&norm, kind)?;
         let entry_id = entry.id;
         let label = format!("Tag '{}' with '{}'", rel_name(&norm), tag.name);
 
         let mut patch = DomainPatch::default();
         patch.record_entry(&self.state, entry_id, Some(entry));
         patch.record_entry_tag(&self.state, entry_id, tag_id, true);
-        if let Some(fid) = os_file_id {
-            patch.record_file_id(entry_id, None, Some((fid, current_wall_ms())));
-        }
         self.commit_patch(patch, label)?;
         self.record_recent_tag(tag_id);
         Ok(entry_id)
@@ -1411,7 +1377,6 @@ impl Workspace {
             })
             .collect();
 
-        let now_ms = current_wall_ms();
         let mut patch = DomainPatch::default();
         let mut result_ids = Vec::with_capacity(items.len());
         let mut seen_new: HashMap<String, EntryId> = HashMap::new();
@@ -1445,7 +1410,7 @@ impl Workspace {
                 continue;
             }
 
-            let (entry, os_file_id) = self.probe_new_entry(&norm, kind)?;
+            let entry = self.probe_new_entry(&norm, kind)?;
             let entry_id = entry.id;
             seen_new.insert(seen_key, entry_id);
             affected_entries.insert(entry_id);
@@ -1453,9 +1418,6 @@ impl Workspace {
             patch.record_entry(&self.state, entry_id, Some(entry));
             for &tid in &minimal_tag_ids {
                 patch.record_entry_tag(&self.state, entry_id, tid, true);
-            }
-            if let Some(fid) = os_file_id {
-                patch.record_file_id(entry_id, None, Some((fid, now_ms)));
             }
             result_ids.push(entry_id);
         }
@@ -1938,63 +1900,58 @@ impl Workspace {
     }
 }
 
+/// Zero-allocation case-insensitive string comparator matching `a.to_lowercase().cmp(&b.to_lowercase())`.
+fn cmp_str_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 pub fn sort_browse_items(items: &mut [BrowseItem], sort: SortOrder) {
     match sort {
         SortOrder::NameAsc => items.sort_by(|a, b| {
-            (
-                a.kind == EntryKind::File,
-                a.rel_path.to_lowercase(),
-                a.status == EntryStatus::Missing,
-                a.entry_id,
-            )
-                .cmp(&(
-                    b.kind == EntryKind::File,
-                    b.rel_path.to_lowercase(),
-                    b.status == EntryStatus::Missing,
-                    b.entry_id,
-                ))
+            (a.kind == EntryKind::File)
+                .cmp(&(b.kind == EntryKind::File))
+                .then_with(|| cmp_str_case_insensitive(&a.rel_path, &b.rel_path))
+                .then_with(|| {
+                    (a.status == EntryStatus::Missing).cmp(&(b.status == EntryStatus::Missing))
+                })
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
         }),
         SortOrder::NameDesc => items.sort_by(|a, b| {
-            (
-                a.kind == EntryKind::File,
-                std::cmp::Reverse(a.rel_path.to_lowercase()),
-                a.status == EntryStatus::Missing,
-                a.entry_id,
-            )
-                .cmp(&(
-                    b.kind == EntryKind::File,
-                    std::cmp::Reverse(b.rel_path.to_lowercase()),
-                    b.status == EntryStatus::Missing,
-                    b.entry_id,
-                ))
+            (a.kind == EntryKind::File)
+                .cmp(&(b.kind == EntryKind::File))
+                .then_with(|| cmp_str_case_insensitive(&b.rel_path, &a.rel_path))
+                .then_with(|| {
+                    (a.status == EntryStatus::Missing).cmp(&(b.status == EntryStatus::Missing))
+                })
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
         }),
         SortOrder::SizeDesc => items.sort_by(|a, b| {
-            (
-                std::cmp::Reverse(a.size.unwrap_or(0)),
-                a.rel_path.to_lowercase(),
-                a.status == EntryStatus::Missing,
-                a.entry_id,
-            )
-                .cmp(&(
-                    std::cmp::Reverse(b.size.unwrap_or(0)),
-                    b.rel_path.to_lowercase(),
-                    b.status == EntryStatus::Missing,
-                    b.entry_id,
-                ))
+            b.size
+                .unwrap_or(0)
+                .cmp(&a.size.unwrap_or(0))
+                .then_with(|| cmp_str_case_insensitive(&a.rel_path, &b.rel_path))
+                .then_with(|| {
+                    (a.status == EntryStatus::Missing).cmp(&(b.status == EntryStatus::Missing))
+                })
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
         }),
         SortOrder::ModifiedDesc => items.sort_by(|a, b| {
-            (
-                std::cmp::Reverse(a.mtime_ms.unwrap_or(0)),
-                a.rel_path.to_lowercase(),
-                a.status == EntryStatus::Missing,
-                a.entry_id,
-            )
-                .cmp(&(
-                    std::cmp::Reverse(b.mtime_ms.unwrap_or(0)),
-                    b.rel_path.to_lowercase(),
-                    b.status == EntryStatus::Missing,
-                    b.entry_id,
-                ))
+            b.mtime_ms
+                .unwrap_or(0)
+                .cmp(&a.mtime_ms.unwrap_or(0))
+                .then_with(|| cmp_str_case_insensitive(&a.rel_path, &b.rel_path))
+                .then_with(|| {
+                    (a.status == EntryStatus::Missing).cmp(&(b.status == EntryStatus::Missing))
+                })
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
         }),
     }
 }
@@ -2490,6 +2447,7 @@ mod tests {
         let t2 = ws.create_tag(None, "beta", None).unwrap();
         let eid = ws.tag_path("orig.wav", EntryKind::File, t1).unwrap();
         ws.tag_entry(eid, t2).unwrap();
+        ws.reconcile().unwrap();
 
         std::fs::rename(root.join("orig.wav"), root.join("moved.wav")).unwrap();
         let rep = ws.reconcile().unwrap();
@@ -2784,6 +2742,7 @@ mod tests {
         let mut ws = Workspace::init_and_open(root).unwrap();
         let t1 = ws.create_tag(None, "alpha", None).unwrap();
         let eid = ws.tag_path("orig.wav", EntryKind::File, t1).unwrap();
+        ws.reconcile().unwrap();
 
         // Externally rename orig.wav -> moved.wav and reconcile.
         std::fs::rename(root.join("orig.wav"), root.join("moved.wav")).unwrap();
@@ -2900,5 +2859,117 @@ mod tests {
             .unwrap();
         assert_eq!(batch, vec![e1, e1]);
         assert_eq!(ws.state().entries.len(), 1);
+    }
+
+    #[test]
+    fn tag_probe_is_stat_only_and_deferred_to_background_fingerprinting() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("track.wav"), b"audio-bytes").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let tag = ws.ensure_tag_path("music").unwrap();
+        let eid = ws.tag_path("track.wav", EntryKind::File, tag).unwrap();
+
+        // Stat-only probe records size & mtime, leaving hashes and OS file IDs deferred.
+        let e = &ws.state().entries[&eid];
+        assert_eq!(e.size, Some(11));
+        assert!(e.mtime_ms.is_some());
+        assert!(e.quick_hash.is_none());
+        assert!(e.content_hash.is_none());
+        assert!(ws.entry_needs_fingerprint(eid));
+        assert!(
+            crate::db::load_local_file_ids(ws.conn())
+                .unwrap()
+                .is_empty()
+        );
+
+        // Background fingerprinting fills hashes and OS file IDs.
+        let fps = crate::reconciler::compute_entry_fingerprints(
+            ws.root(),
+            ws.config(),
+            &[(eid, EntryKind::File, "track.wav".into())],
+        );
+        assert_eq!(ws.apply_computed_fingerprints(&fps).unwrap(), 1);
+        let e_after = &ws.state().entries[&eid];
+        assert!(e_after.quick_hash.is_some());
+        assert!(e_after.content_hash.is_some());
+        assert!(!ws.entry_needs_fingerprint(eid));
+        assert!(
+            crate::db::load_local_file_ids(ws.conn())
+                .unwrap()
+                .contains_key(&eid)
+        );
+    }
+
+    #[test]
+    fn sort_browse_items_orders_folders_mixed_case_unicode_size_and_mtime() {
+        let make = |rel: &str, kind: EntryKind, size: Option<u64>, mtime: Option<i64>| BrowseItem {
+            entry_id: None,
+            kind,
+            rel_path: rel.into(),
+            size,
+            mtime_ms: mtime,
+            status: EntryStatus::Present,
+            explicit_tags: Vec::new(),
+        };
+        let mut items = vec![
+            make("beta.wav", EntryKind::File, Some(200), Some(10)),
+            make("Alpha.wav", EntryKind::File, Some(100), Some(30)),
+            make("Éclair.wav", EntryKind::File, Some(300), Some(20)),
+            make("zebra_dir", EntryKind::Dir, None, Some(5)),
+            make("Audio_dir", EntryKind::Dir, None, Some(40)),
+        ];
+
+        sort_browse_items(&mut items, SortOrder::NameAsc);
+        let asc: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(
+            asc,
+            vec![
+                "Audio_dir",
+                "zebra_dir",
+                "Alpha.wav",
+                "beta.wav",
+                "Éclair.wav"
+            ]
+        );
+
+        sort_browse_items(&mut items, SortOrder::NameDesc);
+        let desc: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(
+            desc,
+            vec![
+                "zebra_dir",
+                "Audio_dir",
+                "Éclair.wav",
+                "beta.wav",
+                "Alpha.wav"
+            ]
+        );
+
+        sort_browse_items(&mut items, SortOrder::SizeDesc);
+        let by_size: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(
+            by_size,
+            vec![
+                "Éclair.wav",
+                "beta.wav",
+                "Alpha.wav",
+                "Audio_dir",
+                "zebra_dir"
+            ]
+        );
+
+        sort_browse_items(&mut items, SortOrder::ModifiedDesc);
+        let by_mod: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(
+            by_mod,
+            vec![
+                "Audio_dir",
+                "Alpha.wav",
+                "Éclair.wav",
+                "beta.wav",
+                "zebra_dir"
+            ]
+        );
     }
 }

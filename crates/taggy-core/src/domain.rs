@@ -111,6 +111,7 @@ pub struct DomainState {
     pub present_path_lower_to_entry: HashMap<String, EntryId>,
     pub explicit_tags: HashMap<EntryId, Vec<TagId>>,
     pub tag_counts: HashMap<TagId, TagCounts>,
+    pub(crate) raw_tags_by_entry: HashMap<EntryId, HashSet<TagId>>,
 }
 
 pub type FileIdSnapshot = Option<(OsFileId, i64)>;
@@ -210,8 +211,13 @@ impl DomainPatch {
 
 impl DomainState {
     /// Apply a `DomainPatch` in-memory (`forward = true` applies after-state; `false` restores before-state)
-    /// and recompute all derived indexes.
+    /// and update derived indexes. Uses an O(K) incremental fast path when `patch.tags.is_empty()`
+    /// and derived tag tables are already materialized; falls back to full `finalize()` otherwise.
     pub fn apply_patch(&mut self, patch: &DomainPatch, forward: bool) {
+        if patch.tags.is_empty() && (self.tags.is_empty() || !self.effective_parent.is_empty()) {
+            self.apply_patch_incremental(patch, forward);
+            return;
+        }
         for (&id, (before, after)) in &patch.tags {
             let target = if forward { after } else { before };
             match target {
@@ -248,6 +254,147 @@ impl DomainState {
         self.finalize();
     }
 
+    fn compute_entry_antichain(&self, raw_tids: impl IntoIterator<Item = TagId>) -> Vec<TagId> {
+        let valid: Vec<TagId> = raw_tids
+            .into_iter()
+            .filter(|tid| self.tags.get(tid).is_some_and(|t| !t.is_divider))
+            .collect();
+        if valid.is_empty() {
+            return Vec::new();
+        }
+        let tid_set: HashSet<TagId> = valid.iter().copied().collect();
+        let mut antichain: Vec<TagId> = valid
+            .into_iter()
+            .filter(|&a| {
+                // Drop `a` if any other tag `d` on the same entry has `a` as a strict ancestor.
+                !tid_set.iter().any(|&d| {
+                    d != a && self.ancestors.get(&d).is_some_and(|ancs| ancs.contains(&a))
+                })
+            })
+            .collect();
+        antichain.sort_by(|a, b| {
+            let na = self
+                .resolved_names
+                .get(a)
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
+            let nb = self
+                .resolved_names
+                .get(b)
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
+            na.cmp(&nb).then_with(|| a.cmp(b))
+        });
+        antichain
+    }
+
+    fn apply_patch_incremental(&mut self, patch: &DomainPatch, forward: bool) {
+        let mut affected_entries: HashSet<EntryId> =
+            HashSet::with_capacity(patch.entries.len() + patch.entry_tags.len());
+        affected_entries.extend(patch.entries.keys().copied());
+        affected_entries.extend(patch.entry_tags.keys().map(|&(eid, _)| eid));
+
+        // 1. Subtract old contributions of every affected entry from derived maps & tag counts.
+        for &eid in &affected_entries {
+            if let Some(old_e) = self.entries.get(&eid)
+                && old_e.status == EntryStatus::Present
+            {
+                if self.present_path_to_entry.get(&old_e.rel_path) == Some(&eid) {
+                    self.present_path_to_entry.remove(&old_e.rel_path);
+                }
+                let lower = old_e.rel_path.to_lowercase();
+                if self.present_path_lower_to_entry.get(&lower) == Some(&eid) {
+                    self.present_path_lower_to_entry.remove(&lower);
+                }
+            }
+            if let Some(old_antichain) = self.explicit_tags.remove(&eid) {
+                let mut covered_ancs: HashSet<TagId> = HashSet::new();
+                for &tid in &old_antichain {
+                    if let Some(c) = self.tag_counts.get_mut(&tid) {
+                        c.direct = c.direct.saturating_sub(1);
+                    }
+                    if let Some(ancs) = self.ancestors.get(&tid) {
+                        covered_ancs.extend(ancs.iter().copied());
+                    }
+                }
+                for anc in covered_ancs {
+                    if let Some(c) = self.tag_counts.get_mut(&anc) {
+                        c.subtree = c.subtree.saturating_sub(1);
+                    }
+                }
+            }
+        }
+
+        // 2. Apply raw entry mutations.
+        for (&id, (before, after)) in &patch.entries {
+            let target = if forward { after } else { before };
+            match target {
+                Some(e) => {
+                    self.effective_status.insert(id, e.status);
+                    self.entries.insert(id, e.clone());
+                }
+                None => {
+                    self.entries.remove(&id);
+                    self.effective_status.remove(&id);
+                    if let Some(old_tids) = self.raw_tags_by_entry.remove(&id) {
+                        for tid in old_tids {
+                            self.entry_tags.remove(&(id, tid));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Apply raw entry_tag mutations (dropping any dangling links).
+        for (&(eid, tid), &(before, after)) in &patch.entry_tags {
+            let target = if forward { after } else { before };
+            if target && self.entries.contains_key(&eid) && self.tags.contains_key(&tid) {
+                self.entry_tags.insert((eid, tid));
+                self.raw_tags_by_entry.entry(eid).or_default().insert(tid);
+            } else {
+                self.entry_tags.remove(&(eid, tid));
+                if let Some(set) = self.raw_tags_by_entry.get_mut(&eid) {
+                    set.remove(&tid);
+                    if set.is_empty() {
+                        self.raw_tags_by_entry.remove(&eid);
+                    }
+                }
+            }
+        }
+
+        // 4. Re-add new contributions of affected entries (sorted deterministically by EntryId).
+        let mut sorted_affected: Vec<EntryId> = affected_entries.into_iter().collect();
+        sorted_affected.sort();
+        for eid in sorted_affected {
+            let Some(e) = self.entries.get(&eid) else {
+                continue;
+            };
+            if e.status == EntryStatus::Present {
+                self.present_path_to_entry.insert(e.rel_path.clone(), eid);
+                self.present_path_lower_to_entry
+                    .insert(e.rel_path.to_lowercase(), eid);
+            }
+            let Some(raw_set) = self.raw_tags_by_entry.get(&eid) else {
+                continue;
+            };
+            let antichain = self.compute_entry_antichain(raw_set.iter().copied());
+            if antichain.is_empty() {
+                continue;
+            }
+            let mut covered_ancs: HashSet<TagId> = HashSet::new();
+            for &tid in &antichain {
+                self.tag_counts.entry(tid).or_default().direct += 1;
+                if let Some(ancs) = self.ancestors.get(&tid) {
+                    covered_ancs.extend(ancs.iter().copied());
+                }
+            }
+            for anc in covered_ancs {
+                self.tag_counts.entry(anc).or_default().subtree += 1;
+            }
+            self.explicit_tags.insert(eid, antichain);
+        }
+    }
+
     /// Recompute all derived indexes deterministically from raw tables.
     pub fn finalize(&mut self) {
         self.effective_parent.clear();
@@ -260,6 +407,7 @@ impl DomainState {
         self.present_path_lower_to_entry.clear();
         self.explicit_tags.clear();
         self.tag_counts.clear();
+        self.raw_tags_by_entry.clear();
 
         // 1. Effective parent for every tag/divider: skip missing, cyclic, or divider ancestors.
         let mut active_ids: Vec<TagId> = self.tags.keys().copied().collect();
@@ -356,40 +504,19 @@ impl DomainState {
         }
 
         // 5. Canonical antichain explicit tags per entry and tag counts.
-        let mut raw_entry_tags: HashMap<EntryId, Vec<TagId>> = HashMap::new();
         for &(eid, tid) in &self.entry_tags {
-            let entry_ok = self.entries.contains_key(&eid);
-            let tag_ok = self.tags.get(&tid).is_some_and(|t| !t.is_divider);
-            if entry_ok && tag_ok {
-                raw_entry_tags.entry(eid).or_default().push(tid);
+            if self.entries.contains_key(&eid) && self.tags.contains_key(&tid) {
+                self.raw_tags_by_entry.entry(eid).or_default().insert(tid);
             }
         }
 
-        for (eid, tids) in raw_entry_tags {
-            let tid_set: HashSet<TagId> = tids.iter().copied().collect();
-            let mut antichain: Vec<TagId> = tids
-                .into_iter()
-                .filter(|&a| {
-                    // Drop `a` if any other tag `d` on the same entry has `a` as a strict ancestor.
-                    !tid_set.iter().any(|&d| {
-                        d != a && self.ancestors.get(&d).is_some_and(|ancs| ancs.contains(&a))
-                    })
-                })
-                .collect();
-            antichain.sort_by(|a, b| {
-                let na = self
-                    .resolved_names
-                    .get(a)
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_default();
-                let nb = self
-                    .resolved_names
-                    .get(b)
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_default();
-                na.cmp(&nb).then_with(|| a.cmp(b))
-            });
-
+        let entry_ids_with_tags: Vec<EntryId> = self.raw_tags_by_entry.keys().copied().collect();
+        for eid in entry_ids_with_tags {
+            let antichain =
+                self.compute_entry_antichain(self.raw_tags_by_entry[&eid].iter().copied());
+            if antichain.is_empty() {
+                continue;
+            }
             let mut covered_ancestors: HashSet<TagId> = HashSet::new();
             for &tid in &antichain {
                 self.tag_counts.entry(tid).or_default().direct += 1;
@@ -449,5 +576,183 @@ impl DomainState {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn usize(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    fn assert_state_matches_full_finalize(inc: &DomainState) {
+        let mut fresh = DomainState {
+            tags: inc.tags.clone(),
+            entries: inc.entries.clone(),
+            entry_tags: inc.entry_tags.clone(),
+            ..Default::default()
+        };
+        fresh.finalize();
+        assert_eq!(inc.effective_parent, fresh.effective_parent);
+        assert_eq!(inc.resolved_names, fresh.resolved_names);
+        assert_eq!(inc.ancestors, fresh.ancestors);
+        assert_eq!(inc.descendants, fresh.descendants);
+        assert_eq!(inc.tag_paths, fresh.tag_paths);
+        assert_eq!(inc.effective_status, fresh.effective_status);
+        assert_eq!(inc.present_path_to_entry, fresh.present_path_to_entry);
+        assert_eq!(
+            inc.present_path_lower_to_entry,
+            fresh.present_path_lower_to_entry
+        );
+        assert_eq!(inc.explicit_tags, fresh.explicit_tags);
+        assert_eq!(inc.tag_counts, fresh.tag_counts);
+    }
+
+    #[test]
+    fn incremental_apply_patch_matches_full_finalize_across_randomized_sequences() {
+        let mut state = DomainState::default();
+        // Build a 3-level tag hierarchy + a divider.
+        let t_root = TagId::new_v7();
+        let t_mid = TagId::new_v7();
+        let t_leaf1 = TagId::new_v7();
+        let t_leaf2 = TagId::new_v7();
+        let t_other = TagId::new_v7();
+        let t_div = TagId::new_v7();
+        let all_tags = [t_root, t_mid, t_leaf1, t_leaf2, t_other, t_div];
+
+        for (id, parent, is_div, name, order) in [
+            (t_root, None, false, "music", 0),
+            (t_mid, Some(t_root), false, "drums", 1000),
+            (t_leaf1, Some(t_mid), false, "kick", 2000),
+            (t_leaf2, Some(t_mid), false, "snare", 3000),
+            (t_other, None, false, "fx", 4000),
+            (t_div, None, true, "section", 5000),
+        ] {
+            state.tags.insert(
+                id,
+                TagState {
+                    id,
+                    parent_id: parent,
+                    is_divider: is_div,
+                    name: name.into(),
+                    color: None,
+                    sort_order: order,
+                },
+            );
+        }
+        state.finalize();
+
+        let mut rng = Rng(0xDEAD_BEEF_CAFE_BABE);
+        let entry_pool: Vec<EntryId> = (0..12).map(|_| EntryId::new_v7()).collect();
+        let mut path_seq = 0usize;
+        let mut history: Vec<DomainPatch> = Vec::new();
+
+        for step in 0..350 {
+            let mut patch = DomainPatch::default();
+            let op = rng.usize(6);
+            match op {
+                // Create or update entry with random tags.
+                0 | 1 => {
+                    let eid = entry_pool[rng.usize(entry_pool.len())];
+                    let rel = format!("dir_{}/file_{}.wav", rng.usize(3), path_seq);
+                    path_seq += 1;
+                    let status = if rng.usize(4) == 0 {
+                        EntryStatus::Missing
+                    } else {
+                        EntryStatus::Present
+                    };
+                    patch.record_entry(
+                        &state,
+                        eid,
+                        Some(EntryState {
+                            id: eid,
+                            kind: EntryKind::File,
+                            rel_path: rel,
+                            size: Some(rng.next() % 10_000),
+                            mtime_ms: Some(step as i64),
+                            quick_hash: None,
+                            content_hash: None,
+                            dir_sig: None,
+                            status,
+                        }),
+                    );
+                    for _ in 0..=rng.usize(3) {
+                        let tid = all_tags[rng.usize(all_tags.len())];
+                        patch.record_entry_tag(&state, eid, tid, rng.usize(2) == 0);
+                    }
+                }
+                // Mutate tags on an existing entry (including ancestor + descendant combinations).
+                2 => {
+                    let eid = entry_pool[rng.usize(entry_pool.len())];
+                    if state.entries.contains_key(&eid) {
+                        for _ in 0..=rng.usize(3) {
+                            let tid = all_tags[rng.usize(all_tags.len())];
+                            patch.record_entry_tag(&state, eid, tid, rng.usize(2) == 0);
+                        }
+                    }
+                }
+                // Rename / swap paths of two existing entries.
+                3 => {
+                    let a = entry_pool[rng.usize(entry_pool.len())];
+                    let b = entry_pool[rng.usize(entry_pool.len())];
+                    if a != b
+                        && let (Some(ea), Some(eb)) = (
+                            state.entries.get(&a).cloned(),
+                            state.entries.get(&b).cloned(),
+                        )
+                    {
+                        let mut na = ea.clone();
+                        let mut nb = eb.clone();
+                        na.rel_path = eb.rel_path;
+                        nb.rel_path = ea.rel_path;
+                        patch.record_entry(&state, a, Some(na));
+                        patch.record_entry(&state, b, Some(nb));
+                    }
+                }
+                // Delete an entry (including dangling entry_tag cleanup).
+                4 => {
+                    let eid = entry_pool[rng.usize(entry_pool.len())];
+                    if state.entries.contains_key(&eid) {
+                        patch.record_entry(&state, eid, None);
+                        for &(e, t) in &state.entry_tags {
+                            if e == eid {
+                                patch.record_entry_tag(&state, e, t, false);
+                            }
+                        }
+                    }
+                }
+                // Undo then redo the previous patch!
+                _ => {
+                    if let Some(prev) = history.pop() {
+                        state.apply_patch(&prev, false);
+                        assert_state_matches_full_finalize(&state);
+                        if rng.usize(2) == 0 {
+                            state.apply_patch(&prev, true);
+                            assert_state_matches_full_finalize(&state);
+                            history.push(prev);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if !patch.is_empty() {
+                state.apply_patch(&patch, true);
+                assert_state_matches_full_finalize(&state);
+                history.push(patch);
+            }
+        }
     }
 }

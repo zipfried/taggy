@@ -2416,6 +2416,7 @@ fn thumbnail_cache_validates_meta_invalidates_and_tracks_renamed_content(cx: &mu
             .unwrap();
         ws.tag_path("3.png", taggy_core::EntryKind::File, t3)
             .unwrap();
+        ws.reconcile().unwrap();
         app.refresh_all(cx);
         app.preview.thumb_paths.insert(
             "2.png".into(),
