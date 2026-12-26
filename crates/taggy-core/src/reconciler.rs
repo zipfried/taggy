@@ -488,6 +488,7 @@ impl Workspace {
     /// content/structure fingerprint, persisting intact metadata/case/restored updates.
     /// Does not push to or clear the Undo/Redo stack.
     pub fn verify_managed(&mut self) -> Result<VerifyReport> {
+        self.sync_if_externally_modified()?;
         let mut report = VerifyReport::default();
 
         let managed = load_managed_entries(self)?;
@@ -597,6 +598,7 @@ impl Workspace {
     /// Persist background-computed fingerprints to SQLite and `DomainState`.
     /// Does not push to or clear the Undo/Redo stack.
     pub fn apply_computed_fingerprints(&mut self, fps: &[ComputedFingerprint]) -> Result<usize> {
+        self.sync_if_externally_modified()?;
         if fps.is_empty() {
             return Ok(0);
         }
@@ -715,6 +717,7 @@ impl Workspace {
     /// Apply a precomputed `ReconcilePlan` into `DomainState`, SQLite, and local caches.
     /// Does not push to or clear the Undo/Redo stack.
     pub fn apply_reconcile_plan(&mut self, plan: ReconcilePlan) -> Result<ReconcileReport> {
+        self.sync_if_externally_modified()?;
         let mut report = ReconcileReport::default();
         if plan.is_empty() {
             return Ok(report);
@@ -905,6 +908,7 @@ impl Workspace {
         missing_entry_id: EntryId,
         target_rel_path: &str,
     ) -> Result<()> {
+        self.sync_if_externally_modified()?;
         let target_rel = normalize_rel_str(target_rel_path)?;
         let abs = join_rel_path(&self.root, &target_rel);
         if !abs.exists() {
@@ -988,6 +992,7 @@ impl Workspace {
 
     /// Permanently delete a missing entry and its tag associations (undoable).
     pub fn purge_missing(&mut self, missing_entry_id: EntryId) -> Result<()> {
+        self.sync_if_externally_modified()?;
         let Some(entry) = self.state.entries.get(&missing_entry_id) else {
             return Ok(());
         };

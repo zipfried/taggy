@@ -12,6 +12,9 @@ pub enum TaggyError {
     #[error("workspace already initialized: {0}")]
     AlreadyInitialized(PathBuf),
 
+    #[error("workspace is already open in another Taggy instance: {0}")]
+    WorkspaceLocked(PathBuf),
+
     #[error("duplicate tag name: {0}")]
     DuplicateTagName(String),
 

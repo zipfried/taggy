@@ -127,6 +127,13 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Read SQLite's `PRAGMA data_version`, which increments whenever *another* connection
+/// commits a change to the database file.
+pub fn query_data_version(conn: &Connection) -> Result<i64> {
+    let v: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    Ok(v)
+}
+
 #[cfg(test)]
 pub fn open_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
@@ -8,8 +9,8 @@ use crate::db::{
     LoadDiagnostics, MAX_RECENT_TAGS, MediaMeta, MediaMetaCache, apply_domain_patch,
     current_wall_ms, delete_media_meta, get_local_file_id_row, get_media_meta, is_domain_empty,
     load_domain_state_with_diagnostics, load_media_dims_cache, load_media_meta_cache,
-    load_recent_tags, open_db, prune_orphan_media_meta, rename_media_meta, upsert_media_dims,
-    upsert_media_meta, upsert_recent_tag,
+    load_recent_tags, open_db, prune_orphan_media_meta, query_data_version, rename_media_meta,
+    upsert_media_dims, upsert_media_meta, upsert_recent_tag,
 };
 use crate::domain::{
     DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState,
@@ -26,7 +27,7 @@ use crate::path::{
 use crate::query::SortOrder;
 use crate::undo::{MAX_UNDO_STEPS, UndoStack};
 use crate::workspace_fs::{
-    db_path, init_workspace, is_nested_workspace_dir, load_workspace_config,
+    db_path, init_workspace, is_nested_workspace_dir, load_workspace_config, local_dir, lock_path,
 };
 
 pub type MediaDimsCache = HashMap<String, (u64, i64, Option<(u32, u32)>)>;
@@ -97,6 +98,17 @@ pub struct Workspace {
     pub(crate) recent_tags: HashMap<TagId, i64>,
     pub(crate) recent_tag_seq: i64,
     pub(crate) load_diagnostics: LoadDiagnostics,
+    pub(crate) last_data_version: i64,
+    // Declared AFTER `conn` so SQLite closes before the advisory lock file is released.
+    lock_file: File,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // Best-effort WAL checkpoint on clean close so synced/git workspaces see a clean main DB.
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = self.lock_file.unlock();
+    }
 }
 
 impl Workspace {
@@ -106,6 +118,24 @@ impl Workspace {
             .canonicalize()
             .map_err(|_| TaggyError::NotAWorkspace(root.as_ref().to_path_buf()))?;
         let config = load_workspace_config(&root)?;
+
+        std::fs::create_dir_all(local_dir(&root))?;
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path(&root))?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(TaggyError::WorkspaceLocked(root));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(TaggyError::Io(err));
+            }
+        }
+
         let sqlite_path = db_path(&root);
         let db_missing = !sqlite_path.exists();
         let mut conn = open_db(&sqlite_path)?;
@@ -126,6 +156,7 @@ impl Workspace {
         let mut recent_tags = load_recent_tags(&conn)?;
         recent_tags.retain(|tid, _| state.tags.get(tid).is_some_and(|t| !t.is_divider));
         let recent_tag_seq = recent_tags.values().copied().max().unwrap_or(0);
+        let last_data_version = query_data_version(&conn)?;
         Ok(Self {
             root,
             config,
@@ -135,6 +166,8 @@ impl Workspace {
             recent_tags,
             recent_tag_seq,
             load_diagnostics,
+            last_data_version,
+            lock_file,
         })
     }
 
@@ -189,7 +222,21 @@ impl Workspace {
         let loaded_max = recent_tags.values().copied().max().unwrap_or(0);
         self.recent_tag_seq = self.recent_tag_seq.max(loaded_max);
         self.recent_tags = recent_tags;
+        self.last_data_version = query_data_version(&self.conn)?;
         Ok(())
+    }
+
+    /// Check `PRAGMA data_version` and, if another connection modified SQLite externally
+    /// (e.g. cloud sync), reload `DomainState` and clear the stale Undo/Redo stack.
+    /// Returns `Ok(true)` if an external modification was detected and reloaded.
+    pub fn sync_if_externally_modified(&mut self) -> Result<bool> {
+        let cur = query_data_version(&self.conn)?;
+        if cur != self.last_data_version {
+            self.reload_state()?;
+            self.undo.clear();
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn prune_stale_recent_tags(&mut self) {
@@ -234,6 +281,7 @@ impl Workspace {
         if patch.is_empty() {
             return Ok(());
         }
+        self.sync_if_externally_modified()?;
         apply_domain_patch(&mut self.conn, &patch, true)?;
         self.state.apply_patch(&patch, true);
         self.prune_stale_recent_tags();
@@ -247,6 +295,7 @@ impl Workspace {
         if patch.is_empty() {
             return Ok(());
         }
+        self.sync_if_externally_modified()?;
         apply_domain_patch(&mut self.conn, &patch, true)?;
         self.state.apply_patch(&patch, true);
         self.prune_stale_recent_tags();
@@ -274,6 +323,9 @@ impl Workspace {
     }
 
     pub fn undo(&mut self) -> Result<Option<String>> {
+        if self.sync_if_externally_modified()? {
+            return Ok(None);
+        }
         let Some(entry) = self.undo.pop_undo() else {
             return Ok(None);
         };
@@ -293,6 +345,9 @@ impl Workspace {
     }
 
     pub fn redo(&mut self) -> Result<Option<String>> {
+        if self.sync_if_externally_modified()? {
+            return Ok(None);
+        }
         let Some(entry) = self.undo.pop_redo() else {
             return Ok(None);
         };
@@ -551,6 +606,7 @@ impl Workspace {
         name: &str,
         color: Option<String>,
     ) -> Result<TagId> {
+        self.sync_if_externally_modified()?;
         let name = validate_tag_name(name)?;
         if let Some(pid) = parent_id
             && self.get_tag(pid)?.is_divider
@@ -582,6 +638,7 @@ impl Workspace {
     /// Create a flat sibling divider (unnamed `""` or optionally labeled).
     /// Dividers cannot have children, cannot be applied to entries, and allow duplicate labels.
     pub fn create_divider(&mut self, parent_id: Option<TagId>, name: &str) -> Result<TagId> {
+        self.sync_if_externally_modified()?;
         let name = validate_divider_name(name)?;
         if let Some(pid) = parent_id
             && self.get_tag(pid)?.is_divider
@@ -665,6 +722,7 @@ impl Workspace {
 
     /// Ensure a tag path relative to `parent_id`, creating any missing segments atomically.
     pub fn ensure_tag_path_under(&mut self, parent_id: Option<TagId>, path: &str) -> Result<TagId> {
+        self.sync_if_externally_modified()?;
         if let Some(pid) = parent_id
             && self.get_tag(pid)?.is_divider
         {
@@ -736,6 +794,7 @@ impl Workspace {
     }
 
     pub fn rename_tag(&mut self, tag_id: TagId, new_name: &str) -> Result<()> {
+        self.sync_if_externally_modified()?;
         let current = self.get_tag(tag_id)?;
         let name = if current.is_divider {
             validate_divider_name(new_name)?
@@ -762,6 +821,7 @@ impl Workspace {
     }
 
     pub fn recolor_tag(&mut self, tag_id: TagId, color: Option<String>) -> Result<()> {
+        self.sync_if_externally_modified()?;
         let current = self.get_tag(tag_id)?;
         let mut updated = self.state.tags[&tag_id].clone();
         if updated.color == color {
@@ -789,6 +849,7 @@ impl Workspace {
         before: Option<TagId>,
         after: Option<TagId>,
     ) -> Result<()> {
+        self.sync_if_externally_modified()?;
         let current = self.get_tag(tag_id)?;
         let reparenting = current.parent_id != new_parent_id;
         if reparenting {
@@ -894,6 +955,7 @@ impl Workspace {
     }
 
     pub fn delete_tag(&mut self, tag_id: TagId, mode: DeleteTagMode) -> Result<()> {
+        self.sync_if_externally_modified()?;
         let current = self.get_tag(tag_id)?;
         let mut patch = DomainPatch::default();
         let mut removed_tag_ids: HashSet<TagId> = HashSet::new();
@@ -1000,6 +1062,7 @@ impl Workspace {
     }
 
     pub fn merge_tags(&mut self, source: TagId, target: TagId) -> Result<()> {
+        self.sync_if_externally_modified()?;
         if source == target {
             return Ok(());
         }
@@ -1141,6 +1204,7 @@ impl Workspace {
 
     /// Tag an entry using Canonical Antichain semantics.
     pub fn tag_entry(&mut self, entry_id: EntryId, tag_id: TagId) -> Result<()> {
+        self.sync_if_externally_modified()?;
         let tag = self.get_tag(tag_id)?;
         if tag.is_divider {
             return Err(TaggyError::CannotTagDivider(tag_id));
@@ -1231,6 +1295,7 @@ impl Workspace {
 
     /// Tag a path on disk directly, creating an entry in SQLite only when tagged.
     pub fn tag_path(&mut self, rel_path: &str, kind: EntryKind, tag_id: TagId) -> Result<EntryId> {
+        self.sync_if_externally_modified()?;
         let tag = self.get_tag(tag_id)?;
         if tag.is_divider {
             return Err(TaggyError::CannotTagDivider(tag_id));
@@ -1282,6 +1347,7 @@ impl Workspace {
         items: &[(&str, EntryKind)],
         tag_ids: &[TagId],
     ) -> Result<Vec<EntryId>> {
+        self.sync_if_externally_modified()?;
         let mut unique_tag_ids = Vec::with_capacity(tag_ids.len());
         let mut seen_tags = HashSet::new();
         for &tid in tag_ids {
@@ -1404,6 +1470,7 @@ impl Workspace {
     /// deleting any managed entry that loses its last tag, in a single SQLite
     /// transaction and a single Undo step. Returns the number of modified entries.
     pub fn untag_entries_batch(&mut self, entry_ids: &[EntryId], tag_id: TagId) -> Result<usize> {
+        self.sync_if_externally_modified()?;
         let tag_name = self
             .state
             .resolved_names
@@ -1470,6 +1537,7 @@ impl Workspace {
         entry_ids: &[EntryId],
         tag_id: TagId,
     ) -> Result<usize> {
+        self.sync_if_externally_modified()?;
         let tag = self.get_tag(tag_id)?;
         let parent_id = self.state.effective_parent.get(&tag_id).copied().flatten();
         let mut patch = DomainPatch::default();
@@ -1740,6 +1808,7 @@ impl Workspace {
     }
 
     fn move_path_internal(&mut self, old_rel: &str, new_rel: &str) -> Result<()> {
+        self.sync_if_externally_modified()?;
         if old_rel == new_rel {
             return Ok(());
         }
@@ -2566,5 +2635,90 @@ mod tests {
         assert_eq!(ws2.entry_explicit_tags(e_a), vec![synth]);
         assert_eq!(ws2.entry_explicit_tags(e_b), vec![snare, synth]);
         assert!(!ws2.state().entries.contains_key(&e_c));
+    }
+
+    #[test]
+    fn workspace_advisory_lock_blocks_second_handle_until_dropped() {
+        let dir = tempdir().unwrap();
+        let ws1 = Workspace::init_and_open(dir.path()).unwrap();
+
+        let err = Workspace::open(dir.path())
+            .err()
+            .expect("expected lock error");
+        assert!(matches!(err, TaggyError::WorkspaceLocked(_)));
+
+        drop(ws1);
+        let ws2 = Workspace::open(dir.path()).unwrap();
+        drop(ws2);
+    }
+
+    #[test]
+    fn external_db_write_triggers_data_version_reload_and_clears_undo() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t_local = ws.create_tag(None, "local", None).unwrap();
+        assert!(ws.can_undo());
+
+        // Simulate an external writer (e.g. cloud sync) inserting a tag directly into SQLite.
+        let ext_tid = TagId::new_v7();
+        {
+            let ext_conn = open_db(&db_path(dir.path())).unwrap();
+            ext_conn
+                .execute(
+                    "INSERT INTO tags (id, name, is_divider, sort_order) VALUES (?1, 'synced', 0, 1000)",
+                    rusqlite::params![ext_tid.to_string()],
+                )
+                .unwrap();
+        }
+
+        // Next write detects PRAGMA data_version change, reloads external state, clears stale undo,
+        // and preserves the external row alongside the new local mutation.
+        let t_after = ws.create_tag(None, "after_sync", None).unwrap();
+        assert!(ws.get_tag(t_local).is_ok());
+        assert_eq!(ws.get_tag(ext_tid).unwrap().name, "synced");
+        assert_eq!(ws.get_tag(t_after).unwrap().name, "after_sync");
+        // Only the post-sync mutation is undoable (pre-sync undo step was cleared).
+        assert!(ws.undo().unwrap().is_some());
+        assert!(ws.undo().unwrap().is_none());
+
+        // Attempting to create a tag colliding with an externally inserted tag fails cleanly.
+        let ext_dup = TagId::new_v7();
+        {
+            let ext_conn = open_db(&db_path(dir.path())).unwrap();
+            ext_conn
+                .execute(
+                    "INSERT INTO tags (id, name, is_divider, sort_order) VALUES (?1, 'remote_only', 0, 2000)",
+                    rusqlite::params![ext_dup.to_string()],
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            ws.create_tag(None, "remote_only", None),
+            Err(TaggyError::DuplicateTagName(_))
+        ));
+        assert!(!ws.can_undo());
+    }
+
+    #[test]
+    fn workspace_drop_checkpoints_and_truncates_wal() {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        for i in 0..20 {
+            ws.create_tag(None, &format!("wal_tag_{i}"), None).unwrap();
+        }
+        let sqlite_file = db_path(dir.path());
+        let wal_file = sqlite_file.with_file_name("taggy.sqlite-wal");
+        drop(ws);
+
+        // After clean drop + TRUNCATE checkpoint, WAL file is either absent or 0 bytes,
+        // and all rows are readable directly from the main DB file.
+        if wal_file.exists() {
+            assert_eq!(std::fs::metadata(&wal_file).unwrap().len(), 0);
+        }
+        let ro = Connection::open(&sqlite_file).unwrap();
+        let count: i64 = ro
+            .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 20);
     }
 }

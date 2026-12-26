@@ -25,6 +25,10 @@ pub fn local_dir(root: &Path) -> PathBuf {
     taggy_dir(root).join("local")
 }
 
+pub fn lock_path(root: &Path) -> PathBuf {
+    local_dir(root).join("workspace.lock")
+}
+
 pub fn thumbs_dir(root: &Path) -> PathBuf {
     local_dir(root).join("thumbs")
 }
@@ -64,7 +68,7 @@ pub fn init_workspace(dir: &Path) -> Result<WorkspaceConfig> {
 
     let gi = gitignore_path(dir);
     if !gi.exists() {
-        std::fs::write(&gi, "local/\n")?;
+        std::fs::write(&gi, "local/\ntaggy.sqlite-wal\ntaggy.sqlite-shm\n")?;
     }
 
     let cfg = WorkspaceConfig::default();
@@ -101,7 +105,7 @@ mod tests {
         assert!(!local_dir(dir.path()).join("device.toml").exists());
         assert_eq!(
             std::fs::read_to_string(gitignore_path(dir.path())).unwrap(),
-            "local/\n"
+            "local/\ntaggy.sqlite-wal\ntaggy.sqlite-shm\n"
         );
 
         assert!(matches!(

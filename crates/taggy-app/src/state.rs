@@ -1228,6 +1228,7 @@ impl TaggyApp {
 
         #[cfg(test)]
         {
+            self.workspace = None;
             match Workspace::open(path) {
                 Ok(mut ws) => {
                     let verify = ws.verify_managed().unwrap_or_default();
