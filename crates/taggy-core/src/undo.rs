@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::domain::DomainPatch;
+use crate::id::EntryId;
 
 pub const MAX_UNDO_STEPS: usize = 50;
 
@@ -78,5 +79,27 @@ impl UndoStack {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+    }
+
+    /// Rebase pending Undo/Redo entry snapshots after an external or in-app path rename
+    /// so Undo/Redo never restores stale pre-rename paths.
+    pub fn rebase_entry_path(&mut self, entry_id: EntryId, old_rel: &str, new_rel: &str) {
+        if old_rel == new_rel {
+            return;
+        }
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            if let Some((before, after)) = entry.patch.entries.get_mut(&entry_id) {
+                if let Some(e) = before
+                    && e.rel_path == old_rel
+                {
+                    e.rel_path = new_rel.to_string();
+                }
+                if let Some(e) = after
+                    && e.rel_path == old_rel
+                {
+                    e.rel_path = new_rel.to_string();
+                }
+            }
+        }
     }
 }

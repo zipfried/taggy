@@ -9,11 +9,12 @@ use crate::db::{
     LoadDiagnostics, MAX_RECENT_TAGS, MediaMeta, MediaMetaCache, apply_domain_patch,
     current_wall_ms, delete_media_meta, get_local_file_id_row, get_media_meta, is_domain_empty,
     load_domain_state_with_diagnostics, load_media_dims_cache, load_media_meta_cache,
-    load_recent_tags, open_db, prune_orphan_media_meta, query_data_version, rename_media_meta,
-    upsert_media_dims, upsert_media_meta, upsert_recent_tag,
+    load_recent_tags, open_db, prune_orphan_media_meta, query_data_version, upsert_media_dims,
+    upsert_media_meta, upsert_recent_tag,
 };
 use crate::domain::{
-    DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState,
+    DeleteTagMode, DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, MediaMetaOp,
+    TagState,
 };
 use crate::error::{Result, TaggyError};
 use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
@@ -367,24 +368,51 @@ impl Workspace {
     }
 
     fn check_patch_entry_path_conflicts(&self, patch: &DomainPatch, forward: bool) -> Result<()> {
-        for (&eid, (before, after)) in &patch.entries {
-            let (from, to) = if forward {
-                (before, after)
-            } else {
-                (after, before)
-            };
-            if let (None, Some(target_e)) = (from, to)
-                && target_e.status == EntryStatus::Present
-                && let Some(conflict) = self.state.entries.values().find(|e| {
-                    e.id != eid
-                        && e.status == EntryStatus::Present
-                        && e.rel_path == target_e.rel_path
-                })
+        fn rel_paths_collide(a: &str, b: &str) -> bool {
+            #[cfg(any(windows, target_os = "macos"))]
             {
-                return Err(TaggyError::InvalidPath(format!(
-                    "path already managed by another entry: {}",
-                    conflict.rel_path
-                )));
+                a.eq_ignore_ascii_case(b)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                a == b
+            }
+        }
+
+        let effective_entry = |id: EntryId| -> Option<&EntryState> {
+            if let Some((before, after)) = patch.entries.get(&id) {
+                if forward {
+                    after.as_ref()
+                } else {
+                    before.as_ref()
+                }
+            } else {
+                self.state.entries.get(&id)
+            }
+        };
+
+        let mut all_ids: HashSet<EntryId> = self.state.entries.keys().copied().collect();
+        all_ids.extend(patch.entries.keys().copied());
+
+        for (&eid, (before, after)) in &patch.entries {
+            let to = if forward { after } else { before };
+            let Some(target_e) = to else { continue };
+            if target_e.status != EntryStatus::Present {
+                continue;
+            }
+            for &other_id in &all_ids {
+                if other_id == eid {
+                    continue;
+                }
+                if let Some(other) = effective_entry(other_id)
+                    && other.status == EntryStatus::Present
+                    && rel_paths_collide(&other.rel_path, &target_e.rel_path)
+                {
+                    return Err(TaggyError::InvalidPath(format!(
+                        "path already managed by another entry: {}",
+                        other.rel_path
+                    )));
+                }
             }
         }
         Ok(())
@@ -1177,7 +1205,12 @@ impl Workspace {
         }
     }
 
-    fn record_antichain_tag_add(&self, patch: &mut DomainPatch, entry_id: EntryId, tag_id: TagId) {
+    pub(crate) fn record_antichain_tag_add(
+        &self,
+        patch: &mut DomainPatch,
+        entry_id: EntryId,
+        tag_id: TagId,
+    ) {
         if let Some(ancs) = self.state.ancestors.get(&tag_id) {
             let to_remove: Vec<TagId> = self
                 .state
@@ -1193,7 +1226,7 @@ impl Workspace {
         patch.record_entry_tag(&self.state, entry_id, tag_id, true);
     }
 
-    fn is_covered_by_tag(&self, entry_id: EntryId, tag_id: TagId) -> bool {
+    pub(crate) fn is_covered_by_tag(&self, entry_id: EntryId, tag_id: TagId) -> bool {
         self.state.active_entry_tags(entry_id).iter().any(|et| {
             self.state
                 .ancestors
@@ -1822,33 +1855,37 @@ impl Workspace {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::rename(&old_abs, &new_abs)?;
-        let _ = rename_media_meta(&mut self.conn, old_rel, new_rel);
 
         let prefix = format!("{old_rel}/");
-        let to_update: Vec<(EntryId, String)> = self
+        let to_update: Vec<(EntryId, String, String)> = self
             .state
             .present_path_to_entry
             .iter()
             .filter_map(|(rel, &eid)| {
                 if rel == old_rel {
-                    Some((eid, new_rel.to_string()))
+                    Some((eid, rel.clone(), new_rel.to_string()))
                 } else {
                     rel.strip_prefix(&prefix)
-                        .map(|suffix| (eid, format!("{new_rel}/{suffix}")))
+                        .map(|suffix| (eid, rel.clone(), format!("{new_rel}/{suffix}")))
                 }
             })
             .collect();
-        if to_update.is_empty() {
-            return Ok(());
-        }
         let mut patch = DomainPatch::default();
-        for (eid, rel_path) in to_update {
-            let mut updated = self.state.entries[&eid].clone();
-            updated.rel_path = rel_path;
+        patch.media_meta_ops.push(MediaMetaOp::Rename {
+            old_rel: old_rel.to_string(),
+            new_rel: new_rel.to_string(),
+        });
+        for (eid, _, rel_path) in &to_update {
+            let mut updated = self.state.entries[eid].clone();
+            updated.rel_path = rel_path.clone();
             updated.status = EntryStatus::Present;
-            patch.record_entry(&self.state, eid, Some(updated));
+            patch.record_entry(&self.state, *eid, Some(updated));
         }
-        self.commit_system_patch(patch)
+        self.commit_system_patch(patch)?;
+        for (eid, prev_rel, next_rel) in to_update {
+            self.undo.rebase_entry_path(eid, &prev_rel, &next_rel);
+        }
+        Ok(())
     }
 
     /// Return deduplicated parent AND ancestor directories (up to workspace root) for all
@@ -2720,5 +2757,67 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 20);
+    }
+
+    #[test]
+    fn undo_redo_after_external_rename_and_reconcile_rebases_path() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("orig.wav"), b"hello-rebase").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let t1 = ws.create_tag(None, "alpha", None).unwrap();
+        let eid = ws.tag_path("orig.wav", EntryKind::File, t1).unwrap();
+
+        // Externally rename orig.wav -> moved.wav and reconcile.
+        std::fs::rename(root.join("orig.wav"), root.join("moved.wav")).unwrap();
+        let rep = ws.reconcile().unwrap();
+        assert_eq!(rep.moved_l2, 1);
+        assert_eq!(ws.state().entries[&eid].rel_path, "moved.wav");
+
+        // Undo removes the entry cleanly.
+        ws.undo().unwrap();
+        assert!(!ws.state().entries.contains_key(&eid));
+
+        // Redo restores the entry at the REBASED path `moved.wav`, NOT stale `orig.wav`.
+        ws.redo().unwrap();
+        assert_eq!(ws.state().entries.len(), 1);
+        assert_eq!(ws.state().entries[&eid].rel_path, "moved.wav");
+        assert_eq!(ws.entry_explicit_tags(eid), vec![t1]);
+
+        // Also test in-app rename_path rebasing undo stack.
+        ws.rename_path("moved.wav", "in_app.wav").unwrap();
+        assert_eq!(ws.state().entries[&eid].rel_path, "in_app.wav");
+        ws.undo().unwrap();
+        assert!(!ws.state().entries.contains_key(&eid));
+        ws.redo().unwrap();
+        assert_eq!(ws.state().entries[&eid].rel_path, "in_app.wav");
+    }
+
+    #[test]
+    fn patch_conflict_check_catches_update_and_case_collisions() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.wav"), b"aaa").unwrap();
+        std::fs::write(root.join("b.wav"), b"bbb").unwrap();
+
+        let mut ws = Workspace::init_and_open(root).unwrap();
+        let t1 = ws.create_tag(None, "tag", None).unwrap();
+        let ea = ws.tag_path("a.wav", EntryKind::File, t1).unwrap();
+        let _eb = ws.tag_path("b.wav", EntryKind::File, t1).unwrap();
+
+        // Build a (Some, Some) patch moving ea onto b.wav (or B.WAV on Win/macOS).
+        let mut patch = DomainPatch::default();
+        let mut collided = ws.state().entries[&ea].clone();
+        collided.rel_path = if cfg!(any(windows, target_os = "macos")) {
+            "B.WAV".into()
+        } else {
+            "b.wav".into()
+        };
+        patch.record_entry(ws.state(), ea, Some(collided));
+        assert!(matches!(
+            ws.check_patch_entry_path_conflicts(&patch, true),
+            Err(TaggyError::InvalidPath(_))
+        ));
     }
 }

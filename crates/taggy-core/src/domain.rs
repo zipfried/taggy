@@ -114,6 +114,14 @@ pub struct DomainState {
 
 pub type FileIdSnapshot = Option<(OsFileId, i64)>;
 
+/// Local media-metadata cache update executed atomically alongside a `DomainPatch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaMetaOp {
+    Rename { old_rel: String, new_rel: String },
+    RenameBatch(Vec<(String, String)>),
+    Delete { rel_path: String },
+}
+
 /// Exact row-level diff capturing before/after values for atomic SQLite transactions
 /// and bounded Undo/Redo.
 #[derive(Debug, Clone, Default)]
@@ -122,6 +130,7 @@ pub struct DomainPatch {
     pub entries: HashMap<EntryId, (Option<EntryState>, Option<EntryState>)>,
     pub entry_tags: HashMap<(EntryId, TagId), (bool, bool)>,
     pub file_ids: HashMap<EntryId, (FileIdSnapshot, FileIdSnapshot)>,
+    pub media_meta_ops: Vec<MediaMetaOp>,
 }
 
 impl DomainPatch {
@@ -130,6 +139,7 @@ impl DomainPatch {
             && self.entries.is_empty()
             && self.entry_tags.is_empty()
             && self.file_ids.is_empty()
+            && self.media_meta_ops.is_empty()
     }
 
     pub fn record_tag(&mut self, state: &DomainState, id: TagId, after: Option<TagState>) {

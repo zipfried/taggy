@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::domain::{DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, TagState};
+use crate::domain::{
+    DomainPatch, DomainState, EntryKind, EntryState, EntryStatus, MediaMetaOp, TagState,
+};
 use crate::error::{Result, TaggyError};
 use crate::id::{EntryId, TagId};
 use crate::os_id::OsFileId;
@@ -708,6 +710,37 @@ pub fn apply_domain_patch(conn: &mut Connection, patch: &DomainPatch, forward: b
         }
     }
 
+    // 8. Apply local_media_meta cache renames/deletes atomically in the same transaction.
+    if forward && !patch.media_meta_ops.is_empty() {
+        for op in &patch.media_meta_ops {
+            match op {
+                MediaMetaOp::Rename { old_rel, new_rel } => {
+                    rename_media_meta_in_tx(&tx, old_rel, new_rel)?;
+                }
+                MediaMetaOp::RenameBatch(pairs) => {
+                    if pairs.len() == 1 {
+                        rename_media_meta_in_tx(&tx, &pairs[0].0, &pairs[0].1)?;
+                    } else if pairs.len() > 1 {
+                        let sentinels: Vec<String> = pairs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, _)| format!("__taggy_mv__:{i}"))
+                            .collect();
+                        for ((old_rel, _), sentinel) in pairs.iter().zip(&sentinels) {
+                            rename_media_meta_in_tx(&tx, old_rel, sentinel)?;
+                        }
+                        for (sentinel, (_, new_rel)) in sentinels.iter().zip(pairs) {
+                            rename_media_meta_in_tx(&tx, sentinel, new_rel)?;
+                        }
+                    }
+                }
+                MediaMetaOp::Delete { rel_path } => {
+                    delete_media_meta_in_tx(&tx, rel_path)?;
+                }
+            }
+        }
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -922,11 +955,10 @@ pub fn upsert_media_dims(conn: &mut Connection, rows: &[MediaDimsRow]) -> Result
     Ok(())
 }
 
-pub fn rename_media_meta(conn: &mut Connection, old_rel: &str, new_rel: &str) -> Result<()> {
+fn rename_media_meta_in_tx(tx: &Transaction<'_>, old_rel: &str, new_rel: &str) -> Result<()> {
     if old_rel == new_rel {
         return Ok(());
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let lo = format!("{old_rel}/");
     let hi = format!("{old_rel}0");
     let existing: Vec<String> = {
@@ -957,6 +989,25 @@ pub fn rename_media_meta(conn: &mut Connection, old_rel: &str, new_rel: &str) ->
             params![updated, cur],
         )?;
     }
+    Ok(())
+}
+
+fn delete_media_meta_in_tx(tx: &Transaction<'_>, rel_path: &str) -> Result<()> {
+    let lo = format!("{rel_path}/");
+    let hi = format!("{rel_path}0");
+    tx.execute(
+        "DELETE FROM local_media_meta WHERE rel_path = ?1 OR (rel_path >= ?2 AND rel_path < ?3)",
+        params![rel_path, lo, hi],
+    )?;
+    Ok(())
+}
+
+pub fn rename_media_meta(conn: &mut Connection, old_rel: &str, new_rel: &str) -> Result<()> {
+    if old_rel == new_rel {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    rename_media_meta_in_tx(&tx, old_rel, new_rel)?;
     tx.commit()?;
     Ok(())
 }

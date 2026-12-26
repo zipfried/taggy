@@ -6,11 +6,8 @@ use std::time::UNIX_EPOCH;
 use rayon::prelude::*;
 
 use crate::config::WorkspaceConfig;
-use crate::db::{
-    current_wall_ms, delete_local_file_id, delete_media_meta, get_local_file_id_row,
-    load_local_file_ids, rename_media_meta, set_local_file_id,
-};
-use crate::domain::{DomainPatch, EntryKind, EntryStatus};
+use crate::db::{current_wall_ms, get_local_file_id_row, load_local_file_ids};
+use crate::domain::{DomainPatch, EntryKind, EntryStatus, MediaMetaOp};
 use crate::error::{Result, TaggyError};
 use crate::hash::{DirSignature, compute_full_hash, compute_quick_hash};
 use crate::id::{EntryId, TagId};
@@ -499,6 +496,7 @@ impl Workspace {
         let known_os_id_owner = build_os_id_owner_map(&managed);
         let now_ms = current_wall_ms();
         let mut patch = DomainPatch::default();
+        let mut rebased_paths: Vec<(EntryId, String, String)> = Vec::new();
 
         for db in &managed {
             let (size, mtime_ms, fid, changed) = match check_entry_on_disk(
@@ -548,7 +546,11 @@ impl Workspace {
                 && disk_rel != db.rel_path
                 && disk_rel.eq_ignore_ascii_case(&db.rel_path)
             {
-                let _ = rename_media_meta(&mut self.conn, &db.rel_path, &disk_rel);
+                patch.media_meta_ops.push(MediaMetaOp::Rename {
+                    old_rel: db.rel_path.clone(),
+                    new_rel: disk_rel.clone(),
+                });
+                rebased_paths.push((db.id, db.rel_path.clone(), disk_rel.clone()));
                 effective_rel = disk_rel;
                 rel_or_status_changed = true;
                 report.case_updated += 1;
@@ -579,7 +581,7 @@ impl Workspace {
                     .get(f)
                     .is_some_and(|&owner| owner != db.id)
             {
-                let _ = set_local_file_id(&mut self.conn, db.id, f, now_ms);
+                patch.record_file_id(db.id, None, Some((f.clone(), now_ms)));
             }
 
             let needs_hash = match db.kind {
@@ -592,6 +594,9 @@ impl Workspace {
         }
 
         self.commit_system_patch(patch)?;
+        for (eid, old_rel, new_rel) in rebased_paths {
+            self.undo.rebase_entry_path(eid, &old_rel, &new_rel);
+        }
         Ok(report)
     }
 
@@ -725,43 +730,32 @@ impl Workspace {
 
         let mut patch = DomainPatch::default();
         let now_ms = current_wall_ms();
+        let mut rebased_paths: Vec<(EntryId, String, String)> = Vec::new();
 
-        // Use two-phase temporary sentinel renames when multiple moves occur so swaps
-        // (e.g. `2 <-> 3`) never clobber each other's cached `local_media_meta`.
-        let rename_pairs: Vec<(EntryId, &str, &str)> = plan
+        // Execute media-meta renames (with two-phase sentinels for swaps) inside the
+        // same BEGIN IMMEDIATE transaction as `entries` and `local_file_ids`.
+        let rename_pairs: Vec<(String, String)> = plan
             .moves
             .iter()
             .filter(|mv| mv.old_rel_path != mv.new_rel_path)
-            .map(|mv| {
-                (
-                    mv.entry_id,
-                    mv.old_rel_path.as_str(),
-                    mv.new_rel_path.as_str(),
-                )
-            })
+            .map(|mv| (mv.old_rel_path.clone(), mv.new_rel_path.clone()))
             .collect();
-        if rename_pairs.len() == 1 {
-            let (_, old_rel, new_rel) = rename_pairs[0];
-            let _ = rename_media_meta(&mut self.conn, old_rel, new_rel);
-        } else if rename_pairs.len() > 1 {
-            let sentinels: Vec<String> = rename_pairs
-                .iter()
-                .enumerate()
-                .map(|(i, (eid, _, _))| format!("__taggy_mv__:{eid}:{i}"))
-                .collect();
-            for ((_, old_rel, _), sentinel) in rename_pairs.iter().zip(&sentinels) {
-                let _ = rename_media_meta(&mut self.conn, old_rel, sentinel);
-            }
-            for (sentinel, (_, _, new_rel)) in sentinels.iter().zip(&rename_pairs) {
-                let _ = rename_media_meta(&mut self.conn, sentinel, new_rel);
-            }
+        if !rename_pairs.is_empty() {
+            patch
+                .media_meta_ops
+                .push(MediaMetaOp::RenameBatch(rename_pairs));
         }
 
         for mv in plan.moves {
             if let Some(ref f) = mv.os_id {
-                let _ = set_local_file_id(&mut self.conn, mv.entry_id, f, now_ms);
+                patch.record_file_id(mv.entry_id, None, Some((f.clone(), now_ms)));
             }
             if mv.old_rel_path != mv.new_rel_path {
+                rebased_paths.push((
+                    mv.entry_id,
+                    mv.old_rel_path.clone(),
+                    mv.new_rel_path.clone(),
+                ));
                 report
                     .moved_paths
                     .push((mv.old_rel_path, mv.new_rel_path.clone()));
@@ -783,9 +777,11 @@ impl Workspace {
 
         for upd in plan.in_place_updates {
             if let Some(ref f) = upd.os_id {
-                let _ = set_local_file_id(&mut self.conn, upd.entry_id, f, now_ms);
+                patch.record_file_id(upd.entry_id, None, Some((f.clone(), now_ms)));
             }
-            let _ = delete_media_meta(&self.conn, &upd.rel_path);
+            patch.media_meta_ops.push(MediaMetaOp::Delete {
+                rel_path: upd.rel_path.clone(),
+            });
             if let Some(entry_state) = self.state.entries.get(&upd.entry_id) {
                 let mut next = entry_state.clone();
                 next.size = upd.size;
@@ -803,7 +799,10 @@ impl Workspace {
             if status == EntryStatus::Present
                 && let Some(entry_state) = self.state.entries.get(&eid)
             {
-                let _ = delete_local_file_id(&self.conn, eid);
+                let old_fid = get_local_file_id_row(&self.conn, eid)?;
+                if old_fid.is_some() {
+                    patch.record_file_id(eid, old_fid, None);
+                }
                 let mut next = entry_state.clone();
                 next.status = EntryStatus::Missing;
                 patch.record_entry(&self.state, eid, Some(next));
@@ -812,6 +811,9 @@ impl Workspace {
         }
 
         self.commit_system_patch(patch)?;
+        for (eid, old_rel, new_rel) in rebased_paths {
+            self.undo.rebase_entry_path(eid, &old_rel, &new_rel);
+        }
         Ok(report)
     }
 
@@ -909,6 +911,10 @@ impl Workspace {
         target_rel_path: &str,
     ) -> Result<()> {
         self.sync_if_externally_modified()?;
+        // Validate `missing_entry_id` exists BEFORE touching disk or DB.
+        let Some(entry_state) = self.state.entries.get(&missing_entry_id).cloned() else {
+            return Err(TaggyError::EntryNotFound(missing_entry_id));
+        };
         let target_rel = normalize_rel_str(target_rel_path)?;
         let abs = join_rel_path(&self.root, &target_rel);
         if !abs.exists() {
@@ -930,7 +936,9 @@ impl Workspace {
             let tag_ids: Vec<TagId> = self.state.active_entry_tags(missing_entry_id).to_vec();
             let mut patch = DomainPatch::default();
             for tid in tag_ids {
-                patch.record_entry_tag(&self.state, target_id, tid, true);
+                if !self.is_covered_by_tag(target_id, tid) {
+                    self.record_antichain_tag_add(&mut patch, target_id, tid);
+                }
             }
             patch.record_entry(&self.state, missing_entry_id, None);
             for &(e, t) in &self.state.entry_tags {
@@ -938,7 +946,10 @@ impl Workspace {
                     patch.record_entry_tag(&self.state, e, t, false);
                 }
             }
-            let _ = delete_local_file_id(&self.conn, missing_entry_id);
+            let old_fid = get_local_file_id_row(&self.conn, missing_entry_id)?;
+            if old_fid.is_some() {
+                patch.record_file_id(missing_entry_id, old_fid, None);
+            }
             return self.commit_system_patch(patch);
         }
 
@@ -949,9 +960,6 @@ impl Workspace {
         };
         let mtime_ms = meta_mtime_ms(&meta);
         let os_id = os_id_from_meta(&abs, &meta);
-        if let Some(ref fid) = os_id {
-            let _ = set_local_file_id(&mut self.conn, missing_entry_id, fid, current_wall_ms());
-        }
         const SYNC_FULL_HASH_MAX_BYTES: u64 = 1024 * 1024;
         let (quick_hash, content_hash, dir_sig) = if meta.is_file() {
             let qh = compute_quick_hash(&abs).ok();
@@ -969,16 +977,14 @@ impl Workspace {
                 .and_then(|s| s.to_json().ok());
             (None, None, ds)
         };
-        let Some(entry_state) = self.state.entries.get(&missing_entry_id) else {
-            return Err(TaggyError::EntryNotFound(missing_entry_id));
-        };
-        let mut next = entry_state.clone();
+        let old_rel = entry_state.rel_path.clone();
+        let mut next = entry_state;
         next.kind = if meta.is_dir() {
             EntryKind::Dir
         } else {
             EntryKind::File
         };
-        next.rel_path = target_rel;
+        next.rel_path = target_rel.clone();
         next.size = size;
         next.mtime_ms = mtime_ms;
         next.quick_hash = quick_hash;
@@ -987,7 +993,15 @@ impl Workspace {
         next.status = EntryStatus::Present;
         let mut patch = DomainPatch::default();
         patch.record_entry(&self.state, missing_entry_id, Some(next));
-        self.commit_system_patch(patch)
+        if let Some(fid) = os_id {
+            patch.record_file_id(missing_entry_id, None, Some((fid, current_wall_ms())));
+        }
+        self.commit_system_patch(patch)?;
+        if old_rel != target_rel {
+            self.undo
+                .rebase_entry_path(missing_entry_id, &old_rel, &target_rel);
+        }
+        Ok(())
     }
 
     /// Permanently delete a missing entry and its tag associations (undoable).
@@ -2021,7 +2035,8 @@ mod tests {
             std::fs::remove_file(dir.path().join("3.png")).unwrap();
 
             let reused_fid = OsFileId::from_path(&target_abs).unwrap();
-            set_local_file_id(ws.conn_mut(), e2, &reused_fid, current_wall_ms()).unwrap();
+            crate::db::set_local_file_id(ws.conn_mut(), e2, &reused_fid, current_wall_ms())
+                .unwrap();
 
             let rep = ws.reconcile().unwrap();
             assert_eq!(rep.moved_l2, 0, "target={target_name}");
@@ -2036,5 +2051,129 @@ mod tests {
             assert_eq!(ws.state().entries[&e2].status, EntryStatus::Missing);
             assert_eq!(ws.entry_explicit_tags(e2), vec![t2]);
         }
+    }
+
+    #[test]
+    fn atomic_reconcile_rollback_leaves_no_sentinels_or_partial_writes() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.png"), b"alpha-img-bytes").unwrap();
+        std::fs::write(dir.path().join("b.png"), b"beta-img-bytes-2").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let t1 = ws.ensure_tag_path("t1").unwrap();
+        let t2 = ws.ensure_tag_path("t2").unwrap();
+        let ea = ws.tag_path("a.png", EntryKind::File, t1).unwrap();
+        let eb = ws.tag_path("b.png", EntryKind::File, t2).unwrap();
+
+        let meta_a = crate::db::MediaMeta {
+            size: 15,
+            mtime_ms: 100,
+            width: Some(100),
+            height: Some(200),
+            duration_ms: None,
+        };
+        let meta_b = crate::db::MediaMeta {
+            size: 16,
+            mtime_ms: 200,
+            width: Some(300),
+            height: Some(400),
+            duration_ms: None,
+        };
+        ws.upsert_media_meta(&[("a.png".into(), meta_a), ("b.png".into(), meta_b)])
+            .unwrap();
+
+        let orig_fids = load_local_file_ids(ws.conn()).unwrap();
+
+        // Swap a.png <-> b.png on disk.
+        std::fs::rename(dir.path().join("a.png"), dir.path().join("tmp.png")).unwrap();
+        std::fs::rename(dir.path().join("b.png"), dir.path().join("a.png")).unwrap();
+        std::fs::rename(dir.path().join("tmp.png"), dir.path().join("b.png")).unwrap();
+
+        // Inject a trigger that fails mid-transaction during local_media_meta rename.
+        ws.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_on_sentinel_finalize
+                 BEFORE UPDATE OF rel_path ON local_media_meta
+                 WHEN NEW.rel_path = 'b.png' AND OLD.rel_path LIKE '__taggy_mv__:%'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated mid-reconcile failure');
+                 END;",
+            )
+            .unwrap();
+
+        let err = ws.reconcile();
+        assert!(err.is_err(), "expected simulated mid-reconcile failure");
+
+        // Zero sentinel rows remain, and entries / local_file_ids / local_media_meta are intact.
+        let cache = ws.load_media_meta_cache().unwrap();
+        assert!(
+            !cache.keys().any(|k| k.starts_with("__taggy_mv__")),
+            "leftover sentinel in local_media_meta: {cache:?}"
+        );
+        assert_eq!(cache.get("a.png"), Some(&meta_a));
+        assert_eq!(cache.get("b.png"), Some(&meta_b));
+        assert_eq!(load_local_file_ids(ws.conn()).unwrap(), orig_fids);
+        assert_eq!(ws.state().entries[&ea].rel_path, "a.png");
+        assert_eq!(ws.state().entries[&eb].rel_path, "b.png");
+    }
+
+    #[test]
+    fn relink_missing_validates_id_and_preserves_antichain_in_sqlite() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("old1.wav"), b"o1").unwrap();
+        std::fs::write(dir.path().join("old2.wav"), b"o2").unwrap();
+        std::fs::write(dir.path().join("present1.wav"), b"p1").unwrap();
+        std::fs::write(dir.path().join("present2.wav"), b"p2").unwrap();
+
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let parent = ws.ensure_tag_path("audio").unwrap();
+        let child = ws.ensure_tag_path("audio/kick").unwrap();
+
+        // 1. Invalid EntryId fails before writing anything to local_file_ids.
+        let bogus_id = EntryId::new_v7();
+        let before_fids = load_local_file_ids(ws.conn()).unwrap();
+        let err = ws.relink_missing(bogus_id, "present1.wav").unwrap_err();
+        assert!(matches!(err, TaggyError::EntryNotFound(id) if id == bogus_id));
+        assert_eq!(load_local_file_ids(ws.conn()).unwrap(), before_fids);
+
+        // 2. Direction A: missing has `parent`, present target has `parent/child` -> SQLite keeps ONLY `child`.
+        let e_miss_parent = ws.tag_path("old1.wav", EntryKind::File, parent).unwrap();
+        let e_pres_child = ws.tag_path("present1.wav", EntryKind::File, child).unwrap();
+        std::fs::remove_file(dir.path().join("old1.wav")).unwrap();
+        ws.reconcile().unwrap();
+        ws.relink_missing(e_miss_parent, "present1.wav").unwrap();
+
+        let raw_tags_1: Vec<String> = {
+            let mut stmt = ws
+                .conn()
+                .prepare("SELECT tag_id FROM entry_tags WHERE entry_id = ?1")
+                .unwrap();
+            stmt.query_map(rusqlite::params![e_pres_child.to_string()], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(raw_tags_1, vec![child.to_string()]);
+
+        // 3. Direction B: missing has `parent/child`, present target has `parent` -> SQLite prunes `parent` and keeps ONLY `child`.
+        let e_miss_child = ws.tag_path("old2.wav", EntryKind::File, child).unwrap();
+        let e_pres_parent = ws
+            .tag_path("present2.wav", EntryKind::File, parent)
+            .unwrap();
+        std::fs::remove_file(dir.path().join("old2.wav")).unwrap();
+        ws.reconcile().unwrap();
+        ws.relink_missing(e_miss_child, "present2.wav").unwrap();
+
+        let raw_tags_2: Vec<String> = {
+            let mut stmt = ws
+                .conn()
+                .prepare("SELECT tag_id FROM entry_tags WHERE entry_id = ?1")
+                .unwrap();
+            stmt.query_map(rusqlite::params![e_pres_parent.to_string()], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(raw_tags_2, vec![child.to_string()]);
     }
 }
