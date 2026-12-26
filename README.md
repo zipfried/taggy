@@ -25,7 +25,7 @@ Taggy lets you organize local directories of audio samples, images, videos, and 
 
 - **Non-invasive local storage**: Stores authoritative tags, entries, and caches in `.taggy/taggy.sqlite` alongside your files, with a per-workspace `.taggy/config.toml`.
 - **Hierarchical tags with antichain semantics**: Organize tags into trees and collapsible sidebar dividers. Tagging a file with a more specific child tag automatically implies its ancestors; filtering a parent tag includes its subtree, or use `=tag` for direct matches only.
-- **Fast browsing, previews, and lightbox**: Virtualized list and resizable thumbnail grid views, runtime System/Dark/Light themes, background directory scanning, file-system watching, an inspector drawer (including multi-select tag editing), and a full-screen lightbox viewer (`Space`) alongside image (including JPEG XL, AVIF/HEIC via CLI fallback), video poster/metadata, audio waveform/audition, and text previews.
+- **Fast browsing, previews, and lightbox**: Virtualized list and resizable thumbnail grid views, runtime System/Dark/Light themes, background directory scanning, file-system watching, an inspector drawer (including multi-select tag editing), and a full-screen lightbox viewer (`Space`) alongside image (including JPEG XL, AVIF/HEIC via CLI fallback), video poster/metadata, and text previews.
 - **Resilient file tracking**: Reconciles renamed or moved files using OS file IDs and BLAKE3 hashes, and surfaces missing entries for relinking or cleanup.
 - **Keyboard-first workflow**: Quick tag modal (`t`) with recently used tag prioritization, inline rename/create, unified launcher for command palette (`Ctrl+K` / `Cmd+K`), quick jump (`Ctrl+P` / `Cmd+P`), and recent workspaces, settings popover (`Ctrl+,` / `Cmd+,`), multi-select atomic batch tagging, external drag-and-drop, and multi-step Undo/Redo.
 
@@ -65,16 +65,15 @@ taggy --version
 
 ## Optional Runtime Tools
 
-Core file browsing, tagging, standard image previews, JPEG XL decoding, and audio waveform rendering work out of the box with no external dependencies. Installing the following optional CLI tools on your `PATH` enables additional media features:
+Core file browsing, tagging, standard image previews, and JPEG XL decoding work out of the box with no external dependencies. Installing the following optional CLI tools on your `PATH` enables additional media features:
 
 | Tool | Purpose |
 | :--- | :--- |
 | `ffmpeg` / `ffprobe` | Video thumbnails, video duration and resolution probing, fallback decoding for AVIF/HEIC |
 | `ffmpegthumbnailer` | Faster video thumbnail generation (preferred over `ffmpeg` when available) |
-| `ffplay` | Seeking during audio preview playback, and non-WAV audio audition on Windows |
 | `magick` / `djxl` | Fallback decoding for exotic image formats (AVIF, HEIC, HEIF, JXL) |
 
-On macOS, `afplay`, `sips`, and `qlmanage` are used automatically as fallbacks. On Linux, `pw-play`, `paplay`, and `aplay` are used before falling back to `ffplay`.
+On macOS, `sips` and `qlmanage` are used automatically as fallbacks.
 
 ## Query Syntax
 
@@ -103,7 +102,7 @@ On macOS, replace `Ctrl` with `Cmd`.
 | `Ctrl+P` | Quick jump (files, folders, `#tags`) |
 | `Ctrl+F` or `/` | Focus search bar |
 | `t` | Quick tag selected items |
-| `Space` | Open lightbox (image/video/text) / play-pause audio / enter folder |
+| `Space` | Open lightbox (image/video/text) / enter folder |
 | `Ctrl+I` or `i` | Toggle inspector drawer |
 | `Enter` | Open selected file or enter folder |
 | `Backspace` | Go to parent directory |
