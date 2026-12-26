@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-26
+
+Fixed two cross-platform CI test failures introduced in `0.4.0`.
+
+### Fixed
+
+- **Test user-config isolation**: Added `AppRuntimeConfig::persist_user_config` (`true` in production, `false` in tests) so parallel `taggy-app` tests no longer share and overwrite on-disk `test-ui.toml` / `test-recent.toml`, fixing the `thumbnail_pool_bounds_concurrency_and_drops_stale_off_viewport_jobs` flake across Windows, macOS, and Linux.
+- **Canonical poster path assertion**: Compared the preview video poster path against `thumbs_dir(ws.root())` instead of uncanonicalized `dir.path()` in `refresh_preview_uses_ram_media_meta_cache_first_and_debounces_rapid_navigation`, fixing failures on Windows (`RUNNER~1` vs `runneradmin`) and macOS (`/var` vs `/private/var`).
+
 ## [0.4.0] - 2026-12-26
 
 Removed audio playback and waveform previews, migrated to SQLite schema v5 with workspace advisory locking, and landed comprehensive data integrity, cross-platform, media safety, performance, and UI/UX fixes.
