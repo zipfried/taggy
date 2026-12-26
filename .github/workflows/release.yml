@@ -98,7 +98,23 @@ jobs:
           $name = "taggy-$tag-${{ matrix.target }}"
           $stage = Join-Path "dist" $name
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/taggy.exe" $stage
+          $exe = Join-Path $stage "taggy.exe"
+          Copy-Item "target/${{ matrix.target }}/release/taggy.exe" $exe
+          # Replace gpui's default RT_MANIFEST #1 with the merged manifest (adds longPathAware).
+          $mt = Get-Command mt.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+          if (-not $mt) {
+            $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter mt.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\mt\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $mt) {
+            throw "mt.exe not found in PATH or Windows Kits"
+          }
+          & $mt -nologo -manifest "crates/taggy-app/taggy.manifest" "-outputresource:$exe;#1"
+          if ($LASTEXITCODE -ne 0) {
+            throw "mt.exe failed with exit code $LASTEXITCODE"
+          }
           Copy-Item "LICENSE", "README.md", "README.zh-CN.md" $stage
           Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
 
@@ -166,6 +182,23 @@ jobs:
             <string>${PLIST_VERSION}</string>
             <key>CFBundleVersion</key>
             <string>${PLIST_VERSION}</string>
+            <key>LSApplicationCategoryType</key>
+            <string>public.app-category.utilities</string>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Folder</string>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>LSHandlerRank</key>
+                <string>Alternate</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>public.folder</string>
+                </array>
+              </dict>
+            </array>
             <key>LSMinimumSystemVersion</key>
             <string>12.0</string>
             <key>NSHighResolutionCapable</key>

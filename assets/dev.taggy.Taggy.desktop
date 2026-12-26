@@ -7,4 +7,5 @@ Exec=taggy %f
 Icon=dev.taggy.Taggy
 Terminal=false
 Categories=Utility;FileTools;AudioVideo;
+MimeType=inode/directory;
 StartupWMClass=dev.taggy.Taggy

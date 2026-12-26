@@ -1,1 +1,49 @@
+#define TAGGY_STR_HELPER(x) #x
+#define TAGGY_STR(x) TAGGY_STR_HELPER(x)
+
+#ifndef TAGGY_VER_MAJOR
+#define TAGGY_VER_MAJOR 0
+#endif
+#ifndef TAGGY_VER_MINOR
+#define TAGGY_VER_MINOR 0
+#endif
+#ifndef TAGGY_VER_PATCH
+#define TAGGY_VER_PATCH 0
+#endif
+#ifndef TAGGY_VER_STR_RAW
+#define TAGGY_VER_STR_RAW 0.0.0
+#endif
+
 1 ICON "../../assets/taggy.ico"
+// Do not embed RT_MANIFEST (1 24) here: gpui-0.3.0 (pulled in via gpui-kit
+// with default features) already links gpui.lib containing RT_MANIFEST #1
+// (lang 0x0409), so adding a second manifest triggers CVTRES CVT1100.
+// The full merged manifest (adding longPathAware on top of gpui's settings)
+// lives in taggy.manifest and is applied to release binaries via mt.exe.
+
+1 VERSIONINFO
+FILEVERSION TAGGY_VER_MAJOR,TAGGY_VER_MINOR,TAGGY_VER_PATCH,0
+PRODUCTVERSION TAGGY_VER_MAJOR,TAGGY_VER_MINOR,TAGGY_VER_PATCH,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x00040004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Fast, local-first desktop file and media tagger"
+            VALUE "FileVersion", TAGGY_STR(TAGGY_VER_STR_RAW)
+            VALUE "InternalName", "taggy"
+            VALUE "OriginalFilename", "taggy.exe"
+            VALUE "ProductName", "Taggy"
+            VALUE "ProductVersion", TAGGY_STR(TAGGY_VER_STR_RAW)
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

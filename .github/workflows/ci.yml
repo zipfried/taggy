@@ -54,7 +54,8 @@ jobs:
             libxcb-present-dev \
             libxcb-shm0-dev \
             libvulkan-dev \
-            libasound2-dev
+            libasound2-dev \
+            ffmpeg
 
       - uses: dtolnay/rust-toolchain@stable
         with:
