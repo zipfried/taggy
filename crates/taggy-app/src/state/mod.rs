@@ -37,6 +37,7 @@ use crate::model::{
     ActivePopover, ContextMenuState, DirTreeRow, FlashSeverity, InlineEditState, ItemKey,
     LauncherMode, ModalKind, SidebarMode, SidebarTagRow, StatusFlash, TagFilterChip, ViewMode,
 };
+use crate::preview::{ExternalToolsStatus, ThumbCacheUsage};
 use crate::state_index::IndexStore;
 use crate::theme::{
     DRAWER_MAX_W, DRAWER_MIN_W, GRID_CELL_MAX_W, GRID_CELL_MIN_W, GRID_CELL_W, SIDEBAR_MAX_W,
@@ -134,6 +135,13 @@ impl AppRuntimeConfig {
     }
 }
 
+/// Maps a pointer x-coordinate inside the statusbar zoom track to a clamped
+/// thumbnail cell width in `[GRID_CELL_MIN_W, GRID_CELL_MAX_W]`.
+pub(crate) fn grid_cell_w_from_track_x(mouse_x: f32, track_left: f32, track_width: f32) -> f32 {
+    let ratio = ((mouse_x - track_left) / track_width.max(1.0)).clamp(0.0, 1.0);
+    GRID_CELL_MIN_W + ratio * (GRID_CELL_MAX_W - GRID_CELL_MIN_W)
+}
+
 pub(crate) fn format_workspace_error(err: &TaggyError) -> String {
     match err {
         TaggyError::WorkspaceLocked(path) => format!(
@@ -220,8 +228,17 @@ pub struct TaggyApp {
     pub theme_pref: ThemePreference,
     pub narrow_overlay_pane: Option<ResizeSide>,
     pub settings_open: bool,
+    pub settings_tools_expanded: bool,
+    pub external_tools: Option<ExternalToolsStatus>,
+    pub thumb_cache_usage: Option<ThumbCacheUsage>,
+    pub clearing_thumbs_cache: bool,
+    pub(super) settings_probe_epoch: usize,
     pub main_pane_width: f32,
     pub grid_cell_w: f32,
+    pub zoom_dragging: bool,
+    pub zoom_track_bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    zoom_track_left: f32,
+    zoom_track_width: f32,
     pub grid_cover: bool,
     pub grid_cols: usize,
     pub preview: PreviewState,
@@ -419,8 +436,10 @@ impl TaggyApp {
         };
         let sort_order = match ui_prefs.sort_order.as_str() {
             "name_desc" => SortOrder::NameDesc,
+            "size_asc" => SortOrder::SizeAsc,
             "size" => SortOrder::SizeDesc,
-            "date" => SortOrder::ModifiedDesc,
+            "modified_asc" | "date_asc" => SortOrder::ModifiedAsc,
+            "modified" | "date" => SortOrder::ModifiedDesc,
             _ => SortOrder::NameAsc,
         };
         let preview = PreviewState {
@@ -515,8 +534,17 @@ impl TaggyApp {
             theme_pref: ui_prefs.theme,
             narrow_overlay_pane: None,
             settings_open: false,
+            settings_tools_expanded: false,
+            external_tools: None,
+            thumb_cache_usage: None,
+            clearing_thumbs_cache: false,
+            settings_probe_epoch: 0,
             main_pane_width: 800.0,
             grid_cell_w: ui_prefs.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W),
+            zoom_dragging: false,
+            zoom_track_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            zoom_track_left: 0.0,
+            zoom_track_width: 56.0,
             grid_cover: ui_prefs.grid_cover,
             grid_cols: 5,
             preview,
@@ -584,7 +612,9 @@ impl TaggyApp {
         self.ui_prefs.sort_order = match self.sort_order {
             SortOrder::NameAsc => "name".to_string(),
             SortOrder::NameDesc => "name_desc".to_string(),
+            SortOrder::SizeAsc => "size_asc".to_string(),
             SortOrder::SizeDesc => "size".to_string(),
+            SortOrder::ModifiedAsc => "modified_asc".to_string(),
             SortOrder::ModifiedDesc => "date".to_string(),
         };
         self.ui_prefs.grid_cell_w = self.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
@@ -595,25 +625,142 @@ impl TaggyApp {
         }
     }
 
-    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = !self.settings_open;
-        if self.settings_open {
-            self.active_popover = ActivePopover::None;
-            self.active_popover_anchor = None;
-            self.context_menu = None;
-            self.sync_settings_inputs(window, cx);
-        } else {
-            self.focus_handle.focus(window, cx);
-        }
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.active_popover = ActivePopover::None;
+        self.active_popover_anchor = None;
+        self.context_menu = None;
+        self.sync_settings_inputs(window, cx);
+        self.refresh_settings_diagnostics(cx);
         cx.notify();
+    }
+
+    pub fn dismiss_settings(&mut self) {
+        self.settings_open = false;
+        self.settings_tools_expanded = false;
+    }
+
+    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.dismiss_settings();
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else {
+            self.open_settings(window, cx);
+        }
     }
 
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
-            self.settings_open = false;
+            self.dismiss_settings();
             self.focus_handle.focus(window, cx);
             cx.notify();
         }
+    }
+
+    pub fn toggle_settings_tools(&mut self, cx: &mut Context<Self>) {
+        self.settings_tools_expanded = !self.settings_tools_expanded;
+        cx.notify();
+    }
+
+    /// Asynchronously probes external media CLI tools and `.taggy/local/thumbs/` usage
+    /// when opening Settings so the UI thread never blocks on disk/PATH scans.
+    pub fn refresh_settings_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.settings_probe_epoch = self.settings_probe_epoch.wrapping_add(1);
+        let epoch = self.settings_probe_epoch;
+        let thumbs_path = self
+            .workspace
+            .as_ref()
+            .map(|ws| taggy_core::workspace_fs::thumbs_dir(ws.root()));
+        let need_tools = self.external_tools.is_none();
+
+        if !self.runtime.async_open {
+            if need_tools {
+                self.external_tools = Some(crate::preview::detect_external_tools());
+            }
+            self.thumb_cache_usage = thumbs_path.map(|p| crate::preview::measure_thumbs_cache(&p));
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let tools = need_tools.then(crate::preview::detect_external_tools);
+            let usage = thumbs_path.map(|p| crate::preview::measure_thumbs_cache(&p));
+            let _ = tx.send((tools, usage));
+        });
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok() })
+                .await;
+            let Some((tools, usage)) = res else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.settings_probe_epoch != epoch {
+                    return;
+                }
+                if let Some(t) = tools {
+                    app.external_tools = Some(t);
+                }
+                app.thumb_cache_usage = usage;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Clears files under `.taggy/local/thumbs/` on a background thread without
+    /// touching `taggy.sqlite`, `config.toml`, or `workspace.lock`.
+    pub fn clear_thumbs_cache_action(&mut self, cx: &mut Context<Self>) {
+        if self.clearing_thumbs_cache {
+            return;
+        }
+        let Some(root) = self.workspace.as_ref().map(|ws| ws.root().to_path_buf()) else {
+            return;
+        };
+        let thumbs_path = taggy_core::workspace_fs::thumbs_dir(&root);
+        let open_epoch = self.open_epoch;
+        self.clearing_thumbs_cache = true;
+        cx.notify();
+
+        if !self.runtime.async_open {
+            let remaining = crate::preview::clear_thumbs_cache(&thumbs_path);
+            self.finish_clear_thumbs_cache(remaining, cx);
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let remaining = crate::preview::clear_thumbs_cache(&thumbs_path);
+            let _ = tx.send(remaining);
+        });
+        cx.spawn(async move |this, cx| {
+            let remaining = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.open_epoch != open_epoch {
+                    return;
+                }
+                app.finish_clear_thumbs_cache(remaining.unwrap_or_default(), cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_clear_thumbs_cache(&mut self, remaining: ThumbCacheUsage, cx: &mut Context<Self>) {
+        self.clearing_thumbs_cache = false;
+        self.thumb_cache_usage = Some(remaining);
+        self.preview.cancel_pending_thumbs();
+        self.preview.thumb_paths.clear();
+        self.preview.failed_thumbs.clear();
+        self.preview.pending_thumbs.clear();
+        self.preview.data = None;
+        self.refresh_preview(cx);
+        self.set_flash(FlashSeverity::Info, "Cleared thumbnail cache", cx);
+        cx.notify();
     }
 
     pub fn close_active_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -752,6 +899,7 @@ impl TaggyApp {
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode {
             self.view_mode = mode;
+            self.zoom_dragging = false;
             self.save_ui_prefs();
             cx.notify();
         }
@@ -778,6 +926,39 @@ impl TaggyApp {
     pub fn reset_grid_zoom(&mut self, cx: &mut Context<Self>) {
         if (self.grid_cell_w - GRID_CELL_W).abs() > 0.5 {
             self.grid_cell_w = GRID_CELL_W;
+            self.save_ui_prefs();
+            cx.notify();
+        }
+    }
+
+    pub fn start_zoom_drag(
+        &mut self,
+        mouse_x: f32,
+        track_left: f32,
+        track_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.zoom_dragging = true;
+        self.zoom_track_left = track_left;
+        self.zoom_track_width = track_width.max(1.0);
+        self.grid_cell_w = grid_cell_w_from_track_x(mouse_x, track_left, self.zoom_track_width);
+        cx.notify();
+    }
+
+    pub fn update_zoom_drag(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        if !self.zoom_dragging {
+            return;
+        }
+        let next = grid_cell_w_from_track_x(mouse_x, self.zoom_track_left, self.zoom_track_width);
+        if (next - self.grid_cell_w).abs() > 0.5 {
+            self.grid_cell_w = next;
+            cx.notify();
+        }
+    }
+
+    pub fn finish_zoom_drag(&mut self, cx: &mut Context<Self>) {
+        if self.zoom_dragging {
+            self.zoom_dragging = false;
             self.save_ui_prefs();
             cx.notify();
         }

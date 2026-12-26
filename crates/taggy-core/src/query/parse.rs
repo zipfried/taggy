@@ -154,6 +154,15 @@ impl Workspace {
             }
             return Ok(parsed.into_iter().collect());
         }
+        if let Some(rest) =
+            strip_prefix_ci(tok, "dur:").or_else(|| strip_prefix_ci(tok, "duration:"))
+        {
+            let parsed = parse_duration_filter(rest).map(Term::Duration);
+            if parsed.is_none() && !is_incomplete_filter_value(rest) {
+                warnings.push(format!("Invalid duration filter '{tok}'"));
+            }
+            return Ok(parsed.into_iter().collect());
+        }
         if let Some(rest) = strip_prefix_ci(tok, "res:")
             .or_else(|| strip_prefix_ci(tok, "resolution:"))
             .or_else(|| strip_prefix_ci(tok, "dim:"))
@@ -313,6 +322,7 @@ fn is_incomplete_filter_value(raw: &str) -> bool {
     s.is_empty()
         || matches!(s, ">" | ">=" | "<" | "<=" | "=" | "..")
         || s.ends_with('-')
+        || s.ends_with(':')
         || s.ends_with("..")
 }
 
@@ -657,4 +667,127 @@ fn parse_date_filter(raw: &str) -> Option<RangeFilter<i64>> {
     }
     let op = parse_range_op(s)?;
     range_from_op(op, parse_date_bounds)
+}
+
+/// Parse a duration string into inclusive `(lo_ms, hi_ms)` bounds:
+/// - Unit format: `ms`, `s`, `m`, `h` (single or compound like `1m30s`, `1h2m3s500ms`, or fractional `1.5s`).
+/// - Colon format: `mm:ss` or `hh:mm:ss` (e.g. `01:30`, `1:00:00`).
+/// - Exact-value semantics: values containing `ms` or a fractional part match the exact millisecond
+///   `(ms, ms)`; whole-second / `m` / `h` / colon values match the whole second `(ms, ms + 999)`
+///   so e.g. `dur:10s` matches `[10_000, 10_999]` and `dur:500ms` matches `500` ms exactly.
+pub(super) fn parse_duration_bounds(raw: &str) -> Option<(u64, u64)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').collect();
+        let (h, m, sec): (u64, u64, u64) = match parts.as_slice() {
+            [ms, ss] => {
+                if ms.is_empty()
+                    || ss.is_empty()
+                    || !ms.bytes().all(|b| b.is_ascii_digit())
+                    || !ss.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let m = ms.parse().ok()?;
+                let sec = ss.parse().ok()?;
+                if sec >= 60 {
+                    return None;
+                }
+                (0, m, sec)
+            }
+            [hs, ms, ss] => {
+                if hs.is_empty()
+                    || ms.is_empty()
+                    || ss.is_empty()
+                    || !hs.bytes().all(|b| b.is_ascii_digit())
+                    || !ms.bytes().all(|b| b.is_ascii_digit())
+                    || !ss.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let h = hs.parse().ok()?;
+                let m = ms.parse().ok()?;
+                let sec = ss.parse().ok()?;
+                if m >= 60 || sec >= 60 {
+                    return None;
+                }
+                (h, m, sec)
+            }
+            _ => return None,
+        };
+        let total_ms = h
+            .checked_mul(3_600_000)?
+            .checked_add(m.checked_mul(60_000)?)?
+            .checked_add(sec.checked_mul(1_000)?)?;
+        return Some((total_ms, total_ms.saturating_add(999)));
+    }
+
+    let lower = s.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    let mut total_ms: u64 = 0;
+    let mut exact_ms = false;
+
+    while i < bytes.len() {
+        let num_start = i;
+        let mut saw_dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (!saw_dot && bytes[i] == b'.')) {
+            if bytes[i] == b'.' {
+                saw_dot = true;
+            }
+            i += 1;
+        }
+        let num_s = &lower[num_start..i];
+        if num_s.is_empty() || num_s == "." {
+            return None;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &lower[unit_start..i];
+        let mult: f64 = match unit {
+            "ms" => {
+                exact_ms = true;
+                1.0
+            }
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            _ => return None,
+        };
+        if saw_dot {
+            exact_ms = true;
+            let val: f64 = num_s.parse().ok()?;
+            if !val.is_finite() || val < 0.0 {
+                return None;
+            }
+            let part = (val * mult).round();
+            if !part.is_finite() || part < 0.0 || part >= (u64::MAX as f64) {
+                return None;
+            }
+            total_ms = total_ms.checked_add(part as u64)?;
+        } else {
+            let val: u64 = num_s.parse().ok()?;
+            total_ms = total_ms.checked_add(val.checked_mul(mult as u64)?)?;
+        }
+    }
+
+    if i != bytes.len() {
+        return None;
+    }
+    if exact_ms {
+        Some((total_ms, total_ms))
+    } else {
+        Some((total_ms, total_ms.saturating_add(999)))
+    }
+}
+
+fn parse_duration_filter(raw: &str) -> Option<RangeFilter<u64>> {
+    let op = parse_range_op(raw)?;
+    range_from_op(op, parse_duration_bounds)
 }

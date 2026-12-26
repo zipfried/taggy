@@ -66,6 +66,35 @@ pub(super) fn has_valid_dims_entry<D: MediaDimsLookup + ?Sized>(
     matches!(media_dims.get_dims_entry(rel_path), Some((cs, cm, _)) if cs == sz && cm == mt)
 }
 
+fn valid_cached_duration<D: MediaDimsLookup + ?Sized>(
+    media_dims: &D,
+    rel_path: &str,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+) -> Option<u64> {
+    let (Some(sz), Some(mt)) = (size, mtime_ms) else {
+        return None;
+    };
+    let (cached_sz, cached_mt, dur) = media_dims.get_duration_entry(rel_path)?;
+    if cached_sz == sz && cached_mt == mt {
+        dur
+    } else {
+        None
+    }
+}
+
+pub(super) fn has_valid_duration_entry<D: MediaDimsLookup + ?Sized>(
+    media_dims: &D,
+    rel_path: &str,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+) -> bool {
+    let (Some(sz), Some(mt)) = (size, mtime_ms) else {
+        return false;
+    };
+    matches!(media_dims.get_duration_entry(rel_path), Some((cs, cm, _)) if cs == sz && cm == mt)
+}
+
 pub(super) fn pre_lower_groups(groups: &[Vec<Term>]) -> Vec<Vec<(Term, Option<String>)>> {
     groups
         .iter()
@@ -94,6 +123,7 @@ pub fn eval_groups_in_mem(
     size: Option<u64>,
     mtime_ms: Option<i64>,
     dims: Option<(u32, u32)>,
+    duration_ms: Option<u64>,
 ) -> bool {
     for group in groups {
         if group.is_empty() {
@@ -115,6 +145,9 @@ pub fn eval_groups_in_mem(
             Term::NotExt(exts) => !(kind == EntryKind::File && matches_any_ext(rel_lower, exts)),
             Term::Size(range) => kind == EntryKind::File && size.is_some_and(|s| range.matches(s)),
             Term::ModifiedMs(range) => mtime_ms.is_some_and(|m| range.matches(m)),
+            Term::Duration(range) => {
+                kind == EntryKind::File && duration_ms.is_some_and(|d| range.matches(d))
+            }
             Term::ImageResolution { width, height } => {
                 kind == EntryKind::File
                     && dims.is_some_and(|(w, h)| width.matches(w) && height.matches(h))
@@ -150,6 +183,7 @@ impl Workspace {
         let closure = self.tag_closure_ancestors();
         let scope = spec.dir_scope.as_ref();
         let need_dims = spec.needs_image_dims();
+        let need_duration = spec.needs_duration();
         let mut out = Vec::new();
 
         if spec.requires_managed() {
@@ -170,6 +204,11 @@ impl Workspace {
                 } else {
                     None
                 };
+                let duration_ms = if need_duration && status == EntryStatus::Present {
+                    valid_cached_duration(media_dims, &e.rel_path, size, mtime_ms)
+                } else {
+                    None
+                };
                 let explicit = self.state.active_entry_tags(e.id);
                 let rel_lower = e.rel_path.to_lowercase();
                 if eval_groups_in_mem(
@@ -182,6 +221,7 @@ impl Workspace {
                     size,
                     mtime_ms,
                     dims,
+                    duration_ms,
                 ) {
                     out.push(BrowseItem {
                         entry_id: Some(e.id),
@@ -220,6 +260,11 @@ impl Workspace {
                 } else {
                     None
                 };
+                let duration_ms = if need_duration {
+                    valid_cached_duration(media_dims, &item.rel_path, size, mtime_ms)
+                } else {
+                    None
+                };
                 let rel_lower = item.rel_path.to_lowercase();
                 if eval_groups_in_mem(
                     &lower_groups,
@@ -231,6 +276,7 @@ impl Workspace {
                     size,
                     mtime_ms,
                     dims,
+                    duration_ms,
                 ) {
                     if let Some(eid) = managed_id {
                         seen_entry_ids.insert(eid);
@@ -259,6 +305,11 @@ impl Workspace {
                 } else {
                     None
                 };
+                let duration_ms = if need_duration {
+                    valid_cached_duration(media_dims, &bi.rel_path, bi.size, bi.mtime_ms)
+                } else {
+                    None
+                };
                 let rel_lower = bi.rel_path.to_lowercase();
                 if eval_groups_in_mem(
                     &lower_groups,
@@ -270,6 +321,7 @@ impl Workspace {
                     bi.size,
                     bi.mtime_ms,
                     dims,
+                    duration_ms,
                 ) {
                     if let Some(eid) = bi.entry_id {
                         seen_entry_ids.insert(eid);
@@ -303,6 +355,7 @@ impl Workspace {
                     e.size,
                     e.mtime_ms,
                     None,
+                    None,
                 ) {
                     out.push(BrowseItem {
                         entry_id: Some(e.id),
@@ -335,9 +388,9 @@ impl Workspace {
 
     /// Convenience synchronous query returning truncation metadata and parse warnings.
     pub fn query_output(&self, spec: &QuerySpec) -> Result<QueryOutput> {
-        let media_dims = self.load_media_dims_cache().unwrap_or_default();
+        let media_meta = self.load_media_meta_cache().unwrap_or_default();
         if spec.requires_managed() {
-            return Ok(self.eval_query_output(spec, &[], &HashMap::new(), &media_dims));
+            return Ok(self.eval_query_output(spec, &[], &HashMap::new(), &media_meta));
         }
         let disk_items = scan_workspace_parallel(&self.root, &self.config, &AtomicBool::new(false));
         let mut meta_cache = HashMap::new();
@@ -362,7 +415,7 @@ impl Workspace {
                 meta_cache.insert(rel, (sz, mt));
             }
         }
-        Ok(self.eval_query_output(spec, &disk_items, &meta_cache, &media_dims))
+        Ok(self.eval_query_output(spec, &disk_items, &meta_cache, &media_meta))
     }
 
     /// Convenience synchronous query used by tests and non-UI callers.

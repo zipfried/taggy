@@ -21,6 +21,7 @@ const QUICK_FILTER_CHIPS: &[(&str, &str)] = &[
     ("date:", "date:"),
     ("res:", "res:"),
     ("orientation:", "orientation:"),
+    ("dur:", "dur:"),
 ];
 
 #[cfg(target_os = "macos")]
@@ -419,7 +420,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         this.active_popover = ActivePopover::None;
                         this.active_popover_anchor = None;
                     } else {
-                        this.settings_open = false;
+                        this.dismiss_settings();
                         this.context_menu = None;
                         this.active_popover = ActivePopover::TagChip(tid);
                         this.active_popover_anchor = Some(ev.position());
@@ -634,7 +635,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                         this.active_popover = ActivePopover::None;
                                         this.active_popover_anchor = None;
                                     } else {
-                                        this.settings_open = false;
+                                        this.dismiss_settings();
                                         this.context_menu = None;
                                         this.active_popover = ActivePopover::WorkspaceMenu;
                                         this.active_popover_anchor = Some(ev.position());

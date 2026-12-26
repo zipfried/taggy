@@ -455,3 +455,348 @@ fn collect_unprobed_candidates_streams_lazily_and_stops_at_max_batch() {
         ]
     );
 }
+
+#[test]
+fn duration_filter_parsing_units_colon_ranges_and_warnings() {
+    use super::parse::parse_duration_bounds;
+
+    assert_eq!(parse_duration_bounds("500ms"), Some((500, 500)));
+    assert_eq!(parse_duration_bounds("1.5s"), Some((1_500, 1_500)));
+    assert_eq!(parse_duration_bounds("10s"), Some((10_000, 10_999)));
+    assert_eq!(parse_duration_bounds("2m"), Some((120_000, 120_999)));
+    assert_eq!(parse_duration_bounds("1h"), Some((3_600_000, 3_600_999)));
+    assert_eq!(parse_duration_bounds("1m30s"), Some((90_000, 90_999)));
+    assert_eq!(
+        parse_duration_bounds("1h2m3s500ms"),
+        Some((3_723_500, 3_723_500))
+    );
+    assert_eq!(parse_duration_bounds("01:30"), Some((90_000, 90_999)));
+    assert_eq!(parse_duration_bounds("0:10"), Some((10_000, 10_999)));
+    assert_eq!(
+        parse_duration_bounds("1:00:00"),
+        Some((3_600_000, 3_600_999))
+    );
+    assert_eq!(parse_duration_bounds("1:65"), None);
+    assert_eq!(parse_duration_bounds("1:60:00"), None);
+    assert_eq!(parse_duration_bounds("10"), None);
+    assert_eq!(parse_duration_bounds("abc"), None);
+    assert_eq!(parse_duration_bounds("10x"), None);
+
+    let dir = tempdir().unwrap();
+    let ws = Workspace::init_and_open(dir.path()).unwrap();
+
+    // Case-insensitive `dur:` / `duration:` prefixes, comparators, ranges, compound & colon.
+    let (spec, warns) = ws.parse_query_with_warnings("DUR:<30s").unwrap();
+    assert!(warns.is_empty());
+    assert!(spec.needs_duration());
+    assert!(spec.needs_meta());
+    assert!(!spec.needs_image_dims());
+    assert_eq!(
+        spec.groups,
+        vec![vec![Term::Duration(RangeFilter {
+            min: None,
+            max: Some((30_000, false)),
+        })]]
+    );
+
+    let (spec, warns) = ws.parse_query_with_warnings("DURATION:>=2m").unwrap();
+    assert!(warns.is_empty());
+    assert_eq!(
+        spec.groups,
+        vec![vec![Term::Duration(RangeFilter {
+            min: Some((120_000, true)),
+            max: None,
+        })]]
+    );
+
+    let (spec, warns) = ws.parse_query_with_warnings("dur:500ms..10s").unwrap();
+    assert!(warns.is_empty());
+    assert_eq!(
+        spec.groups,
+        vec![vec![Term::Duration(RangeFilter {
+            min: Some((500, true)),
+            max: Some((10_999, true)),
+        })]]
+    );
+
+    let (spec, warns) = ws.parse_query_with_warnings("dur:10s..1m30s").unwrap();
+    assert!(warns.is_empty());
+    assert_eq!(
+        spec.groups,
+        vec![vec![Term::Duration(RangeFilter {
+            min: Some((10_000, true)),
+            max: Some((90_999, true)),
+        })]]
+    );
+
+    let (spec, warns) = ws.parse_query_with_warnings("dur:0:10..2:00").unwrap();
+    assert!(warns.is_empty());
+    assert_eq!(
+        spec.groups,
+        vec![vec![Term::Duration(RangeFilter {
+            min: Some((10_000, true)),
+            max: Some((120_999, true)),
+        })]]
+    );
+
+    let (spec, warns) = ws.parse_query_with_warnings("dur:>=1:00:00").unwrap();
+    assert!(warns.is_empty());
+    assert_eq!(
+        spec.groups,
+        vec![vec![Term::Duration(RangeFilter {
+            min: Some((3_600_000, true)),
+            max: None,
+        })]]
+    );
+
+    // Invalid syntax warns cleanly and never panics; incomplete typing does not warn.
+    let (bad_spec, bad_warns) = ws.parse_query_with_warnings("dur:bogus").unwrap();
+    assert!(bad_spec.groups.is_empty());
+    assert_eq!(bad_warns.len(), 1);
+    assert!(bad_warns[0].contains("Invalid duration filter"));
+
+    let (bare_spec, bare_warns) = ws.parse_query_with_warnings("dur:15").unwrap();
+    assert!(bare_spec.groups.is_empty());
+    assert_eq!(bare_warns.len(), 1);
+
+    let (_, inc_warns) = ws.parse_query_with_warnings("dur:01:").unwrap();
+    assert!(inc_warns.is_empty());
+    let (_, inc2_warns) = ws.parse_query_with_warnings("dur:10s..").unwrap();
+    assert!(inc2_warns.is_empty());
+    let (empty_dur, empty_warns) = ws.parse_query_with_warnings("dur:").unwrap();
+    assert!(empty_dur.groups.is_empty());
+    assert!(empty_warns.is_empty());
+
+    // Edge cases: zero, colon overflow, integer & float overflow, fractional minutes, inverted range.
+    assert_eq!(parse_duration_bounds("0s"), Some((0, 999)));
+    assert_eq!(parse_duration_bounds("0:00"), Some((0, 999)));
+    assert_eq!(parse_duration_bounds("1:60"), None);
+    assert_eq!(parse_duration_bounds("9999999999999999999h"), None);
+    assert_eq!(parse_duration_bounds("18446744073709551616.0ms"), None);
+    assert_eq!(parse_duration_bounds("1.5m"), Some((90_000, 90_000)));
+    let (inv_spec, inv_warns) = ws.parse_query_with_warnings("dur:10s..5s").unwrap();
+    assert!(inv_warns.is_empty());
+    let inv_hits = ws.eval_query(
+        &inv_spec,
+        &[ScannedItem {
+            rel_path: "a.mp4".into(),
+            kind: EntryKind::File,
+            ino: None,
+        }],
+        &HashMap::from([("a.mp4".to_string(), (10u64, 100i64))]),
+        &crate::db::MediaMetaCache::from([(
+            "a.mp4".to_string(),
+            crate::db::MediaMeta {
+                size: 10,
+                mtime_ms: 100,
+                duration_ms: Some(7_000),
+                ..Default::default()
+            },
+        )]),
+    );
+    assert!(inv_hits.is_empty());
+}
+
+#[test]
+fn duration_query_eval_stale_invalidation_and_video_probe_candidates() {
+    use crate::db::MediaMeta;
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("short.mp4"), b"s").unwrap();
+    std::fs::write(dir.path().join("exact.mp4"), b"e").unwrap();
+    std::fs::write(dir.path().join("long.mp4"), b"l").unwrap();
+    std::fs::write(dir.path().join("stale.mp4"), b"x").unwrap();
+    std::fs::write(dir.path().join("unprobed.mp4"), b"u").unwrap();
+    std::fs::write(dir.path().join("unavailable.mp4"), b"n").unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"t").unwrap();
+
+    let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+    let disk_items = scan_workspace_parallel(ws.root(), ws.config(), &AtomicBool::new(false));
+    let mut meta_cache = HashMap::new();
+    for name in [
+        "short.mp4",
+        "exact.mp4",
+        "long.mp4",
+        "stale.mp4",
+        "unprobed.mp4",
+        "unavailable.mp4",
+        "notes.txt",
+    ] {
+        meta_cache.insert(name.to_string(), (100u64, 1000i64));
+    }
+
+    let mut media_meta = crate::db::MediaMetaCache::new();
+    media_meta.insert(
+        "short.mp4".into(),
+        MediaMeta {
+            size: 100,
+            mtime_ms: 1000,
+            duration_ms: Some(500),
+            ..Default::default()
+        },
+    );
+    media_meta.insert(
+        "exact.mp4".into(),
+        MediaMeta {
+            size: 100,
+            mtime_ms: 1000,
+            duration_ms: Some(10_450),
+            ..Default::default()
+        },
+    );
+    media_meta.insert(
+        "long.mp4".into(),
+        MediaMeta {
+            size: 100,
+            mtime_ms: 1000,
+            duration_ms: Some(125_000),
+            ..Default::default()
+        },
+    );
+    // Stale mtime (999 != 1000) must not match.
+    media_meta.insert(
+        "stale.mp4".into(),
+        MediaMeta {
+            size: 100,
+            mtime_ms: 999,
+            duration_ms: Some(500),
+            ..Default::default()
+        },
+    );
+    // Already probed with unavailable duration (matches size/mtime).
+    media_meta.insert(
+        "unavailable.mp4".into(),
+        MediaMeta {
+            size: 100,
+            mtime_ms: 1000,
+            duration_ms: None,
+            ..Default::default()
+        },
+    );
+
+    let eval_names = |q: &str| -> Vec<String> {
+        let spec = ws.parse_query(q).unwrap();
+        ws.eval_query(&spec, &disk_items, &meta_cache, &media_meta)
+            .into_iter()
+            .map(|b| b.rel_path)
+            .collect()
+    };
+
+    assert_eq!(eval_names("dur:500ms"), vec!["short.mp4"]);
+    assert_eq!(eval_names("dur:10s"), vec!["exact.mp4"]);
+    assert_eq!(eval_names("dur:<30s"), vec!["exact.mp4", "short.mp4"]);
+    assert_eq!(eval_names("dur:>=2m"), vec!["long.mp4"]);
+    assert_eq!(eval_names("dur:0:01..02:00"), vec!["exact.mp4"]);
+
+    // Verify synchronous `ws.query()` reads `duration_ms` from SQLite `local_media_meta`.
+    let sz_short = std::fs::metadata(dir.path().join("short.mp4"))
+        .unwrap()
+        .len();
+    let mt_short = std::fs::metadata(dir.path().join("short.mp4"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    ws.upsert_media_meta(&[(
+        "short.mp4".into(),
+        MediaMeta {
+            size: sz_short,
+            mtime_ms: mt_short,
+            width: Some(64),
+            height: Some(64),
+            duration_ms: Some(1_000),
+        },
+    )])
+    .unwrap();
+    let sync_hits: Vec<String> = ws
+        .query(&ws.parse_query("dur:1s").unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|b| b.rel_path)
+        .collect();
+    assert_eq!(sync_hits, vec!["short.mp4"]);
+
+    // `collect_unprobed_candidates_with_videos` returns only `unprobed.mp4` and `stale.mp4`
+    // (skips `short`/`exact`/`long` with valid duration, `unavailable` already probed, and `notes.txt`).
+    let dur_spec = ws.parse_query("dur:<30s").unwrap();
+    let mut to_probe = ws.collect_unprobed_candidates_with_videos(
+        &dur_spec,
+        &disk_items,
+        &meta_cache,
+        &media_meta,
+        |_| false,
+        |p| p.ends_with(".mp4"),
+        100,
+    );
+    to_probe.sort();
+    assert_eq!(to_probe, vec!["stale.mp4", "unprobed.mp4"]);
+
+    // Also works on `requires_managed()` queries with tags.
+    let vid_tag = ws.create_tag(None, "clip", None).unwrap();
+    ws.tag_path("unprobed.mp4", EntryKind::File, vid_tag)
+        .unwrap();
+    ws.tag_path("short.mp4", EntryKind::File, vid_tag).unwrap();
+    let managed_spec = ws.parse_query("clip dur:<30s").unwrap();
+    let managed_probe = ws.collect_unprobed_candidates_with_videos(
+        &managed_spec,
+        &disk_items,
+        &meta_cache,
+        &media_meta,
+        |_| false,
+        |p| p.ends_with(".mp4"),
+        100,
+    );
+    assert_eq!(managed_probe, vec!["unprobed.mp4"]);
+
+    // Combined `res:` + `dur:` collects both unprobed images and unprobed videos,
+    // and matches only videos whose cached dims and duration both satisfy the query.
+    let mut combined_items = disk_items.clone();
+    combined_items.push(ScannedItem {
+        rel_path: "unprobed.png".into(),
+        kind: EntryKind::File,
+        ino: None,
+    });
+    let mut combined_meta = meta_cache.clone();
+    combined_meta.insert("unprobed.png".into(), (50, 1000));
+    let mut combined_media = media_meta.clone();
+    combined_media.insert(
+        "exact.mp4".into(),
+        MediaMeta {
+            size: 100,
+            mtime_ms: 1000,
+            width: Some(1920),
+            height: Some(1080),
+            duration_ms: Some(10_450),
+        },
+    );
+    let combined_spec = ws.parse_query("res:>=1920x1080 dur:<30s").unwrap();
+    assert!(combined_spec.needs_image_dims());
+    assert!(combined_spec.needs_duration());
+    let mut combined_probe = ws.collect_unprobed_candidates_with_videos(
+        &combined_spec,
+        &combined_items,
+        &combined_meta,
+        &combined_media,
+        |p| p.ends_with(".png"),
+        |p| p.ends_with(".mp4"),
+        100,
+    );
+    combined_probe.sort();
+    assert_eq!(
+        combined_probe,
+        vec!["stale.mp4", "unprobed.mp4", "unprobed.png"]
+    );
+    let combined_hits: Vec<String> = ws
+        .eval_query(
+            &combined_spec,
+            &combined_items,
+            &combined_meta,
+            &combined_media,
+        )
+        .into_iter()
+        .map(|b| b.rel_path)
+        .collect();
+    assert_eq!(combined_hits, vec!["exact.mp4"]);
+}

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once, OnceLock};
 
 pub use cache::{
-    DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, ThumbEvictionCounter,
-    evict_thumbs_cache_if_needed,
+    DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, ThumbCacheUsage, ThumbEvictionCounter,
+    clear_thumbs_cache, evict_thumbs_cache_if_needed, measure_thumbs_cache,
 };
 pub use image::{
     ensure_thumbnail, load_lightbox_image_in_workspace, load_preview_in_workspace,
@@ -22,7 +22,7 @@ pub use image::{
 };
 #[cfg(target_os = "linux")]
 pub use process::run_command_with_timeout;
-pub use video::{ensure_video_thumbnail, format_duration};
+pub use video::{ensure_video_thumbnail, format_duration, format_duration_ms, probe_video_meta};
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 16 * 1024;
 const PREVIEW_VIDEO_MAX_DIM: u32 = 640;
@@ -39,7 +39,54 @@ pub enum PreviewKind {
 static INIT_DECODERS: Once = Once::new();
 static TOOL_CACHE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
 
-fn tool_available(name: &'static str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalToolInfo {
+    pub name: &'static str,
+    pub role: &'static str,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalToolsStatus {
+    pub tools: Vec<ExternalToolInfo>,
+}
+
+impl ExternalToolsStatus {
+    pub fn available_count(&self) -> usize {
+        self.tools.iter().filter(|t| t.available).count()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.tools.len()
+    }
+}
+
+/// Detect optional external media CLI tools on `PATH` (cached per tool name).
+/// Run on a background thread when opening Settings to avoid blocking the UI.
+pub fn detect_external_tools() -> ExternalToolsStatus {
+    let defs: &[(&'static str, &'static str)] = &[
+        ("ffmpeg", "Video thumbnails & decoding"),
+        ("ffprobe", "Video duration & dimensions"),
+        ("ffmpegthumbnailer", "Fast video poster generation"),
+        ("magick", "RAW / HEIC / AVIF image decoding"),
+        ("djxl", "JPEG XL fallback decoding"),
+        #[cfg(target_os = "macos")]
+        ("sips", "macOS native image conversion"),
+        #[cfg(target_os = "macos")]
+        ("qlmanage", "macOS QuickLook thumbnails"),
+    ];
+    let tools = defs
+        .iter()
+        .map(|&(name, role)| ExternalToolInfo {
+            name,
+            role,
+            available: tool_available(name),
+        })
+        .collect();
+    ExternalToolsStatus { tools }
+}
+
+pub(crate) fn tool_available(name: &'static str) -> bool {
     let cache = TOOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some(&ok) = guard.get(name)

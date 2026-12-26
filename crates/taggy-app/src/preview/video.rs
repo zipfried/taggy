@@ -99,12 +99,12 @@ pub fn ensure_video_thumbnail(
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(super) struct VideoMeta {
-    pub(super) duration_secs: Option<f32>,
-    pub(super) dimensions: Option<(u32, u32)>,
+pub struct VideoMeta {
+    pub duration_secs: Option<f32>,
+    pub dimensions: Option<(u32, u32)>,
 }
 
-pub(super) fn probe_video_meta(abs_path: &Path) -> Option<VideoMeta> {
+pub fn probe_video_meta(abs_path: &Path) -> Option<VideoMeta> {
     if !tool_available("ffprobe") {
         return None;
     }
@@ -147,7 +147,16 @@ pub(super) fn probe_video_meta(abs_path: &Path) -> Option<VideoMeta> {
 
 pub fn format_duration(secs: f32) -> String {
     let s = secs.max(0.0).round() as u32;
-    let m = s / 60;
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
     let rem = s % 60;
-    format!("{m:02}:{rem:02}")
+    if h > 0 {
+        format!("{h}:{m:02}:{rem:02}")
+    } else {
+        format!("{m:02}:{rem:02}")
+    }
+}
+
+pub fn format_duration_ms(ms: u64) -> String {
+    format_duration(ms as f32 / 1000.0)
 }

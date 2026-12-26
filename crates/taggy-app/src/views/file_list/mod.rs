@@ -1,6 +1,6 @@
 mod empty;
 mod grid;
-mod list;
+pub(crate) mod list;
 
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::{

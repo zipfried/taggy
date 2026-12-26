@@ -85,19 +85,19 @@ fn render_list_header(
         SortOrder::NameDesc => " ↓",
         _ => "",
     };
-    let size_ind = if sort_order == SortOrder::SizeDesc {
-        " ↓"
-    } else {
-        ""
+    let size_ind = match sort_order {
+        SortOrder::SizeAsc => " ↑",
+        SortOrder::SizeDesc => " ↓",
+        _ => "",
     };
-    let date_ind = if sort_order == SortOrder::ModifiedDesc {
-        " ↓"
-    } else {
-        ""
+    let date_ind = match sort_order {
+        SortOrder::ModifiedAsc => " ↑",
+        SortOrder::ModifiedDesc => " ↓",
+        _ => "",
     };
     let name_active = matches!(sort_order, SortOrder::NameAsc | SortOrder::NameDesc);
-    let size_active = sort_order == SortOrder::SizeDesc;
-    let date_active = sort_order == SortOrder::ModifiedDesc;
+    let size_active = matches!(sort_order, SortOrder::SizeAsc | SortOrder::SizeDesc);
+    let date_active = matches!(sort_order, SortOrder::ModifiedAsc | SortOrder::ModifiedDesc);
 
     div()
         .id("list-col-header")
@@ -128,10 +128,7 @@ fn render_list_header(
                 .hover(move |s| s.text_color(p.text_primary))
                 .child(format!("Name{name_ind}"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let next = match this.sort_order {
-                        SortOrder::NameAsc => SortOrder::NameDesc,
-                        _ => SortOrder::NameAsc,
-                    };
+                    let next = toggle_name_sort(this.sort_order);
                     this.set_sort_order(next, cx);
                 })),
         )
@@ -161,11 +158,7 @@ fn render_list_header(
                     .hover(move |s| s.text_color(p.text_primary))
                     .child(format!("Size{size_ind}"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let next = if this.sort_order == SortOrder::SizeDesc {
-                            SortOrder::NameAsc
-                        } else {
-                            SortOrder::SizeDesc
-                        };
+                        let next = toggle_size_sort(this.sort_order);
                         this.set_sort_order(next, cx);
                     })),
             )
@@ -187,15 +180,32 @@ fn render_list_header(
                     .hover(move |s| s.text_color(p.text_primary))
                     .child(format!("Modified{date_ind}"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let next = if this.sort_order == SortOrder::ModifiedDesc {
-                            SortOrder::NameAsc
-                        } else {
-                            SortOrder::ModifiedDesc
-                        };
+                        let next = toggle_modified_sort(this.sort_order);
                         this.set_sort_order(next, cx);
                     })),
             )
         })
+}
+
+pub(crate) fn toggle_name_sort(current: SortOrder) -> SortOrder {
+    match current {
+        SortOrder::NameAsc => SortOrder::NameDesc,
+        _ => SortOrder::NameAsc,
+    }
+}
+
+pub(crate) fn toggle_size_sort(current: SortOrder) -> SortOrder {
+    match current {
+        SortOrder::SizeDesc => SortOrder::SizeAsc,
+        _ => SortOrder::SizeDesc,
+    }
+}
+
+pub(crate) fn toggle_modified_sort(current: SortOrder) -> SortOrder {
+    match current {
+        SortOrder::ModifiedDesc => SortOrder::ModifiedAsc,
+        _ => SortOrder::ModifiedDesc,
+    }
 }
 
 pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {

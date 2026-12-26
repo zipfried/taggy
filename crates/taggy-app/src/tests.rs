@@ -3303,3 +3303,132 @@ fn runtime_config_defaults_and_watcher_start_failure_surfaces_warning(cx: &mut T
         assert!(flash.message.contains("inotify instance limit reached"));
     });
 }
+
+#[test]
+fn wp2_header_sort_toggles_cover_all_six_orders() {
+    use crate::views::file_list::list::{toggle_modified_sort, toggle_name_sort, toggle_size_sort};
+    use taggy_core::SortOrder;
+
+    assert_eq!(toggle_name_sort(SortOrder::NameAsc), SortOrder::NameDesc);
+    assert_eq!(toggle_name_sort(SortOrder::NameDesc), SortOrder::NameAsc);
+    assert_eq!(toggle_name_sort(SortOrder::SizeDesc), SortOrder::NameAsc);
+
+    assert_eq!(toggle_size_sort(SortOrder::NameAsc), SortOrder::SizeDesc);
+    assert_eq!(toggle_size_sort(SortOrder::SizeDesc), SortOrder::SizeAsc);
+    assert_eq!(toggle_size_sort(SortOrder::SizeAsc), SortOrder::SizeDesc);
+
+    assert_eq!(
+        toggle_modified_sort(SortOrder::NameAsc),
+        SortOrder::ModifiedDesc
+    );
+    assert_eq!(
+        toggle_modified_sort(SortOrder::ModifiedDesc),
+        SortOrder::ModifiedAsc
+    );
+    assert_eq!(
+        toggle_modified_sort(SortOrder::ModifiedAsc),
+        SortOrder::ModifiedDesc
+    );
+}
+
+#[gpui_kit::test]
+fn wp2_ui_prefs_sort_order_round_trip(cx: &mut TestAppContext) {
+    use taggy_core::SortOrder;
+
+    let app = setup(cx, None);
+    let cases = [
+        (SortOrder::NameAsc, "name"),
+        (SortOrder::NameDesc, "name_desc"),
+        (SortOrder::SizeAsc, "size_asc"),
+        (SortOrder::SizeDesc, "size"),
+        (SortOrder::ModifiedAsc, "modified_asc"),
+        (SortOrder::ModifiedDesc, "date"),
+    ];
+    app.update(cx, |app, cx| {
+        for (order, expected) in cases {
+            app.set_sort_order(order, cx);
+            assert_eq!(app.ui_prefs.sort_order, expected);
+        }
+    });
+}
+
+#[test]
+fn wp3_lightbox_header_meta_formatting() {
+    use crate::views::lightbox::format_lightbox_header_meta;
+
+    assert_eq!(
+        format_lightbox_header_meta(true, false, Some((1920, 1080)), None, None),
+        Some("1920 × 1080".to_string())
+    );
+    assert_eq!(
+        format_lightbox_header_meta(true, false, None, None, None),
+        None
+    );
+    assert_eq!(
+        format_lightbox_header_meta(true, false, Some((0, 0)), None, None),
+        None
+    );
+    assert_eq!(
+        format_lightbox_header_meta(false, true, None, Some((0, 720)), None),
+        None
+    );
+    assert_eq!(
+        format_lightbox_header_meta(false, true, None, Some((1920, 1080)), Some(84_000)),
+        Some("1920 × 1080 · 01:24".to_string())
+    );
+    assert_eq!(
+        format_lightbox_header_meta(false, true, None, None, Some(3_661_000)),
+        Some("1:01:01".to_string())
+    );
+    assert_eq!(
+        format_lightbox_header_meta(false, true, None, Some((1280, 720)), None),
+        Some("1280 × 720".to_string())
+    );
+    assert_eq!(
+        format_lightbox_header_meta(false, true, None, None, None),
+        None
+    );
+    assert_eq!(
+        format_lightbox_header_meta(false, false, Some((100, 100)), Some((100, 100)), Some(1000)),
+        None
+    );
+}
+
+#[test]
+fn wp4_zoom_track_ratio_and_clamp() {
+    use crate::state::grid_cell_w_from_track_x;
+    use crate::theme::{GRID_CELL_MAX_W, GRID_CELL_MIN_W};
+
+    let min_w = grid_cell_w_from_track_x(0.0, 100.0, 56.0);
+    let max_w = grid_cell_w_from_track_x(500.0, 100.0, 56.0);
+    let mid_w = grid_cell_w_from_track_x(128.0, 100.0, 56.0);
+    assert!((min_w - GRID_CELL_MIN_W).abs() < 0.01);
+    assert!((max_w - GRID_CELL_MAX_W).abs() < 0.01);
+    let expected_mid = (GRID_CELL_MIN_W + GRID_CELL_MAX_W) * 0.5;
+    assert!((mid_w - expected_mid).abs() < 0.01);
+}
+
+#[test]
+fn wp5_eager_hash_options_preserves_custom_values() {
+    use crate::views::statusbar::eager_hash_options;
+
+    let presets = eager_hash_options(64);
+    assert_eq!(presets.len(), 4);
+
+    let custom_128 = eager_hash_options(128);
+    assert_eq!(custom_128.len(), 5);
+    assert!(custom_128.contains(&(128, "128M".to_string())));
+
+    let custom_2g = eager_hash_options(2048);
+    assert_eq!(custom_2g.len(), 5);
+    assert!(custom_2g.contains(&(2048, "2G".to_string())));
+}
+
+#[test]
+fn wp5_detect_external_tools_reports_expected_entries() {
+    let status = crate::preview::detect_external_tools();
+    assert!(status.total_count() >= 5);
+    assert!(status.tools.iter().any(|t| t.name == "ffmpeg"));
+    assert!(status.tools.iter().any(|t| t.name == "ffprobe"));
+    assert!(status.available_count() <= status.total_count());
+}

@@ -4,7 +4,10 @@ use crate::domain::{EntryKind, EntryStatus};
 use crate::scanner::ScannedItem;
 use crate::workspace::Workspace;
 
-use super::eval::{eval_groups_in_mem, has_valid_dims_entry, matches_dir_scope, pre_lower_groups};
+use super::eval::{
+    eval_groups_in_mem, has_valid_dims_entry, has_valid_duration_entry, matches_dir_scope,
+    pre_lower_groups,
+};
 use super::{MediaDimsLookup, QuerySpec, SortOrder, Term};
 
 impl Workspace {
@@ -20,9 +23,37 @@ impl Workspace {
         is_image: impl Fn(&str) -> bool,
         max_batch: usize,
     ) -> Vec<String> {
+        self.collect_unprobed_candidates_with_videos(
+            spec,
+            disk_items,
+            meta_cache,
+            media_dims,
+            is_image,
+            |_| false,
+            max_batch,
+        )
+    }
+
+    /// Identify candidate relative paths that still need filesystem stat, image header dimension
+    /// probing, and/or video duration probing to evaluate `spec` accurately.
+    ///
+    /// Entries whose cached `(size, mtime_ms)` matches `media_dims` are skipped (including rows
+    /// where `duration_ms` is `None`, which represent already-probed/unavailable files).
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_unprobed_candidates_with_videos<D: MediaDimsLookup + ?Sized>(
+        &self,
+        spec: &QuerySpec,
+        disk_items: &[ScannedItem],
+        meta_cache: &HashMap<String, (u64, i64)>,
+        media_dims: &D,
+        is_image: impl Fn(&str) -> bool,
+        is_video: impl Fn(&str) -> bool,
+        max_batch: usize,
+    ) -> Vec<String> {
         let need_meta = spec.needs_meta();
         let need_dims = spec.needs_image_dims();
-        if !need_meta && !need_dims {
+        let need_duration = spec.needs_duration();
+        if !need_meta && !need_dims && !need_duration {
             return Vec::new();
         }
         let mut to_probe = Vec::new();
@@ -34,7 +65,7 @@ impl Workspace {
         let scope = spec.dir_scope.as_ref();
 
         if spec.requires_managed() {
-            if !need_dims {
+            if !need_dims && !need_duration {
                 return Vec::new();
             }
             for e in self.state.entries.values() {
@@ -45,17 +76,20 @@ impl Workspace {
                     .state
                     .entry_status(e.id)
                     .unwrap_or(EntryStatus::Missing);
-                if status != EntryStatus::Present
-                    || !matches_dir_scope(&e.rel_path, scope)
-                    || !is_image(&e.rel_path)
-                {
+                if status != EntryStatus::Present || !matches_dir_scope(&e.rel_path, scope) {
                     continue;
                 }
                 let (sz, mt) = meta_cache
                     .get(&e.rel_path)
                     .map(|&(s, m)| (Some(s), Some(m)))
                     .unwrap_or((e.size, e.mtime_ms));
-                if !has_valid_dims_entry(media_dims, &e.rel_path, sz, mt) {
+                let missing_dims = need_dims
+                    && is_image(&e.rel_path)
+                    && !has_valid_dims_entry(media_dims, &e.rel_path, sz, mt);
+                let missing_duration = need_duration
+                    && is_video(&e.rel_path)
+                    && !has_valid_duration_entry(media_dims, &e.rel_path, sz, mt);
+                if missing_dims || missing_duration {
                     to_probe.push(e.rel_path.clone());
                     if to_probe.len() >= max_batch {
                         break;
@@ -85,6 +119,7 @@ impl Workspace {
                     None,
                     None,
                     None,
+                    None,
                 ) {
                     return false;
                 }
@@ -94,7 +129,11 @@ impl Workspace {
                 && kind == EntryKind::File
                 && is_image(rel)
                 && !has_valid_dims_entry(media_dims, rel, sz, mt);
-            if missing_meta || missing_dims {
+            let missing_duration = need_duration
+                && kind == EntryKind::File
+                && is_video(rel)
+                && !has_valid_duration_entry(media_dims, rel, sz, mt);
+            if missing_meta || missing_dims || missing_duration {
                 to_probe.push(rel.to_string());
                 if to_probe.len() >= max_batch {
                     return true;

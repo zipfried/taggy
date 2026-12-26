@@ -9,7 +9,7 @@ use gpui_kit::{
 use taggy_core::EntryKind;
 
 use crate::model::{FlashSeverity, ModalKind};
-use crate::preview::{PreviewData, PreviewKind, format_duration};
+use crate::preview::{PreviewData, PreviewKind, format_duration, format_duration_ms};
 use crate::state::{LightboxZoom, TaggyApp};
 use crate::theme::{ThemePalette, palette, rgba_f, tag_color_for};
 use crate::views::components::{tag_pill, text_tooltip};
@@ -43,6 +43,19 @@ pub fn render_lightbox(
         app.preview.data.clone()
     } else {
         None
+    };
+    let preview_video_meta = match preview_data.as_ref() {
+        Some(PreviewData::Video {
+            dimensions,
+            duration_secs,
+            ..
+        }) => (
+            *dimensions,
+            duration_secs
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .map(|d| (d as f64 * 1000.0).round() as u64),
+        ),
+        _ => (None, None),
     };
     let eid = item.entry_id;
 
@@ -316,6 +329,15 @@ pub fn render_lightbox(
             .into_any_element()
     };
 
+    let cached_media = app.index.media_meta_cache.get(&rel).copied().filter(|m| {
+        item.size.is_none_or(|sz| m.size == sz) && item.mtime_ms.is_none_or(|mt| m.mtime_ms == mt)
+    });
+    let (video_dims, video_dur_ms) = match cached_media {
+        Some(m) => (m.width.zip(m.height), m.duration_ms),
+        None => preview_video_meta,
+    };
+    let header_meta =
+        format_lightbox_header_meta(is_image, is_video, lb_dims, video_dims, video_dur_ms);
     let open_header_abs = abs_path;
 
     Some(
@@ -352,6 +374,7 @@ pub fn render_lightbox(
                             .flex_1()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(fg_light)
@@ -364,7 +387,16 @@ pub fn render_lightbox(
                                     .text_size(px(11.5))
                                     .text_color(fg_muted)
                                     .child(format!("{} / {}", cur_idx + 1, total.max(1))),
-                            ),
+                            )
+                            .when_some(header_meta, |el, meta| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(fg_muted)
+                                        .child(format!("· {meta}")),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -625,4 +657,32 @@ pub fn render_lightbox(
             )
             .into_any_element(),
     )
+}
+
+/// Formats quiet lightbox header metadata (image dimensions or video dims/duration).
+pub(crate) fn format_lightbox_header_meta(
+    is_image: bool,
+    is_video: bool,
+    lb_dims: Option<(u32, u32)>,
+    video_dims: Option<(u32, u32)>,
+    video_duration_ms: Option<u64>,
+) -> Option<String> {
+    if is_image {
+        return lb_dims
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| format!("{w} × {h}"));
+    }
+    if is_video {
+        let dims = video_dims
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| format!("{w} × {h}"));
+        let dur = video_duration_ms.map(format_duration_ms);
+        return match (dims, dur) {
+            (Some(d), Some(t)) => Some(format!("{d} · {t}")),
+            (Some(d), None) => Some(d),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+    }
+    None
 }

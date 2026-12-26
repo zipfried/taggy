@@ -2,17 +2,19 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px,
 };
 use taggy_core::SortOrder;
 
 use crate::app_config::ThemePreference;
-use crate::model::{FlashSeverity, ViewMode};
+use crate::model::{FlashSeverity, ViewMode, format_bytes};
 use crate::state::TaggyApp;
 use crate::theme::{GRID_CELL_MAX_W, GRID_CELL_MIN_W, GRID_ZOOM_STEP, STATUSBAR_H, palette};
 use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
 use crate::views::icons::{FILL_COVER_ICON_SVG, FIT_CONTAIN_ICON_SVG, SETTINGS_ICON_SVG};
+
+const ZOOM_TRACK_W: f32 = 56.0;
 
 #[cfg(target_os = "macos")]
 const MOD: &str = "⌘";
@@ -52,11 +54,23 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
         format!("{} items", format_count(item_count))
     };
 
-    let sort_label = match sort_order {
-        SortOrder::NameAsc => "A-Z",
-        SortOrder::NameDesc => "Z-A",
-        SortOrder::SizeDesc => "Size",
-        SortOrder::ModifiedDesc => "Date",
+    let name_active = matches!(sort_order, SortOrder::NameAsc | SortOrder::NameDesc);
+    let size_active = matches!(sort_order, SortOrder::SizeAsc | SortOrder::SizeDesc);
+    let date_active = matches!(sort_order, SortOrder::ModifiedAsc | SortOrder::ModifiedDesc);
+    let name_ind = match sort_order {
+        SortOrder::NameAsc => " ↑",
+        SortOrder::NameDesc => " ↓",
+        _ => "",
+    };
+    let size_ind = match sort_order {
+        SortOrder::SizeAsc => " ↑",
+        SortOrder::SizeDesc => " ↓",
+        _ => "",
+    };
+    let date_ind = match sort_order {
+        SortOrder::ModifiedAsc => " ↑",
+        SortOrder::ModifiedDesc => " ↓",
+        _ => "",
     };
 
     let zoom_out_kbd = format!("{MOD}-");
@@ -142,21 +156,59 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                     .gap_2()
                     .child(
                         div()
-                            .id("btn-sort-order")
+                            .id("sort-strip")
                             .flex()
                             .items_center()
-                            .px(px(6.0))
-                            .h(px(20.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(p.text_secondary)
-                            .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
-                            .tooltip(text_tooltip("Cycle sort order (A-Z / Z-A / Size / Date)"))
-                            .child(sort_label)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_sort_order(cx);
-                            })),
+                            .gap(px(2.0))
+                            .children(
+                                [
+                                    ("btn-sort-name", "Name", name_active, name_ind, 0u8),
+                                    ("btn-sort-size", "Size", size_active, size_ind, 1u8),
+                                    ("btn-sort-date", "Date", date_active, date_ind, 2u8),
+                                ]
+                                .into_iter()
+                                .map(
+                                    |(id, label, active, ind, kind)| {
+                                        div()
+                                            .id(id)
+                                            .flex()
+                                            .items_center()
+                                            .px(px(5.0))
+                                            .h(px(20.0))
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .text_color(if active {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .hover(move |s| {
+                                                s.bg(p.control_hover).text_color(p.text_primary)
+                                            })
+                                            .child(format!("{label}{ind}"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let next = match kind {
+                                                    0 => match this.sort_order {
+                                                        SortOrder::NameAsc => SortOrder::NameDesc,
+                                                        _ => SortOrder::NameAsc,
+                                                    },
+                                                    1 => match this.sort_order {
+                                                        SortOrder::SizeDesc => SortOrder::SizeAsc,
+                                                        _ => SortOrder::SizeDesc,
+                                                    },
+                                                    _ => match this.sort_order {
+                                                        SortOrder::ModifiedDesc => {
+                                                            SortOrder::ModifiedAsc
+                                                        }
+                                                        _ => SortOrder::ModifiedDesc,
+                                                    },
+                                                };
+                                                this.set_sort_order(next, cx);
+                                            }))
+                                    },
+                                ),
+                            ),
                     )
                     .child(
                         div()
@@ -228,25 +280,87 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                                     ))
                                     .child("−"),
                             )
-                            .child(
+                            .child({
+                                let track_bounds = app.zoom_track_bounds.clone();
                                 div()
                                     .id("grid-zoom-track")
+                                    .group("zoom-track")
                                     .relative()
-                                    .w(px(56.0))
-                                    .h(px(4.0))
-                                    .rounded_full()
-                                    .bg(p.border_control)
+                                    .flex()
+                                    .items_center()
+                                    .w(px(ZOOM_TRACK_W))
+                                    .h(px(16.0))
+                                    .cursor_pointer()
+                                    .tooltip(text_tooltip(format!(
+                                        "Thumbnail size: {}px",
+                                        cell_w.round() as u32
+                                    )))
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                track_bounds.set(Some((
+                                                    bounds.origin.x.into(),
+                                                    bounds.size.width.into(),
+                                                )));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            if ev.click_count >= 2 {
+                                                this.reset_grid_zoom(cx);
+                                            } else if let Some((track_left, track_w)) =
+                                                this.zoom_track_bounds.get()
+                                            {
+                                                this.start_zoom_drag(
+                                                    ev.position.x.into(),
+                                                    track_left,
+                                                    track_w,
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                    )
                                     .child(
                                         div()
-                                            .absolute()
-                                            .left_0()
-                                            .top_0()
-                                            .bottom_0()
-                                            .w(px(56.0 * zoom_frac))
+                                            .relative()
+                                            .w(px(ZOOM_TRACK_W))
+                                            .h(px(4.0))
                                             .rounded_full()
-                                            .bg(p.accent),
-                                    ),
-                            )
+                                            .bg(p.border_control)
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .w(px(ZOOM_TRACK_W * zoom_frac))
+                                                    .rounded_full()
+                                                    .bg(p.accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(ZOOM_TRACK_W * zoom_frac - 4.0))
+                                                    .top(px(-2.0))
+                                                    .w(px(8.0))
+                                                    .h(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(p.accent)
+                                                    .opacity(if app.zoom_dragging {
+                                                        1.0
+                                                    } else {
+                                                        0.0
+                                                    })
+                                                    .group_hover("zoom-track", |s| s.opacity(1.0)),
+                                            ),
+                                    )
+                            })
                             .child(
                                 div()
                                     .id("btn-grid-zoom-in")
@@ -410,6 +524,11 @@ pub fn render_settings_popover(
     let theme_pref = app.theme_pref;
     let has_ws = app.workspace.is_some();
     let hash_mb = app.eager_hash_mb;
+    let hash_options = eager_hash_options(hash_mb);
+    let cache_usage = app.thumb_cache_usage;
+    let clearing_cache = app.clearing_thumbs_cache;
+    let tools_expanded = app.settings_tools_expanded;
+    let external_tools = app.external_tools.as_ref();
 
     Some(
         div()
@@ -556,47 +675,103 @@ pub fn render_settings_popover(
                                         .text_color(p.text_muted)
                                         .child("Eager hash limit"),
                                 )
+                                .child(div().flex().items_center().gap_1().children(
+                                    hash_options.into_iter().map(|(mb, label)| {
+                                        let active = hash_mb == mb;
+                                        div()
+                                            .id(SharedString::from(format!("hash-limit-{mb}")))
+                                            .flex_1()
+                                            .h(px(22.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(3.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .bg(if active { p.accent_subtle } else { p.control })
+                                            .border_1()
+                                            .border_color(if active {
+                                                p.accent
+                                            } else {
+                                                p.border_hairline
+                                            })
+                                            .text_color(if active {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.eager_hash_mb = mb;
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ))
                                 .child(
-                                    div().flex().items_center().gap_1().children(
-                                        [(16_u64, "16M"), (64, "64M"), (256, "256M"), (1024, "1G")]
-                                            .into_iter()
-                                            .map(|(mb, label)| {
-                                                let active = hash_mb == mb;
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "hash-limit-{mb}"
-                                                    )))
-                                                    .flex_1()
-                                                    .h(px(22.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(px(3.0))
-                                                    .cursor_pointer()
-                                                    .text_size(px(11.0))
-                                                    .bg(if active {
-                                                        p.accent_subtle
-                                                    } else {
-                                                        p.control
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if active {
-                                                        p.accent
-                                                    } else {
-                                                        p.border_hairline
-                                                    })
-                                                    .text_color(if active {
-                                                        p.accent
-                                                    } else {
-                                                        p.text_secondary
-                                                    })
-                                                    .child(label)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.eager_hash_mb = mb;
-                                                        cx.notify();
-                                                    }))
-                                            }),
-                                    ),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_muted)
+                                                        .child("Thumbnail cache"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.text_secondary)
+                                                        .child(format_thumb_cache_label(
+                                                            cache_usage,
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-clear-thumbs-cache")
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .h(px(20.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(3.0))
+                                                .text_size(px(11.0))
+                                                .border_1()
+                                                .border_color(p.border_hairline)
+                                                .bg(p.control)
+                                                .text_color(if clearing_cache {
+                                                    p.text_muted
+                                                } else {
+                                                    p.text_secondary
+                                                })
+                                                .when(!clearing_cache, |s| {
+                                                    s.cursor_pointer()
+                                                        .hover(move |h| {
+                                                            h.bg(p.control_hover)
+                                                                .text_color(p.text_primary)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.clear_thumbs_cache_action(cx);
+                                                        }))
+                                                })
+                                                .child(if clearing_cache {
+                                                    "Clearing…"
+                                                } else {
+                                                    "Clear"
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -619,10 +794,163 @@ pub fn render_settings_popover(
                                         })),
                                 ),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(p.border_hairline)
+                            .child(
+                                div()
+                                    .id("btn-toggle-media-tools")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .h(px(20.0))
+                                    .px_1()
+                                    .rounded(px(3.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.control_hover))
+                                    .tooltip(text_tooltip(format_tools_tooltip(external_tools)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_settings_tools(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child("Media tools"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_secondary)
+                                            .child(match external_tools {
+                                                Some(s) => format!(
+                                                    "{}/{}",
+                                                    s.available_count(),
+                                                    s.total_count()
+                                                ),
+                                                None => "…".to_string(),
+                                            })
+                                            .child(if tools_expanded { "▾" } else { "›" }),
+                                    ),
+                            )
+                            .when(tools_expanded, |el| {
+                                el.when_some(external_tools, |el, status| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .px_1()
+                                            .pt(px(2.0))
+                                            .children(status.tools.iter().map(|tool| {
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "media-tool-{}",
+                                                        tool.name
+                                                    )))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .h(px(18.0))
+                                                    .tooltip(text_tooltip(tool.role))
+                                                    .child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .flex_shrink_0()
+                                                            .bg(if tool.available {
+                                                                gpui_kit::rgb(0x4caf50).into()
+                                                            } else {
+                                                                p.border_control
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(if tool.available {
+                                                                p.text_primary
+                                                            } else {
+                                                                p.text_muted
+                                                            })
+                                                            .child(tool.name),
+                                                    )
+                                            })),
+                                    )
+                                })
+                            }),
+                    ),
             )
             .into_any_element(),
     )
+}
+
+/// Returns the eager hash limit presets in ascending order, preserving any custom
+/// non-preset value configured in `.taggy/config.toml`.
+pub(crate) fn eager_hash_options(current_mb: u64) -> Vec<(u64, String)> {
+    const PRESETS: &[(u64, &str)] = &[(16, "16M"), (64, "64M"), (256, "256M"), (1024, "1G")];
+    let mut out: Vec<(u64, String)> = PRESETS.iter().map(|&(m, l)| (m, l.to_string())).collect();
+    if current_mb > 0 && !PRESETS.iter().any(|&(m, _)| m == current_mb) {
+        let label = if current_mb >= 1024 && current_mb.is_multiple_of(1024) {
+            format!("{}G", current_mb / 1024)
+        } else {
+            format!("{current_mb}M")
+        };
+        out.push((current_mb, label));
+        out.sort_by_key(|(m, _)| *m);
+    }
+    out
+}
+
+fn format_thumb_cache_label(usage: Option<crate::preview::ThumbCacheUsage>) -> String {
+    match usage {
+        None => "…".to_string(),
+        Some(u) if u.file_count == 0 => "Empty".to_string(),
+        Some(u) => {
+            let files = if u.file_count == 1 {
+                "1 file".to_string()
+            } else {
+                format!("{} files", format_count(u.file_count))
+            };
+            format!("{files} · {}", format_bytes(u.total_bytes))
+        }
+    }
+}
+
+fn format_tools_tooltip(status: Option<&crate::preview::ExternalToolsStatus>) -> String {
+    let Some(s) = status else {
+        return "Scanning external media tools…".to_string();
+    };
+    let found: Vec<&str> = s
+        .tools
+        .iter()
+        .filter(|t| t.available)
+        .map(|t| t.name)
+        .collect();
+    let missing: Vec<&str> = s
+        .tools
+        .iter()
+        .filter(|t| !t.available)
+        .map(|t| t.name)
+        .collect();
+    match (found.is_empty(), missing.is_empty()) {
+        (true, _) => format!("Missing: {}", missing.join(", ")),
+        (_, true) => format!("All detected: {}", found.join(", ")),
+        (false, false) => format!(
+            "Detected: {} | Missing: {}",
+            found.join(", "),
+            missing.join(", ")
+        ),
+    }
 }
 
 fn format_count(n: usize) -> String {

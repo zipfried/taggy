@@ -493,3 +493,129 @@ fn stage_safe_magick_input_sanitizes_special_filenames() {
         "TempFileGuard must clean up staged file"
     );
 }
+
+#[test]
+fn measure_and_clear_thumbs_cache_safety() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let dot_taggy = root.join(".taggy");
+    let local = dot_taggy.join("local");
+    let thumbs = local.join("thumbs");
+    std::fs::create_dir_all(&thumbs).unwrap();
+
+    let db = dot_taggy.join("taggy.sqlite");
+    let cfg = dot_taggy.join("config.toml");
+    let lock = dot_taggy.join("workspace.lock");
+    std::fs::write(&db, b"sqlite").unwrap();
+    std::fs::write(&cfg, b"config").unwrap();
+    std::fs::write(&lock, b"lock").unwrap();
+
+    std::fs::write(thumbs.join("a.png"), vec![1u8; 100]).unwrap();
+    std::fs::write(thumbs.join("b.jpg"), vec![2u8; 250]).unwrap();
+
+    let usage = super::cache::measure_thumbs_cache(&thumbs);
+    assert_eq!(usage.file_count, 2);
+    assert_eq!(usage.total_bytes, 350);
+
+    // Safety guard: clearing a non-`.taggy/local/thumbs` directory (even one named `thumbs`) is a no-op.
+    let fake_thumbs = root.join("thumbs");
+    std::fs::create_dir_all(&fake_thumbs).unwrap();
+    let fake_file = fake_thumbs.join("keep.png");
+    std::fs::write(&fake_file, b"keep").unwrap();
+    let kept_fake = super::cache::clear_thumbs_cache(&fake_thumbs);
+    assert!(fake_file.exists());
+    assert_eq!(kept_fake.file_count, 1);
+
+    let kept = super::cache::clear_thumbs_cache(&dot_taggy);
+    assert!(db.exists() && cfg.exists() && lock.exists());
+    assert!(kept.file_count >= 3);
+
+    // Clearing `.taggy/local/thumbs/` removes only cached thumbnails.
+    let after = super::cache::clear_thumbs_cache(&thumbs);
+    assert_eq!(after.file_count, 0);
+    assert_eq!(after.total_bytes, 0);
+    assert!(db.exists() && cfg.exists() && lock.exists());
+}
+
+#[test]
+fn format_duration_handles_minutes_and_hours() {
+    assert_eq!(super::video::format_duration(0.0), "00:00");
+    assert_eq!(super::video::format_duration(84.2), "01:24");
+    assert_eq!(super::video::format_duration(3661.0), "1:01:01");
+    assert_eq!(super::video::format_duration_ms(90_400), "01:30");
+    assert_eq!(super::video::format_duration_ms(3_600_000), "1:00:00");
+}
+
+#[test]
+fn synthetic_ffmpeg_video_thumbnail_probe_and_dur_query() {
+    if !super::tool_available("ffmpeg") || !super::tool_available("ffprobe") {
+        eprintln!("skipping synthetic_ffmpeg test: ffmpeg/ffprobe not found on PATH");
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let video_path = dir.path().join("sample.mp4");
+    let status = hidden_command("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&video_path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to generate sample.mp4");
+
+    // 1. Verify poster thumbnail generation.
+    let poster = ensure_video_thumbnail(dir.path(), &video_path, "sample_key", 128)
+        .expect("expected generated video poster thumbnail");
+    assert!(poster.is_file());
+
+    // 2. Verify ffprobe metadata extraction.
+    let meta = super::video::probe_video_meta(&video_path).expect("expected probed video meta");
+    assert_eq!(meta.dimensions, Some((64, 64)));
+    let dur_secs = meta.duration_secs.expect("expected duration");
+    assert!(
+        (0.5..=2.0).contains(&dur_secs),
+        "unexpected duration {dur_secs}s"
+    );
+
+    // 3. Verify `dur:` query matching through Workspace SQLite `local_media_meta`.
+    let fs_meta = std::fs::metadata(&video_path).unwrap();
+    let mtime_ms = fs_meta
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let duration_ms = (dur_secs as f64 * 1000.0).round() as u64;
+    ws.upsert_media_meta(&[(
+        "sample.mp4".to_string(),
+        taggy_core::MediaMeta {
+            size: fs_meta.len(),
+            mtime_ms,
+            width: meta.dimensions.map(|(w, _)| w),
+            height: meta.dimensions.map(|(_, h)| h),
+            duration_ms: Some(duration_ms),
+        },
+    )])
+    .unwrap();
+
+    let hit_spec = ws.parse_query_with_warnings("dur:500ms..2s").unwrap().0;
+    let hit = ws.query(&hit_spec).unwrap();
+    assert!(hit.iter().any(|i| i.rel_path == "sample.mp4"));
+
+    let miss_spec = ws.parse_query_with_warnings("dur:>5s").unwrap().0;
+    let miss = ws.query(&miss_spec).unwrap();
+    assert!(!miss.iter().any(|i| i.rel_path == "sample.mp4"));
+}

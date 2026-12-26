@@ -990,6 +990,19 @@ fn sort_browse_items_orders_folders_mixed_case_unicode_size_and_mtime() {
         ]
     );
 
+    sort_browse_items(&mut items, SortOrder::SizeAsc);
+    let by_size_asc: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+    assert_eq!(
+        by_size_asc,
+        vec![
+            "Audio_dir",
+            "zebra_dir",
+            "Alpha.wav",
+            "beta.wav",
+            "Éclair.wav"
+        ]
+    );
+
     sort_browse_items(&mut items, SortOrder::SizeDesc);
     let by_size: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
     assert_eq!(
@@ -1003,6 +1016,19 @@ fn sort_browse_items_orders_folders_mixed_case_unicode_size_and_mtime() {
         ]
     );
 
+    sort_browse_items(&mut items, SortOrder::ModifiedAsc);
+    let by_mod_asc: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+    assert_eq!(
+        by_mod_asc,
+        vec![
+            "zebra_dir",
+            "beta.wav",
+            "Éclair.wav",
+            "Alpha.wav",
+            "Audio_dir"
+        ]
+    );
+
     sort_browse_items(&mut items, SortOrder::ModifiedDesc);
     let by_mod: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
     assert_eq!(
@@ -1013,6 +1039,109 @@ fn sort_browse_items_orders_folders_mixed_case_unicode_size_and_mtime() {
             "Éclair.wav",
             "beta.wav",
             "zebra_dir"
+        ]
+    );
+
+    // Ensure `None` stays cleanly separated from `Some(0)` and negative timestamps.
+    let make_with_status =
+        |rel: &str, kind: EntryKind, size: Option<u64>, mtime: Option<i64>, status: EntryStatus| {
+            BrowseItem {
+                entry_id: None,
+                kind,
+                rel_path: rel.to_string(),
+                size,
+                mtime_ms: mtime,
+                status,
+                explicit_tags: Vec::new(),
+            }
+        };
+    let mut mixed = vec![
+        make_with_status(
+            "zero.bin",
+            EntryKind::File,
+            Some(0),
+            Some(0),
+            EntryStatus::Present,
+        ),
+        make_with_status(
+            "normal.bin",
+            EntryKind::File,
+            Some(42),
+            Some(100),
+            EntryStatus::Present,
+        ),
+        make_with_status(
+            "pre_epoch.bin",
+            EntryKind::File,
+            Some(5),
+            Some(-10),
+            EntryStatus::Present,
+        ),
+        make_with_status(
+            "folder",
+            EntryKind::Dir,
+            None,
+            Some(50),
+            EntryStatus::Present,
+        ),
+        make_with_status(
+            "gone.bin",
+            EntryKind::File,
+            None,
+            None,
+            EntryStatus::Missing,
+        ),
+    ];
+
+    sort_browse_items(&mut mixed, SortOrder::SizeAsc);
+    let s_asc: Vec<&str> = mixed.iter().map(|i| i.rel_path.as_str()).collect();
+    assert_eq!(
+        s_asc,
+        vec![
+            "folder",
+            "gone.bin",
+            "zero.bin",
+            "pre_epoch.bin",
+            "normal.bin"
+        ]
+    );
+
+    sort_browse_items(&mut mixed, SortOrder::SizeDesc);
+    let s_desc: Vec<&str> = mixed.iter().map(|i| i.rel_path.as_str()).collect();
+    assert_eq!(
+        s_desc,
+        vec![
+            "normal.bin",
+            "pre_epoch.bin",
+            "zero.bin",
+            "folder",
+            "gone.bin"
+        ]
+    );
+
+    sort_browse_items(&mut mixed, SortOrder::ModifiedAsc);
+    let m_asc: Vec<&str> = mixed.iter().map(|i| i.rel_path.as_str()).collect();
+    assert_eq!(
+        m_asc,
+        vec![
+            "gone.bin",
+            "pre_epoch.bin",
+            "zero.bin",
+            "folder",
+            "normal.bin"
+        ]
+    );
+
+    sort_browse_items(&mut mixed, SortOrder::ModifiedDesc);
+    let m_desc: Vec<&str> = mixed.iter().map(|i| i.rel_path.as_str()).collect();
+    assert_eq!(
+        m_desc,
+        vec![
+            "normal.bin",
+            "folder",
+            "zero.bin",
+            "pre_epoch.bin",
+            "gone.bin"
         ]
     );
 }

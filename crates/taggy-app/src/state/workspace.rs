@@ -51,6 +51,11 @@ impl TaggyApp {
 
         self.modal = ModalKind::None;
         self.context_menu = None;
+        self.dismiss_settings();
+        self.settings_probe_epoch = self.settings_probe_epoch.wrapping_add(1);
+        self.zoom_dragging = false;
+        self.thumb_cache_usage = None;
+        self.clearing_thumbs_cache = false;
         self.filter_chips.clear();
         self.special_terms.clear();
         self.display_tag_names.clear();

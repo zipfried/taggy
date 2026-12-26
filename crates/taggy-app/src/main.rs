@@ -281,18 +281,26 @@ impl Render for TaggyApp {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.active_resize.is_some() {
                     this.update_resize(ev.position.x.into(), cx);
+                } else if this.zoom_dragging {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.update_zoom_drag(ev.position.x.into(), cx);
+                    } else {
+                        this.finish_zoom_drag(cx);
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.finish_resize(cx);
+                    this.finish_zoom_drag(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.finish_resize(cx);
+                    this.finish_zoom_drag(cx);
                 }),
             )
             .relative()

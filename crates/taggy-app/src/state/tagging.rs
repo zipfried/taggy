@@ -24,7 +24,7 @@ impl TaggyApp {
             .and_then(|t| t.color.clone())
             .unwrap_or_default();
         self.context_menu = None;
-        self.settings_open = false;
+        self.dismiss_settings();
         self.active_popover = ActivePopover::TagColor(tag_id);
         self.active_popover_anchor = anchor;
         self.color_hex_input.update(cx, |s, cx| {

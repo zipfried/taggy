@@ -3,8 +3,8 @@ use std::path::Path;
 use gpui_kit::{Context, Window};
 use rayon::prelude::*;
 use taggy_core::{
-    DirScope, MediaDimsRow, QuerySpec, SortOrder, TagId, Term, list_child_dirs_with_children,
-    path::join_rel_path, read_dir_raw,
+    DirScope, MediaDimsRow, MediaMeta, QuerySpec, SortOrder, TagId, Term,
+    list_child_dirs_with_children, path::join_rel_path, read_dir_raw,
 };
 
 use super::TaggyApp;
@@ -12,7 +12,7 @@ use crate::model::{
     FlashSeverity, TagFilterChip, build_dir_tree_rows, build_sidebar_tag_rows,
     build_tag_library_order, shortest_display_tag_path,
 };
-use crate::preview::{PreviewKind, probe_image_dimensions};
+use crate::preview::{PreviewKind, probe_image_dimensions, probe_video_meta, tool_available};
 use crate::theme::tag_color_for;
 
 impl TaggyApp {
@@ -300,19 +300,22 @@ impl TaggyApp {
 
         const MAX_PROBE_BATCH: usize = 20_000;
         let need_dims = spec.needs_image_dims();
-        let to_probe = ws.collect_unprobed_candidates(
+        let has_ffprobe = spec.needs_duration() && tool_available("ffprobe");
+        let need_duration = has_ffprobe;
+        let to_probe = ws.collect_unprobed_candidates_with_videos(
             &spec,
             self.index.items(),
             &self.index.meta_cache,
             &self.index.media_meta_cache,
             |rel| PreviewKind::classify(rel, false) == PreviewKind::Image,
+            |rel| has_ffprobe && PreviewKind::classify(rel, false) == PreviewKind::Video,
             MAX_PROBE_BATCH,
         );
         if !to_probe.is_empty() {
             if to_probe.len() <= self.runtime.sync_probe_threshold {
-                self.probe_media_sync(to_probe, need_dims);
+                self.probe_media_sync(to_probe, need_dims, need_duration);
             } else {
-                self.spawn_media_probe(to_probe, need_dims, cx);
+                self.spawn_media_probe(to_probe, need_dims, need_duration, cx);
             }
         }
 
@@ -359,21 +362,33 @@ impl TaggyApp {
         }
     }
 
-    fn probe_media_sync(&mut self, rels: Vec<String>, need_dims: bool) {
+    fn probe_media_sync(&mut self, rels: Vec<String>, need_dims: bool, need_duration: bool) {
         let Some(ws) = &mut self.workspace else {
             return;
         };
         let root = ws.root().to_path_buf();
-        let rows: Vec<MediaDimsRow> = probe_media_batch(&root, &rels, need_dims);
-        let to_persist = self.index.apply_probed_rows(rows, need_dims);
+        let (dim_rows, video_rows) = probe_media_batch(&root, &rels, need_dims, need_duration);
+        let to_persist = self.index.apply_probed_rows(dim_rows, need_dims);
         if !to_persist.is_empty()
             && let Err(err) = ws.upsert_media_dims(&to_persist)
         {
             crate::logging::warn(format!("upsert_media_dims failed: {err}"));
         }
+        let video_persist = self.index.apply_probed_media_meta(video_rows);
+        if !video_persist.is_empty()
+            && let Err(err) = ws.upsert_media_meta(&video_persist)
+        {
+            crate::logging::warn(format!("upsert_media_meta failed: {err}"));
+        }
     }
 
-    fn spawn_media_probe(&mut self, rels: Vec<String>, need_dims: bool, cx: &mut Context<Self>) {
+    fn spawn_media_probe(
+        &mut self,
+        rels: Vec<String>,
+        need_dims: bool,
+        need_duration: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.probing_media {
             return;
         }
@@ -385,21 +400,28 @@ impl TaggyApp {
         self.probe_epoch += 1;
         let epoch = self.probe_epoch;
         cx.spawn(async move |this, cx| {
-            let rows = cx
+            let (dim_rows, video_rows) = cx
                 .background_executor()
-                .spawn(async move { probe_media_batch(&root, &rels, need_dims) })
+                .spawn(async move { probe_media_batch(&root, &rels, need_dims, need_duration) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.probe_epoch != epoch {
                     return;
                 }
                 app.probing_media = false;
-                let to_persist = app.index.apply_probed_rows(rows, need_dims);
+                let to_persist = app.index.apply_probed_rows(dim_rows, need_dims);
                 if !to_persist.is_empty()
                     && let Some(ws) = &mut app.workspace
                     && let Err(err) = ws.upsert_media_dims(&to_persist)
                 {
                     crate::logging::warn(format!("upsert_media_dims failed: {err}"));
+                }
+                let video_persist = app.index.apply_probed_media_meta(video_rows);
+                if !video_persist.is_empty()
+                    && let Some(ws) = &mut app.workspace
+                    && let Err(err) = ws.upsert_media_meta(&video_persist)
+                {
+                    crate::logging::warn(format!("upsert_media_meta failed: {err}"));
                 }
                 app.refresh_items(cx);
                 cx.notify();
@@ -417,12 +439,15 @@ impl TaggyApp {
         }
     }
 
+    #[cfg(test)]
     pub fn cycle_sort_order(&mut self, cx: &mut Context<Self>) {
         self.sort_order = match self.sort_order {
             SortOrder::NameAsc => SortOrder::NameDesc,
             SortOrder::NameDesc => SortOrder::SizeDesc,
-            SortOrder::SizeDesc => SortOrder::ModifiedDesc,
-            SortOrder::ModifiedDesc => SortOrder::NameAsc,
+            SortOrder::SizeDesc => SortOrder::SizeAsc,
+            SortOrder::SizeAsc => SortOrder::ModifiedDesc,
+            SortOrder::ModifiedDesc => SortOrder::ModifiedAsc,
+            SortOrder::ModifiedAsc => SortOrder::NameAsc,
         };
         self.save_ui_prefs();
         self.refresh_items(cx);
@@ -565,8 +590,18 @@ impl TaggyApp {
     // -------------------------------------------------------------------------
 }
 
-fn probe_media_batch(root: &Path, rels: &[String], need_dims: bool) -> Vec<MediaDimsRow> {
-    rels.par_iter()
+fn probe_media_batch(
+    root: &Path,
+    rels: &[String],
+    need_dims: bool,
+    need_duration: bool,
+) -> (Vec<MediaDimsRow>, Vec<(String, MediaMeta)>) {
+    enum ProbeOut {
+        Dim(MediaDimsRow),
+        Video((String, MediaMeta)),
+    }
+    let items: Vec<ProbeOut> = rels
+        .par_iter()
         .filter_map(|rel| {
             let abs = join_rel_path(root, rel);
             let meta = std::fs::symlink_metadata(&abs).ok()?;
@@ -577,15 +612,42 @@ fn probe_media_batch(root: &Path, rels: &[String], need_dims: bool) -> Vec<Media
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let dims = if need_dims
-                && meta.is_file()
-                && PreviewKind::classify(rel, false) == PreviewKind::Image
-            {
+            let kind = PreviewKind::classify(rel, false);
+            if need_duration && meta.is_file() && kind == PreviewKind::Video {
+                let probed = probe_video_meta(&abs);
+                let duration_ms = probed
+                    .and_then(|v| v.duration_secs)
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .map(|d| (d as f64 * 1000.0).round() as u64);
+                let dims = probed
+                    .and_then(|v| v.dimensions)
+                    .filter(|&(w, h)| w > 0 && h > 0);
+                return Some(ProbeOut::Video((
+                    rel.clone(),
+                    MediaMeta {
+                        size: sz,
+                        mtime_ms: mt,
+                        width: dims.map(|(w, _)| w),
+                        height: dims.map(|(_, h)| h),
+                        duration_ms,
+                    },
+                )));
+            }
+            let dims = if need_dims && meta.is_file() && kind == PreviewKind::Image {
                 probe_image_dimensions(&abs)
             } else {
                 None
             };
-            Some((rel.clone(), sz, mt, dims))
+            Some(ProbeOut::Dim((rel.clone(), sz, mt, dims)))
         })
-        .collect()
+        .collect();
+    let mut dim_rows = Vec::new();
+    let mut video_rows = Vec::new();
+    for out in items {
+        match out {
+            ProbeOut::Dim(r) => dim_rows.push(r),
+            ProbeOut::Video(v) => video_rows.push(v),
+        }
+    }
+    (dim_rows, video_rows)
 }

@@ -14,10 +14,17 @@ pub(crate) use parse::parse_date_bounds_in_tz;
 /// Cached `(size, mtime_ms, optional (width, height))` for a media file.
 pub type MediaDimsEntry = (u64, i64, Option<(u32, u32)>);
 
-/// Abstraction over cached image dimensions so callers can pass either a legacy
-/// `MediaDimsCache` or a unified `MediaMetaCache` without maintaining duplicate maps.
+/// Cached `(size, mtime_ms, optional duration_ms)` for a video file.
+pub type MediaDurationEntry = (u64, i64, Option<u64>);
+
+/// Abstraction over cached image dimensions (and optional video duration) so callers can pass
+/// either a legacy `MediaDimsCache` or a unified `MediaMetaCache` without duplicate maps.
 pub trait MediaDimsLookup {
     fn get_dims_entry(&self, rel_path: &str) -> Option<MediaDimsEntry>;
+
+    fn get_duration_entry(&self, _rel_path: &str) -> Option<MediaDurationEntry> {
+        None
+    }
 }
 
 impl MediaDimsLookup for MediaDimsCache {
@@ -34,6 +41,11 @@ impl MediaDimsLookup for MediaMetaCache {
             _ => None,
         };
         Some((m.size, m.mtime_ms, dims))
+    }
+
+    fn get_duration_entry(&self, rel_path: &str) -> Option<MediaDurationEntry> {
+        let m = self.get(rel_path)?;
+        Some((m.size, m.mtime_ms, m.duration_ms))
     }
 }
 
@@ -58,7 +70,9 @@ pub enum SortOrder {
     #[default]
     NameAsc,
     NameDesc,
+    SizeAsc,
     SizeDesc,
+    ModifiedAsc,
     ModifiedDesc,
 }
 
@@ -140,6 +154,8 @@ pub enum Term {
     Size(RangeFilter<u64>),
     /// Match file modification time in Unix epoch milliseconds, e.g. `date:2025`, `date:7d`.
     ModifiedMs(RangeFilter<i64>),
+    /// Match video duration in milliseconds, e.g. `dur:<30s`, `dur:500ms..10s`, `dur:01:30`.
+    Duration(RangeFilter<u64>),
     /// Match image pixel resolution, e.g. `res:>=1920x1080`, `res:4k`, `width:>1000`.
     ImageResolution {
         width: RangeFilter<u32>,
@@ -167,6 +183,7 @@ impl Term {
             self,
             Term::Size(_)
                 | Term::ModifiedMs(_)
+                | Term::Duration(_)
                 | Term::ImageResolution { .. }
                 | Term::ImageOrientation(_)
                 | Term::NotImageOrientation(_)
@@ -178,6 +195,10 @@ impl Term {
             self,
             Term::ImageResolution { .. } | Term::ImageOrientation(_) | Term::NotImageOrientation(_)
         )
+    }
+
+    pub fn needs_duration(&self) -> bool {
+        matches!(self, Term::Duration(_))
     }
 }
 
@@ -217,6 +238,10 @@ impl QuerySpec {
 
     pub fn needs_image_dims(&self) -> bool {
         self.groups.iter().flatten().any(Term::needs_image_dims)
+    }
+
+    pub fn needs_duration(&self) -> bool {
+        self.groups.iter().flatten().any(Term::needs_duration)
     }
 
     /// True if every matching item must be a managed entry in `DomainState`.

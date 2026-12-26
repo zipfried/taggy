@@ -401,10 +401,27 @@ pub fn sort_browse_items(items: &mut [BrowseItem], sort: SortOrder) {
                 })
                 .then_with(|| a.entry_id.cmp(&b.entry_id))
         }),
+        SortOrder::SizeAsc => items.sort_by(|a, b| {
+            a.size
+                .cmp(&b.size)
+                .then_with(|| cmp_str_case_insensitive(&a.rel_path, &b.rel_path))
+                .then_with(|| {
+                    (a.status == EntryStatus::Missing).cmp(&(b.status == EntryStatus::Missing))
+                })
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+        }),
         SortOrder::SizeDesc => items.sort_by(|a, b| {
             b.size
-                .unwrap_or(0)
-                .cmp(&a.size.unwrap_or(0))
+                .cmp(&a.size)
+                .then_with(|| cmp_str_case_insensitive(&a.rel_path, &b.rel_path))
+                .then_with(|| {
+                    (a.status == EntryStatus::Missing).cmp(&(b.status == EntryStatus::Missing))
+                })
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+        }),
+        SortOrder::ModifiedAsc => items.sort_by(|a, b| {
+            a.mtime_ms
+                .cmp(&b.mtime_ms)
                 .then_with(|| cmp_str_case_insensitive(&a.rel_path, &b.rel_path))
                 .then_with(|| {
                     (a.status == EntryStatus::Missing).cmp(&(b.status == EntryStatus::Missing))
@@ -413,8 +430,7 @@ pub fn sort_browse_items(items: &mut [BrowseItem], sort: SortOrder) {
         }),
         SortOrder::ModifiedDesc => items.sort_by(|a, b| {
             b.mtime_ms
-                .unwrap_or(0)
-                .cmp(&a.mtime_ms.unwrap_or(0))
+                .cmp(&a.mtime_ms)
                 .then_with(|| cmp_str_case_insensitive(&a.rel_path, &b.rel_path))
                 .then_with(|| {
                     (a.status == EntryStatus::Missing).cmp(&(b.status == EntryStatus::Missing))

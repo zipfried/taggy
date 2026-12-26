@@ -368,6 +368,20 @@ impl IndexStore {
         }
         to_persist
     }
+
+    /// Apply probed image/video metadata rows to RAM caches and return rows to persist
+    /// in SQLite `local_media_meta`.
+    pub fn apply_probed_media_meta(
+        &mut self,
+        rows: Vec<(String, MediaMeta)>,
+    ) -> Vec<(String, MediaMeta)> {
+        for (rel, meta) in &rows {
+            self.meta_cache
+                .insert(rel.clone(), (meta.size, meta.mtime_ms));
+            self.media_meta_cache.insert(rel.clone(), *meta);
+        }
+        rows
+    }
 }
 
 /// Stat changed paths off the UI thread so `FsChanged` handling never blocks rendering.

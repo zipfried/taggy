@@ -5,8 +5,8 @@ use gpui_kit::{App, Context, PathPromptOptions, Window};
 use taggy_core::{DeleteTagMode, EntryId, EntryKind, EntryStatus, Term, path::normalize_rel_path};
 
 use crate::model::{
-    ActivePopover, ConfirmAction, FlashSeverity, InlineEditState, ItemKey, LauncherMode, ModalKind,
-    SidebarMode, ViewMode,
+    ConfirmAction, FlashSeverity, InlineEditState, ItemKey, LauncherMode, ModalKind, SidebarMode,
+    ViewMode,
 };
 use crate::state::TaggyApp;
 
@@ -893,12 +893,7 @@ impl TaggyApp {
             CommandId::GridZoomOut => self.zoom_grid(-crate::theme::GRID_ZOOM_STEP, cx),
             CommandId::GridZoomReset => self.reset_grid_zoom(cx),
             CommandId::CycleTheme => self.cycle_theme_preference(Some(window), cx),
-            CommandId::OpenSettings => {
-                self.active_popover = ActivePopover::None;
-                self.settings_open = true;
-                self.sync_settings_inputs(window, cx);
-                cx.notify();
-            }
+            CommandId::OpenSettings => self.open_settings(window, cx),
             CommandId::QuickTag => {
                 if !self.selected_or_focused_targets().is_empty() {
                     self.open_modal(ModalKind::QuickTag, "", window, cx);
