@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-26
+
+Removed audio playback and waveform previews, migrated to SQLite schema v5 with workspace advisory locking, and landed comprehensive data integrity, cross-platform, media safety, performance, and UI/UX fixes.
+
+### Removed
+
+- **Audio playback, auto-audition, and waveform preview**: Removed `AudioPlayer`, external audio player subprocess backends (`ffplay`, `afplay`, `pw-play`, `paplay`, `aplay`, and Windows PowerShell `Media.SoundPlayer`), the auto-audition setting/command, static waveform decoding, and the `symphonia` dependency tree (18 crates removed from `Cargo.lock`). Audio files remain visually distinguishable via icons and still open in the system default app on `Enter`; `Space` on audio files is now a no-op.
+
+### Added
+
+- **Zero-dependency local logging and crash diagnostics**: Added a rolling local file logger (`taggy.log`) and panic hook (`crash.log`), and surfaced warning/error toasts for workspace lock contention, watcher startup/limit failures, database errors, and config save errors.
+
+### Changed
+
+- **SQLite schema v5 (one-way migration with automatic backup)**: Recreated `local_file_ids` with `FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE`, dropped 4 unused secondary `entries` indexes (`idx_entries_rel_path`, `idx_entries_status`, `idx_entries_quick_hash`, `idx_entries_content_hash`), and added automatic pre-migration `VACUUM INTO` `.bak` snapshots plus post-migration `PRAGMA foreign_key_check`. Existing v4 workspaces migrate automatically on open (saving `taggy.sqlite.v4.bak`), and **cannot be opened by `0.3.0` or earlier**.
+- **Workspace advisory lock & WAL safety**: Opening a workspace now acquires an exclusive lock (`.taggy/local/workspace.lock`) via `std::fs::File::try_lock()` and refuses concurrent Taggy instances on the same workspace; checks `PRAGMA data_version` before writes to reload external DB changes; checkpoints WAL (`TRUNCATE`) on clean close; and ignores `taggy.sqlite-wal` / `taggy.sqlite-shm` in `.taggy/.gitignore`.
+- **CI**: Enforced `--locked` builds/tests and `clippy -- -D warnings` in `.github/workflows/ci.yml`.
+
+### Fixed
+
+- **SQLite & reconciler integrity**: Set `PRAGMA busy_timeout = 5000` before `WAL`, switched write transactions to `BEGIN IMMEDIATE`, made reconciler `entries` / `local_file_ids` / `local_media_meta` updates atomic inside `apply_domain_patch`, fixed `relink_missing` antichain pruning and target ID validation, switched TOML config saves to atomic temp-file writes, rebased Undo/Redo paths on reconciler/move updates, added orphan `local_media_meta` pruning, and guarded async `verify_managed` against concurrent renames.
+- **Windows & cross-platform paths/platform**: Normalized Windows `\\?\` verbatim canonical paths via `dunce` (fixing Relink picker, clipboard copy, external drag, and recent workspaces), replaced `explorer /select` with Win32 `SHOpenFolderAndSelectItems`, attached the parent console for Windows release `--version` / `--help` output, validated restored window bounds against active displays (fixing negative-coordinate, 5K, and disconnected monitors), and guarded against descendant self-moves, invalid/reserved filenames, and case-sensitivity mismatches on Windows/macOS.
+- **Watcher & reconciler resilience**: Added `WatchEvent::RescanNeeded` recovery on overflow/errors, enabled native recursive FSEvents on macOS, cached nested-workspace prefixes, prioritized Windows L2 OS file ID candidates instead of full-workspace handle scans, made `DirSignature` resilient to broken symlinks and permission errors, and restarted the watcher/rescan when `ignore_patterns` change.
+- **Media preview & subprocess safety**: Added pixel-dimension header checks and dimension-based downscaling for preview and lightbox decoding, 1 MiB subprocess pipe caps, Win32 Job Object / Unix process-group termination on timeout, safe temporary filename staging for `magick`, unique thumbnail temp suffixes, and stale temp-file cleanup.
+- **Performance & responsiveness**: Made `probe_new_entry` stat-only, eliminated `sort_browse_items` comparator allocations, added an incremental fast path for `DomainState::apply_patch`, deduplicated `IndexStore` caches with precomputed folder child counts and CoW patch buffering, added a bounded LIFO thumbnail worker pool with LRU thumbnail caching and debounced previews, and offloaded blocking filesystem, reveal, and trash operations from the UI thread.
+- **Query & UI/UX fixes**: Evaluated `date:` query bounds in local timezone via `jiff`, made clicking the active directory idempotent, synced modal scroll position with keyboard cursor movement, stopped status bar reconcile clicks from wiping valid thumbnail caches, standardized Undo toasts across all undoable mutations (with 8s error toast duration), guarded async preview metadata writes and thumb tracking by epoch, and replaced `#[cfg(test)]` pipeline forks with injectable runtime config.
+
 ## [0.3.0] - 2026-12-25
 
 Identity-first reconciliation, content-addressed thumbnail caching, SQLite schema v4, dependency updates, and Nix packaging fixes.

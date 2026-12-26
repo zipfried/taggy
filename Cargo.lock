@@ -7275,7 +7275,7 @@ dependencies = [
 
 [[package]]
 name = "taggy-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-channel",
  "directories",
@@ -7298,7 +7298,7 @@ dependencies = [
 
 [[package]]
 name = "taggy-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "dunce",
