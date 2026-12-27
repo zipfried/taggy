@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-27
+
+Saved views, tag aliases, recursive query AST, desktop selection/navigation/drag-in upgrades, lightbox zoom/pan, smart relink candidates, search completion, persisted workspace UI state, folded `Ctrl+K` power tools, and `en`/`zh-CN` localization.
+
+### Changed
+
+- **SQLite schema v6 (one-way migration with automatic backup)**: Adds `saved_views` and `tag_aliases` tables with automatic pre-migration `taggy.sqlite.v5.bak` backup. Existing v5 workspaces migrate automatically on open, and **v6 workspaces cannot be opened by `0.4.x` or earlier**.
+- **Recursive query AST**: Supports parenthesized grouping `(...)`, uniform `-` negation on any filter or group, `path:` / `dir:` / `name:` matching, `tags:` count filters / `tagged`, and `is:duplicate`, alongside proper quoting and negation in search completion.
+- **Path-glob `ignore_patterns`**: Enhanced workspace ignore pattern matching to support path-glob rules and cooperative scan cancellation (`scan_workspace_parallel_with_controls`).
+
+### Added
+
+- **Saved Views & Tag Aliases**: Save and rename active filter views in the sidebar (visible only when active or saved), and attach searchable aliases to tags (supported in QuickTag, QuickJump, and search completion).
+- **External Drag-IN**: Drop a single directory onto the welcome screen or topbar to open it as a workspace, drop files/folders onto the list/grid canvas to copy and index them safely off-thread, or drop onto a sidebar tag row to copy and tag in one undoable batch.
+- **Desktop selection, navigation history & context menus**: `Esc` clears selection after dismissing overlays; rubber-band marquee selection on empty canvas space; Grid `Shift+←/→` selection extension; bounded directory navigation Back/Forward history via `Alt+←`/`Alt+→` (macOS `Cmd+[`/`Cmd+]`) and mouse side buttons; completed context menus (`Entry`: Open; `Dir`: Tag…, Rename, Trash; `CanvasEmpty`: New Folder, Refresh).
+- **Lightbox wheel zoom, drag pan & media-only stepping**: Smooth wheel zoom (`0.25x`–`8x` with soft snaps to `100%`/`150%`), `+`/`=`/`-` keys, clamped left-drag pan, and media-only stepping across images, videos, and text files.
+- **Smart Relink candidates**: Relink modal surfaces the original file context and ranks up to 5 likely matches by size, extension, filename, and tokens with keyboard navigation.
+- **Keyboard-driven search completion popover**: `↑`/`↓`/`Tab`/`Enter` completion for tags, aliases, filter keys, and values (`orientation:`, `type:`, `status:`, `is:`, and top frequency-ranked `ext:`), plus `type:`/`status:` quick-filter chips.
+- **Per-workspace UI state & live scan counts**: Persists view mode, sort, zoom, and sidebar/drawer layout to `.taggy/local/ui_state.toml`, streams live scan counts, and shows cached counts on **All Files** and **Untagged** sidebar views.
+- **Folded `Ctrl+K` power tools**: Added **Folder to Tags**, **Export Tags JSON**, **Import Tags JSON**, and **Find Duplicates** in the command palette.
+- **`en`/`zh-CN` localization**: Runtime System / English / 简体中文 language switcher in Settings with bilingual command palette search.
+
 ## [0.4.2] - 2026-12-26
 
 Video duration filtering, direct ascending/descending sorting, lightbox metadata, interactive grid zoom scrubbing, settings diagnostics/cache controls, OS integration metadata, and codebase modularization. Stays on SQLite schema v5 (fully compatible with `0.4.0`/`0.4.1` workspaces).

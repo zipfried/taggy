@@ -15,7 +15,7 @@
 ---
 
 > [!CAUTION]
-> **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.4.2`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
+> **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.5.0`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
 
 ## Overview
 
@@ -24,10 +24,10 @@ Taggy lets you organize local directories of audio samples, images, videos, and 
 ## Features
 
 - **Non-invasive local storage**: Stores authoritative tags, entries, and caches in `.taggy/taggy.sqlite` alongside your files, with a per-workspace `.taggy/config.toml`.
-- **Hierarchical tags with antichain semantics**: Organize tags into trees and collapsible sidebar dividers. Tagging a file with a more specific child tag automatically implies its ancestors; filtering a parent tag includes its subtree, or use `=tag` for direct matches only.
-- **Fast browsing, previews, and lightbox**: Virtualized list and resizable thumbnail grid views, runtime System/Dark/Light themes, background directory scanning, file-system watching, an inspector drawer (including multi-select tag editing), and a full-screen lightbox viewer (`Space`) alongside image (including JPEG XL, AVIF/HEIC via CLI fallback), video poster/metadata, and text previews.
-- **Resilient file tracking**: Reconciles renamed or moved files using OS file IDs and BLAKE3 hashes, and surfaces missing entries for relinking or cleanup.
-- **Keyboard-first workflow**: Quick tag modal (`t`) with recently used tag prioritization, inline rename/create, unified launcher for command palette (`Ctrl+K` / `Cmd+K`), quick jump (`Ctrl+P` / `Cmd+P`), and recent workspaces, settings popover (`Ctrl+,` / `Cmd+,`), multi-select atomic batch tagging, external drag-and-drop, and multi-step Undo/Redo.
+- **Hierarchical tags with antichain semantics**: Organize tags into trees, collapsible sidebar dividers, and searchable tag aliases. Tagging a file with a more specific child tag automatically implies its ancestors; filtering a parent tag includes its subtree, or use `=tag` for direct matches only.
+- **Fast browsing, previews, and lightbox**: Virtualized list and resizable thumbnail grid views, saved views, persisted per-workspace UI state, live scan and smart-view counts, runtime System/Dark/Light themes, `en`/`zh-CN` localization, background directory scanning, file-system watching, an inspector drawer (including multi-select tag editing), and a full-screen lightbox viewer (`Space`) with wheel zoom, drag pan, and media-only stepping alongside image (including JPEG XL, AVIF/HEIC via CLI fallback), video poster/metadata, and text previews.
+- **Resilient file tracking**: Reconciles renamed or moved files using OS file IDs and BLAKE3 hashes, honors path-glob `ignore_patterns`, and surfaces missing entries with smart relink candidates for relinking or cleanup.
+- **Keyboard-first workflow**: Quick tag modal (`t`) with recently used tag prioritization, keyboard-driven search completion popover, inline rename/create, unified launcher for command palette (`Ctrl+K` / `Cmd+K`, including Folder-to-Tag, Tag Tree JSON export/import, and Find Duplicates), quick jump (`Ctrl+P` / `Cmd+P`), and recent workspaces, settings popover (`Ctrl+,` / `Cmd+,`), desktop selection and navigation history (marquee select, `Esc` clear, `Alt+←`/`Alt+→` and mouse side buttons), multi-select atomic batch tagging, external drag-in/drag-out, and multi-step Undo/Redo.
 
 ## Building from Source
 
@@ -77,12 +77,15 @@ On macOS, `sips` and `qlmanage` are used automatically as fallbacks.
 
 ## Query Syntax
 
-Combine plain text, tags, and structured filters in the search bar (space-separated AND, `|` or `OR` supported, `"..."` for literal text):
+Combine plain text, tags, and structured filters in the search bar (space-separated AND, `|` or `OR`, `(...)` grouping, uniform `-` negation on any filter/group, and `"..."` for literal text):
 
 | Syntax | Description |
 | :--- | :--- |
 | `drums` / `#drums` / `=drums` | Match tag subtree / explicit tag / direct tag only |
 | `-drums` / `-#drums` / `-=drums` | Exclude tag subtree / explicit tag / direct tag |
+| `-(a \| b)` / `-ext:tmp` | Negate a grouped expression or any structured filter |
+| `path:audio` / `dir:kicks` / `name:snare` | Match relative path, directory, or filename |
+| `tags:>2` / `tags:0` / `tagged` / `untagged` | Filter by tag count, tagged entries, or untagged entries |
 | `ext:wav,flac` / `-ext:tmp` | Include or exclude file extensions |
 | `size:>10m` / `size:100k..5m` | Filter by file size |
 | `date:7d` / `date:2026` | Filter by modification time |
@@ -90,7 +93,7 @@ Combine plain text, tags, and structured filters in the search bar (space-separa
 | `orientation:landscape` | Filter by image orientation (`portrait`, `landscape`, `square`) |
 | `dur:<30s` / `dur:1m..5m` | Filter by video duration (`ms`, `s`, `m`, `h`, or `mm:ss` / `hh:mm:ss`) |
 | `type:file` / `type:dir` | Filter by entry kind |
-| `untagged` | Show entries with no tags |
+| `is:duplicate` | Show entries sharing duplicate content hashes |
 | `status:missing` | Show tracked entries missing from disk |
 
 ## Keyboard Shortcuts
@@ -107,6 +110,9 @@ On macOS, replace `Ctrl` with `Cmd`.
 | `Ctrl+I` or `i` | Toggle inspector drawer |
 | `Enter` | Open selected file or enter folder |
 | `Backspace` | Go to parent directory |
+| `Alt+←` / `Alt+→` | Navigate directory history back / forward (also mouse side buttons) |
+| `Shift+←` / `Shift+→` | Extend selection horizontally in Grid view |
+| `Esc` | Close overlay or clear selection |
 | `F2` | Rename selected file or folder inline |
 | `Delete` (`Cmd+Backspace` on macOS) | Move selected items to trash |
 | `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo tag operations |
