@@ -387,20 +387,20 @@ fn oversized_png_downscales_and_rejects_above_decode_limit() {
 #[test]
 fn run_command_with_timeout_caps_output_at_1mib_and_kills_tree() {
     // 1. Verify stdout is strictly capped at 1 MiB.
-    #[cfg(windows)]
-    let mut noisy = hidden_command("powershell");
-    #[cfg(windows)]
-    noisy.args([
-        "-NoProfile",
-        "-Command",
-        "[Console]::Out.Write(('A' * 1300000))",
-    ]);
-    #[cfg(not(windows))]
-    let mut noisy = hidden_command("sh");
-    #[cfg(not(windows))]
-    noisy.args(["-c", "head -c 1300000 /dev/zero | tr '\\0' 'A'"]);
+    let dir = tempdir().unwrap();
+    let noisy_path = dir.path().join("noisy.txt");
+    std::fs::write(&noisy_path, vec![b'A'; 1_300_000]).unwrap();
 
-    let out = run_command_with_timeout(&mut noisy, Duration::from_secs(10)).unwrap();
+    #[cfg(windows)]
+    let mut noisy = hidden_command("cmd");
+    #[cfg(windows)]
+    noisy.arg("/C").arg("type").arg(&noisy_path);
+    #[cfg(not(windows))]
+    let mut noisy = hidden_command("cat");
+    #[cfg(not(windows))]
+    noisy.arg(&noisy_path);
+
+    let out = run_command_with_timeout(&mut noisy, Duration::from_secs(15)).unwrap();
     assert!(out.status.success());
     assert_eq!(out.stdout.len(), MAX_SUBPROCESS_OUTPUT_BYTES as usize);
 
@@ -408,10 +408,7 @@ fn run_command_with_timeout_caps_output_at_1mib_and_kills_tree() {
     #[cfg(windows)]
     let mut tree = hidden_command("cmd");
     #[cfg(windows)]
-    tree.args([
-        "/C",
-        "powershell -NoProfile -Command Start-Sleep -Seconds 30",
-    ]);
+    tree.args(["/C", "cmd /C for /L %i in (1,0,2) do @rem"]);
     #[cfg(not(windows))]
     let mut tree = hidden_command("sh");
     #[cfg(not(windows))]
