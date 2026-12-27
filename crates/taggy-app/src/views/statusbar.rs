@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use taggy_core::SortOrder;
 
-use crate::app_config::ThemePreference;
+use crate::app_config::{MAX_RECENT_TAGS_LIMIT, MIN_RECENT_TAGS_LIMIT, ThemePreference};
 use crate::i18n::{
     LanguagePreference, Locale, items_count_label, scanning_label, selected_count_label, t,
 };
@@ -533,8 +533,8 @@ pub fn render_toast(app: &TaggyApp, cx: &mut Context<TaggyApp>) -> Option<gpui_k
 }
 
 /// Expanded Settings popover anchored above the bottom-right Settings button.
-/// Manages Theme (System / Dark / Light) and workspace `.taggy/config.toml`
-/// (`ignore_patterns` and `eager_hash_max_bytes`).
+/// Manages global preferences (Theme, Language, recent tags history limit) and
+/// workspace `.taggy/config.toml` (`ignore_patterns` and `eager_hash_max_bytes`).
 pub fn render_settings_popover(
     app: &TaggyApp,
     cx: &mut Context<TaggyApp>,
@@ -546,6 +546,7 @@ pub fn render_settings_popover(
     let loc = app.locale();
     let theme_pref = app.theme_pref;
     let lang_pref = app.lang_pref;
+    let recent_tags_limit_error = app.recent_tags_limit_error;
     let has_ws = app.workspace.is_some();
     let hash_mb = app.eager_hash_mb;
     let hash_options = eager_hash_options(hash_mb);
@@ -724,6 +725,73 @@ pub fn render_settings_popover(
                                                     ))
                                             },
                                         ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child(t(
+                                                loc,
+                                                "Recent tags history",
+                                                "最近标签保存数量",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(if recent_tags_limit_error {
+                                                p.danger
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child(if recent_tags_limit_error {
+                                                match loc {
+                                                    Locale::En => format!(
+                                                        "Enter {MIN_RECENT_TAGS_LIMIT}–{MAX_RECENT_TAGS_LIMIT}"
+                                                    ),
+                                                    Locale::ZhCn => format!(
+                                                        "请输入 {MIN_RECENT_TAGS_LIMIT}–{MAX_RECENT_TAGS_LIMIT}"
+                                                    ),
+                                                }
+                                            } else {
+                                                format!(
+                                                    "{MIN_RECENT_TAGS_LIMIT}–{MAX_RECENT_TAGS_LIMIT}"
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(68.0))
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.canvas)
+                                    .border_1()
+                                    .border_color(if recent_tags_limit_error {
+                                        p.danger
+                                    } else {
+                                        p.border_hairline
+                                    })
+                                    .child(
+                                        Input::new(&app.recent_tags_limit_input)
+                                            .appearance(false)
+                                            .small()
+                                            .text_size(px(11.5)),
                                     ),
                             ),
                     )

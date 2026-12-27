@@ -42,7 +42,10 @@ pub(crate) use query::active_search_trailing_token;
 #[cfg(test)]
 pub use selection::{MarqueeRect, marquee_intersecting_grid, marquee_intersecting_list};
 
-use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs, WorkspaceUiState};
+use crate::app_config::{
+    MAX_RECENT_TAGS_LIMIT, MIN_RECENT_TAGS_LIMIT, RecentWorkspaces, ThemePreference, UiPrefs,
+    WorkspaceUiState, clamp_recent_tags_limit,
+};
 use crate::i18n::{LanguagePreference, Locale, resolve_locale, t};
 use crate::model::{
     ActivePopover, ContextMenuState, DirTreeRow, FlashSeverity, InlineEditState, ItemKey,
@@ -260,6 +263,9 @@ pub struct TaggyApp {
     pub inline_edit_input: Entity<InputState>,
     pub color_hex_input: Entity<InputState>,
     pub ignore_patterns_input: Entity<InputState>,
+    pub recent_tags_limit: usize,
+    pub recent_tags_limit_input: Entity<InputState>,
+    pub recent_tags_limit_error: bool,
     pub eager_hash_mb: u64,
     pub inline_edit: Option<InlineEditState>,
     pub active_popover: ActivePopover,
@@ -367,8 +373,15 @@ impl TaggyApp {
         let modal_input = cx.new(|cx| InputState::new(window, cx));
         let inline_edit_input = cx.new(|cx| InputState::new(window, cx));
         let color_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
+        let recent_tags_limit = clamp_recent_tags_limit(ui_prefs.recent_tags_limit);
         let ignore_patterns_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(".git, node_modules, …"));
+        let recent_tags_limit_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder(format!("{MIN_RECENT_TAGS_LIMIT}–{MAX_RECENT_TAGS_LIMIT}"));
+            state.set_value(recent_tags_limit.to_string(), window, cx);
+            state
+        });
 
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -474,6 +487,25 @@ impl TaggyApp {
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                 }
+            },
+        );
+
+        let recent_tags_limit_sub = cx.subscribe_in(
+            &recent_tags_limit_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let raw = this.recent_tags_limit_input.read(cx).value().to_string();
+                    this.recent_tags_limit_error = Self::parse_recent_tags_limit(&raw).is_none();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_recent_tags_limit_input(false, window, cx);
+                }
+                InputEvent::Blur => {
+                    this.commit_recent_tags_limit_input(true, window, cx);
+                }
+                _ => {}
             },
         );
 
@@ -602,6 +634,9 @@ impl TaggyApp {
             inline_edit_input,
             color_hex_input,
             ignore_patterns_input,
+            recent_tags_limit,
+            recent_tags_limit_input,
+            recent_tags_limit_error: false,
             eager_hash_mb: 64,
             inline_edit: None,
             active_popover: ActivePopover::None,
@@ -611,6 +646,7 @@ impl TaggyApp {
                 modal_sub,
                 inline_sub,
                 color_sub,
+                recent_tags_limit_sub,
                 bounds_sub,
                 appearance_sub,
             ],
@@ -727,6 +763,7 @@ impl TaggyApp {
         self.ui_prefs.grid_cover = self.grid_cover;
         self.ui_prefs.theme = self.theme_pref;
         self.ui_prefs.language = self.lang_pref;
+        self.ui_prefs.recent_tags_limit = clamp_recent_tags_limit(self.recent_tags_limit);
         if self.runtime.persist_user_config {
             self.ui_prefs.save();
         }
@@ -827,13 +864,12 @@ impl TaggyApp {
     pub fn dismiss_settings(&mut self) {
         self.settings_open = false;
         self.settings_tools_expanded = false;
+        self.recent_tags_limit_error = false;
     }
 
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
-            self.dismiss_settings();
-            self.focus_handle.focus(window, cx);
-            cx.notify();
+            self.close_settings(window, cx);
         } else {
             self.open_settings(window, cx);
         }
@@ -841,6 +877,7 @@ impl TaggyApp {
 
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
+            self.commit_recent_tags_limit_input(true, window, cx);
             self.dismiss_settings();
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -962,6 +999,10 @@ impl TaggyApp {
     }
 
     pub fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent_tags_limit_error = false;
+        let limit_str = self.recent_tags_limit.to_string();
+        self.recent_tags_limit_input
+            .update(cx, |s, cx| s.set_value(limit_str, window, cx));
         let Some(ws) = &self.workspace else {
             return;
         };
@@ -970,6 +1011,66 @@ impl TaggyApp {
         self.eager_hash_mb = (cfg.eager_hash_max_bytes / (1024 * 1024)).max(1);
         self.ignore_patterns_input
             .update(cx, |s, cx| s.set_value(joined, window, cx));
+    }
+
+    pub fn parse_recent_tags_limit(raw: &str) -> Option<usize> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let val = trimmed.parse::<usize>().ok()?;
+        (MIN_RECENT_TAGS_LIMIT..=MAX_RECENT_TAGS_LIMIT)
+            .contains(&val)
+            .then_some(val)
+    }
+
+    pub fn set_recent_tags_limit(&mut self, limit: usize, cx: &mut Context<Self>) {
+        let clamped = clamp_recent_tags_limit(limit);
+        self.recent_tags_limit = clamped;
+        self.recent_tags_limit_error = false;
+        if let Some(ws) = &mut self.workspace {
+            if let Err(err) = ws.set_max_recent_tags(clamped) {
+                crate::logging::warn(format!("failed to update recent tags limit: {err}"));
+            }
+            self.recent_tags = ws.recent_tags().clone();
+        }
+        self.save_ui_prefs();
+        cx.notify();
+    }
+
+    pub fn commit_recent_tags_limit_input(
+        &mut self,
+        revert_on_invalid: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let raw = self.recent_tags_limit_input.read(cx).value().to_string();
+        match Self::parse_recent_tags_limit(&raw) {
+            Some(val) => {
+                let canonical = val.to_string();
+                if raw != canonical {
+                    self.recent_tags_limit_input
+                        .update(cx, |s, cx| s.set_value(canonical, window, cx));
+                }
+                if val != self.recent_tags_limit || self.recent_tags_limit_error {
+                    self.set_recent_tags_limit(val, cx);
+                }
+                true
+            }
+            None => {
+                if revert_on_invalid {
+                    let current = self.recent_tags_limit.to_string();
+                    self.recent_tags_limit_error = false;
+                    self.recent_tags_limit_input
+                        .update(cx, |s, cx| s.set_value(current, window, cx));
+                    cx.notify();
+                } else {
+                    self.recent_tags_limit_error = true;
+                    cx.notify();
+                }
+                false
+            }
+        }
     }
 
     pub fn save_workspace_config(&mut self, cx: &mut Context<Self>) {

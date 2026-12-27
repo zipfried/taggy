@@ -259,6 +259,18 @@ fn default_grid_cell_w() -> f32 {
     crate::theme::GRID_CELL_W
 }
 
+pub const DEFAULT_RECENT_TAGS_LIMIT: usize = taggy_core::MAX_RECENT_TAGS;
+pub const MIN_RECENT_TAGS_LIMIT: usize = 0;
+pub const MAX_RECENT_TAGS_LIMIT: usize = 200;
+
+pub fn clamp_recent_tags_limit(limit: usize) -> usize {
+    limit.clamp(MIN_RECENT_TAGS_LIMIT, MAX_RECENT_TAGS_LIMIT)
+}
+
+fn default_recent_tags_limit() -> usize {
+    DEFAULT_RECENT_TAGS_LIMIT
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
@@ -300,6 +312,8 @@ pub struct UiPrefs {
     pub theme: ThemePreference,
     #[serde(default)]
     pub language: crate::i18n::LanguagePreference,
+    #[serde(default = "default_recent_tags_limit")]
+    pub recent_tags_limit: usize,
 }
 
 impl Default for UiPrefs {
@@ -320,6 +334,7 @@ impl Default for UiPrefs {
             grid_cover: false,
             theme: ThemePreference::default(),
             language: crate::i18n::LanguagePreference::default(),
+            recent_tags_limit: default_recent_tags_limit(),
         }
     }
 }
@@ -416,6 +431,7 @@ mod ui_prefs_tests {
             grid_cover: true,
             theme: ThemePreference::Light,
             language: crate::i18n::LanguagePreference::ZhCn,
+            recent_tags_limit: 24,
         };
 
         let encoded = toml::to_string_pretty(&prefs).unwrap();
@@ -436,6 +452,7 @@ mod ui_prefs_tests {
         assert_eq!(decoded.sort_order, "name");
         assert!(!decoded.grid_cover);
         assert_eq!(decoded.theme, ThemePreference::System);
+        assert_eq!(decoded.recent_tags_limit, DEFAULT_RECENT_TAGS_LIMIT);
         assert_eq!(decoded.window_x, None);
     }
 

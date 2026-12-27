@@ -107,12 +107,15 @@ impl TaggyApp {
 
     fn finish_open_workspace(
         &mut self,
-        ws: Workspace,
+        mut ws: Workspace,
         verify: VerifyReport,
         media_meta_cache: taggy_core::MediaMetaCache,
         cx: &mut Context<Self>,
     ) {
         let root = ws.root().to_path_buf();
+        if let Err(err) = ws.set_max_recent_tags(self.recent_tags_limit) {
+            crate::logging::warn(format!("failed to apply recent tags limit: {err}"));
+        }
         self.opening_workspace = false;
         self.index.set_media_meta_cache(media_meta_cache);
         self.recent
@@ -275,7 +278,10 @@ impl TaggyApp {
             return;
         };
         match Workspace::init_and_open(&dir) {
-            Ok(ws) => {
+            Ok(mut ws) => {
+                if let Err(err) = ws.set_max_recent_tags(self.recent_tags_limit) {
+                    crate::logging::warn(format!("failed to apply recent tags limit: {err}"));
+                }
                 let root = ws.root().to_path_buf();
                 self.recent
                     .push_with_save(&root, self.runtime.persist_user_config);

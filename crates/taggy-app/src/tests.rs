@@ -4685,3 +4685,107 @@ fn bundled_fonts_register_and_shape_latin_and_cjk(cx: &mut TestAppContext) {
         }
     });
 }
+
+#[gpui_kit::test]
+fn recent_tags_limit_setting_validates_trims_and_controls_quick_tag_display(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::QuickTagCandidate;
+    use gpui_kit::AppContext as _;
+    use taggy_core::EntryKind;
+
+    assert_eq!(TaggyApp::parse_recent_tags_limit("0"), Some(0));
+    assert_eq!(TaggyApp::parse_recent_tags_limit(" 50 "), Some(50));
+    assert_eq!(TaggyApp::parse_recent_tags_limit("200"), Some(200));
+    assert_eq!(TaggyApp::parse_recent_tags_limit(""), None);
+    assert_eq!(TaggyApp::parse_recent_tags_limit("abc"), None);
+    assert_eq!(TaggyApp::parse_recent_tags_limit("-5"), None);
+    assert_eq!(TaggyApp::parse_recent_tags_limit("201"), None);
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("track.wav"), b"t").unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+
+    let app_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let app_cell_init = app_cell.clone();
+    let dir_path = dir.path().to_path_buf();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| TaggyApp::new(Some(dir_path.clone()), window, cx));
+        *app_cell_init.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let app = app_cell.borrow().clone().unwrap();
+
+    window
+        .update(cx, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.init_current_dir(cx);
+                let ws = app.workspace.as_mut().unwrap();
+                let mut ids = Vec::new();
+                for i in 0..20 {
+                    ids.push(ws.ensure_tag_path(&format!("tag-{i:02}")).unwrap());
+                }
+                for &tid in &ids[..18] {
+                    ws.tag_path("track.wav", EntryKind::File, tid).unwrap();
+                }
+                app.refresh_all(cx);
+
+                // Default limit (50) lets QuickTag display all 18 saved recent tags (> 12).
+                let cands_all_recent = app.quick_tag_candidates("");
+                assert_eq!(cands_all_recent.len(), 18);
+                assert!(
+                    cands_all_recent
+                        .iter()
+                        .all(|c| matches!(c, QuickTagCandidate::Existing { recent: true, .. }))
+                );
+
+                // Lowering the limit via input immediately trims memory + SQLite and QuickTag.
+                app.recent_tags_limit_input
+                    .update(cx, |s, cx| s.set_value("5", window, cx));
+                assert!(app.commit_recent_tags_limit_input(false, window, cx));
+                assert_eq!(app.recent_tags_limit, 5);
+                assert_eq!(app.ui_prefs.recent_tags_limit, 5);
+                assert!(!app.recent_tags_limit_error);
+                assert_eq!(app.recent_tags.len(), 5);
+
+                let cands_five = app.quick_tag_candidates("");
+                assert_eq!(cands_five.len(), 12);
+                let recent_shown = cands_five
+                    .iter()
+                    .filter(|c| matches!(c, QuickTagCandidate::Existing { recent: true, .. }))
+                    .count();
+                assert_eq!(recent_shown, 5);
+
+                // Invalid value sets error on Enter and reverts on Blur/close.
+                app.recent_tags_limit_input
+                    .update(cx, |s, cx| s.set_value("999", window, cx));
+                assert!(!app.commit_recent_tags_limit_input(false, window, cx));
+                assert!(app.recent_tags_limit_error);
+                assert_eq!(app.recent_tags_limit, 5);
+
+                assert!(!app.commit_recent_tags_limit_input(true, window, cx));
+                assert!(!app.recent_tags_limit_error);
+                assert_eq!(app.recent_tags_limit_input.read(cx).value(), "5");
+
+                // Setting limit to 0 clears recent tags; QuickTag still shows 12 non-recent tags.
+                app.recent_tags_limit_input
+                    .update(cx, |s, cx| s.set_value("0", window, cx));
+                assert!(app.commit_recent_tags_limit_input(false, window, cx));
+                assert_eq!(app.recent_tags_limit, 0);
+                assert!(app.recent_tags.is_empty());
+
+                let cands_zero = app.quick_tag_candidates("");
+                assert_eq!(cands_zero.len(), 12);
+                assert!(
+                    cands_zero
+                        .iter()
+                        .all(|c| matches!(c, QuickTagCandidate::Existing { recent: false, .. }))
+                );
+            });
+        })
+        .unwrap();
+}
