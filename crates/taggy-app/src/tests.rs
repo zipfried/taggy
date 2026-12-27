@@ -3859,3 +3859,70 @@ fn a3_step_lightbox_skips_dirs_missing_and_other(cx: &mut TestAppContext) {
         assert_eq!(app.focused_index, Some(pic_idx));
     });
 }
+
+#[gpui_kit::test]
+fn a4a_relink_candidates_rank_size_name_kind_and_filter(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let payload = b"exact-match-payload-1234";
+    std::fs::write(dir.path().join("kick.wav"), payload).unwrap();
+    std::fs::create_dir_all(dir.path().join("moved")).unwrap();
+    std::fs::write(dir.path().join("moved/kick.wav"), payload).unwrap();
+    std::fs::write(dir.path().join("moved/other.wav"), b"diff").unwrap();
+    std::fs::write(dir.path().join("kick.txt"), b"txt").unwrap();
+    std::fs::create_dir_all(dir.path().join("kick_dir")).unwrap();
+
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let tid = ws.create_tag(None, "drums", None).unwrap();
+    let ids = ws
+        .tag_paths(&[("kick.wav", taggy_core::EntryKind::File)], tid)
+        .unwrap();
+    let missing_id = ids[0];
+    std::fs::remove_file(dir.path().join("kick.wav")).unwrap();
+    ws.verify_managed().unwrap();
+    drop(ws);
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, _cx| {
+        app.path_index = vec![
+            taggy_core::ScannedItem {
+                rel_path: "moved/other.wav".to_string(),
+                kind: taggy_core::EntryKind::File,
+                ino: None,
+            },
+            taggy_core::ScannedItem {
+                rel_path: "kick.txt".to_string(),
+                kind: taggy_core::EntryKind::File,
+                ino: None,
+            },
+            taggy_core::ScannedItem {
+                rel_path: "kick_dir".to_string(),
+                kind: taggy_core::EntryKind::Dir,
+                ino: None,
+            },
+            taggy_core::ScannedItem {
+                rel_path: "moved/kick.wav".to_string(),
+                kind: taggy_core::EntryKind::File,
+                ino: None,
+            },
+        ];
+        app.index
+            .meta_cache
+            .insert("moved/other.wav".to_string(), (4, 0));
+        app.index.meta_cache.insert("kick.txt".to_string(), (3, 0));
+        app.index
+            .meta_cache
+            .insert("moved/kick.wav".to_string(), (payload.len() as u64, 0));
+
+        // When filter equals original missing path, shows top ranked candidates (dirs excluded)
+        let cands = app.relink_candidates(missing_id, "kick.wav");
+        assert!(!cands.iter().any(|c| c.rel_path == "kick_dir"));
+        assert_eq!(cands[0].rel_path, "moved/kick.wav");
+        assert!(cands[0].exact_size);
+        assert!(cands[0].same_name);
+
+        // Typing a substring narrows candidates
+        let filtered = app.relink_candidates(missing_id, "other");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].rel_path, "moved/other.wav");
+    });
+}

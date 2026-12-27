@@ -1,4 +1,4 @@
-use crate::model::{LauncherMode, ModalKind};
+use crate::model::{LauncherMode, ModalKind, format_bytes, format_mtime_local};
 use crate::state::{QuickJumpItem, QuickTagCandidate, TaggyApp};
 use crate::theme::{ThemePalette, palette, tag_color_for};
 use crate::views::components::{shortcut_text, tag_pill};
@@ -102,7 +102,7 @@ pub fn render_overlay(
             )
         }
         ModalKind::RelinkEntry(_) => (
-            420.0,
+            440.0,
             "Relink Missing Entry".to_string(),
             None,
             div()
@@ -659,38 +659,154 @@ pub fn render_overlay(
                     .into_any_element(),
             )
         }
-        ModalKind::RelinkEntry(entry_id) => Some(
-            div()
-                .flex()
-                .items_center()
-                .px_2()
-                .py_2()
-                .border_t_1()
-                .border_color(p.border_hairline)
-                .child(
-                    div()
-                        .id("relink-browse")
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .h(px(24.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(p.control)
-                        .border_1()
-                        .border_color(p.border_control)
-                        .text_size(px(12.0))
-                        .text_color(p.text_primary)
-                        .hover(move |s| s.bg(p.control_hover).border_color(p.accent))
-                        .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
-                        .child("Browse…")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.pick_relink_target(entry_id, cx);
-                        })),
-                )
-                .into_any_element(),
-        ),
+        ModalKind::RelinkEntry(entry_id) => {
+            let info = app.missing_entry_info(entry_id);
+            let cands = app.relink_candidates(entry_id, &query);
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .when_some(info, |el, (orig_rel, kind, orig_size, orig_mtime)| {
+                        let mut meta_parts = Vec::new();
+                        if kind == taggy_core::EntryKind::File
+                            && let Some(sz) = orig_size
+                        {
+                            meta_parts.push(format_bytes(sz));
+                        }
+                        if let Some(mt) = orig_mtime {
+                            meta_parts.push(format_mtime_local(mt));
+                        }
+                        let meta_line = meta_parts.join(" · ");
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2()
+                                .py(px(5.0))
+                                .bg(p.chrome)
+                                .border_b_1()
+                                .border_color(p.border_hairline)
+                                .text_size(px(11.0))
+                                .text_color(p.text_muted)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono_font.clone())
+                                        .child(orig_rel),
+                                )
+                                .when(!meta_line.is_empty(), |el| {
+                                    el.child(div().flex_shrink_0().child(meta_line))
+                                }),
+                        )
+                    })
+                    .when(!cands.is_empty(), |el| {
+                        el.child(div().flex().flex_col().py_1().children(
+                            cands.into_iter().enumerate().map(|(i, cand)| {
+                                let is_cur = i == cursor;
+                                let name = taggy_core::path::rel_name(&cand.rel_path).to_string();
+                                let parent =
+                                    cand.rel_path.rsplit_once('/').map(|(d, _)| format!("{d}/"));
+                                let target_rel = cand.rel_path.clone();
+                                let size_label = cand.size.map(format_bytes);
+                                div()
+                                    .id(SharedString::from(format!("relink-cand-{i}")))
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .bg(if is_cur { p.selected } else { p.overlay })
+                                    .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
+                                    .text_size(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_shrink(0.5)
+                                                    .truncate()
+                                                    .text_color(p.text_primary)
+                                                    .child(name),
+                                            )
+                                            .when_some(parent, |el, dp| {
+                                                el.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_shrink(1.0)
+                                                        .truncate()
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.text_muted)
+                                                        .child(dp),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(size_label, |el, sz| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono_font.clone())
+                                                .text_size(px(11.0))
+                                                .text_color(if cand.exact_size {
+                                                    p.accent
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .child(sz),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.relink_entry_to(entry_id, &target_rel, window, cx);
+                                    }))
+                            }),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px_2()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(p.border_hairline)
+                            .child(
+                                div()
+                                    .id("relink-browse")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(p.control)
+                                    .border_1()
+                                    .border_color(p.border_control)
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_primary)
+                                    .hover(move |s| s.bg(p.control_hover).border_color(p.accent))
+                                    .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
+                                    .child("Browse…")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pick_relink_target(entry_id, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        }
         ModalKind::Confirm {
             detail,
             confirm_label,

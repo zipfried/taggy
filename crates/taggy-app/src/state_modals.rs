@@ -10,6 +10,33 @@ use crate::model::{
 };
 use crate::state::TaggyApp;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelinkCandidate {
+    pub rel_path: String,
+    pub size: Option<u64>,
+    pub exact_size: bool,
+    pub same_name: bool,
+}
+
+fn name_tokens(stem: &str) -> HashSet<String> {
+    stem.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn split_stem_ext(name_lower: &str, is_file: bool) -> (&str, Option<&str>) {
+    if is_file
+        && let Some((s, e)) = name_lower.rsplit_once('.')
+        && !s.is_empty()
+        && !e.is_empty()
+    {
+        (s, Some(e))
+    } else {
+        (name_lower, None)
+    }
+}
+
 fn modal_placeholder(kind: &ModalKind) -> &'static str {
     match kind {
         ModalKind::QuickTag => "tag or parent/child, another…",
@@ -61,6 +88,10 @@ impl TaggyApp {
         self.modal_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
         let is_confirm = matches!(self.modal, ModalKind::Confirm { .. });
+        let relink_id = match self.modal {
+            ModalKind::RelinkEntry(eid) => Some(eid),
+            _ => None,
+        };
         let val = initial.to_string();
         self.modal_input.update(cx, |s, cx| {
             s.set_placeholder(placeholder, window, cx);
@@ -71,6 +102,9 @@ impl TaggyApp {
         });
         if is_confirm {
             self.modal_focus_handle.focus(window, cx);
+        }
+        if let Some(eid) = relink_id {
+            self.warm_relink_candidate_sizes(eid, cx);
         }
         cx.notify();
     }
@@ -144,6 +178,9 @@ impl TaggyApp {
                 self.filtered_recent_workspaces(query.trim()).len() + 1
             }
             ModalKind::MergeTag(source_id) => self.merge_candidates(*source_id, query.trim()).len(),
+            ModalKind::RelinkEntry(entry_id) => {
+                self.relink_candidates(*entry_id, query.trim()).len()
+            }
             _ => 0,
         }
     }
@@ -162,6 +199,7 @@ impl TaggyApp {
                 Some((38.0, 260.0, self.modal_cursor.min(recents_len - 1)))
             }
             ModalKind::MergeTag(_) => Some((26.0, 260.0, self.modal_cursor)),
+            ModalKind::RelinkEntry(_) => Some((26.0, 140.0, self.modal_cursor)),
             _ => None,
         }
     }
@@ -405,23 +443,23 @@ impl TaggyApp {
                 self.close_modal(window, cx);
             }
             ModalKind::RelinkEntry(eid) => {
-                if !trimmed.is_empty()
-                    && let Some(ws) = &mut self.workspace
-                {
-                    match ws.relink_missing(eid, &trimmed) {
-                        Ok(()) => {
-                            self.refresh_all(cx);
-                            self.sync_watcher_dirs(cx);
-                            self.set_flash(
-                                FlashSeverity::Info,
-                                format!("relinked → {trimmed}"),
-                                cx,
-                            );
-                        }
-                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
-                    }
+                let cands = self.relink_candidates(eid, &trimmed);
+                let orig_rel = self.missing_entry_info(eid).map(|(r, _, _, _)| r);
+                let manual_exists = !trimmed.is_empty()
+                    && orig_rel.as_deref() != Some(trimmed.as_str())
+                    && self.workspace.as_ref().is_some_and(|ws| {
+                        taggy_core::path::join_rel_path(ws.root(), &trimmed).exists()
+                    });
+                if manual_exists {
+                    self.relink_entry_to(eid, &trimmed, window, cx);
+                } else if let Some(cand) = cands.get(self.modal_cursor).or_else(|| cands.first()) {
+                    let target = cand.rel_path.clone();
+                    self.relink_entry_to(eid, &target, window, cx);
+                } else if !trimmed.is_empty() {
+                    self.relink_entry_to(eid, &trimmed, window, cx);
+                } else {
+                    self.close_modal(window, cx);
                 }
-                self.close_modal(window, cx);
             }
         }
     }
@@ -603,6 +641,202 @@ impl TaggyApp {
         out.sort_by_key(|(_, path)| path.to_lowercase());
         out.truncate(12);
         out
+    }
+
+    pub fn missing_entry_info(
+        &self,
+        entry_id: EntryId,
+    ) -> Option<(String, EntryKind, Option<u64>, Option<i64>)> {
+        let ws = self.workspace.as_ref()?;
+        let e = ws.state().entries.get(&entry_id)?;
+        Some((e.rel_path.clone(), e.kind, e.size, e.mtime_ms))
+    }
+
+    pub fn relink_candidates(&self, entry_id: EntryId, raw_filter: &str) -> Vec<RelinkCandidate> {
+        let Some((orig_rel, orig_kind, orig_size, _)) = self.missing_entry_info(entry_id) else {
+            return Vec::new();
+        };
+        let is_file = orig_kind == EntryKind::File;
+        let orig_name = taggy_core::path::rel_name(&orig_rel).to_lowercase();
+        let (orig_stem, orig_ext) = split_stem_ext(&orig_name, is_file);
+        let orig_tokens = name_tokens(orig_stem);
+
+        let trimmed = raw_filter.trim();
+        let filter_lower = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(&orig_rel) {
+            None
+        } else {
+            Some(trimmed.to_lowercase())
+        };
+
+        let managed_map = self
+            .workspace
+            .as_ref()
+            .map(|ws| &ws.state().present_path_to_entry);
+
+        #[cfg(test)]
+        let pool: &[taggy_core::ScannedItem] = if !self.path_index.is_empty() {
+            &self.path_index
+        } else {
+            self.index.items()
+        };
+        #[cfg(not(test))]
+        let pool: &[taggy_core::ScannedItem] = self.index.items();
+
+        let mut scored: Vec<_> = pool
+            .iter()
+            .filter(|s| s.kind == orig_kind && s.rel_path != orig_rel)
+            .filter(|s| {
+                !managed_map
+                    .is_some_and(|m| m.get(&s.rel_path).is_some_and(|&owner| owner != entry_id))
+            })
+            .filter(|s| match filter_lower.as_deref() {
+                Some(f) => s.rel_path.to_lowercase().contains(f),
+                None => true,
+            })
+            .map(|s| {
+                let cand_name = taggy_core::path::rel_name(&s.rel_path).to_lowercase();
+                let (cand_stem, cand_ext) = split_stem_ext(&cand_name, is_file);
+                let cand_size = is_file
+                    .then(|| {
+                        self.index
+                            .meta_cache
+                            .get(&s.rel_path)
+                            .map(|&(sz, _)| sz)
+                            .or_else(|| {
+                                self.index.media_meta_cache.get(&s.rel_path).map(|m| m.size)
+                            })
+                    })
+                    .flatten();
+                let same_name = cand_name == orig_name;
+                let same_ext = is_file && orig_ext.is_some() && cand_ext == orig_ext;
+                let exact_size = is_file && orig_size.is_some() && cand_size == orig_size;
+                let cand_tokens = name_tokens(cand_stem);
+                let mut token_score = orig_tokens.intersection(&cand_tokens).count();
+                if !orig_stem.is_empty()
+                    && (cand_stem.contains(orig_stem) || orig_stem.contains(cand_stem))
+                {
+                    token_score += 2;
+                }
+                let rank = (
+                    exact_size && same_ext,
+                    same_name,
+                    exact_size,
+                    same_ext,
+                    token_score,
+                );
+                (
+                    rank,
+                    s.rel_path.len(),
+                    s.rel_path.to_lowercase(),
+                    RelinkCandidate {
+                        rel_path: s.rel_path.clone(),
+                        size: cand_size,
+                        exact_size,
+                        same_name,
+                    },
+                )
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        scored.into_iter().take(5).map(|(_, _, _, c)| c).collect()
+    }
+
+    fn warm_relink_candidate_sizes(&mut self, entry_id: EntryId, cx: &mut Context<Self>) {
+        let Some((orig_rel, orig_kind, orig_size, _)) = self.missing_entry_info(entry_id) else {
+            return;
+        };
+        if orig_kind != EntryKind::File || orig_size.is_none() {
+            return;
+        }
+        let Some(root) = self.workspace.as_ref().map(|ws| ws.root().to_path_buf()) else {
+            return;
+        };
+        let orig_name = taggy_core::path::rel_name(&orig_rel).to_lowercase();
+        let (_, orig_ext) = split_stem_ext(&orig_name, true);
+        let to_stat: Vec<String> = self
+            .index
+            .items()
+            .iter()
+            .filter(|s| s.kind == EntryKind::File && s.rel_path != orig_rel)
+            .filter(|s| !self.index.meta_cache.contains_key(&s.rel_path))
+            .filter(|s| {
+                let n = taggy_core::path::rel_name(&s.rel_path).to_lowercase();
+                let (_, ext) = split_stem_ext(&n, true);
+                n == orig_name || (orig_ext.is_some() && ext == orig_ext)
+            })
+            .take(512)
+            .map(|s| s.rel_path.clone())
+            .collect();
+        if to_stat.is_empty() {
+            return;
+        }
+        let open_epoch = self.open_epoch;
+        let stat_batch = move || -> Vec<(String, (u64, i64))> {
+            to_stat
+                .into_iter()
+                .filter_map(|rel| {
+                    let abs = taggy_core::path::join_rel_path(&root, &rel);
+                    let meta = std::fs::symlink_metadata(&abs).ok()?;
+                    let sz = meta.len();
+                    let mt = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    Some((rel, (sz, mt)))
+                })
+                .collect()
+        };
+        if !self.runtime.async_open {
+            for (rel, pair) in stat_batch() {
+                self.index.meta_cache.insert(rel, pair);
+            }
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_executor()
+                .spawn(async move { stat_batch() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.open_epoch != open_epoch {
+                    return;
+                }
+                for (rel, pair) in rows {
+                    app.index.meta_cache.insert(rel, pair);
+                }
+                if matches!(app.modal, ModalKind::RelinkEntry(id) if id == entry_id) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn relink_entry_to(
+        &mut self,
+        entry_id: EntryId,
+        rel_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws) = &mut self.workspace {
+            match ws.relink_missing(entry_id, rel_path) {
+                Ok(()) => {
+                    self.refresh_all(cx);
+                    self.sync_watcher_dirs(cx);
+                    self.set_flash(FlashSeverity::Info, format!("relinked → {rel_path}"), cx);
+                }
+                Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+            }
+        }
+        self.close_modal(window, cx);
     }
 
     pub fn pick_relink_target(&mut self, entry_id: EntryId, cx: &mut Context<Self>) {
