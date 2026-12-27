@@ -29,6 +29,8 @@ use taggy_core::ScannedItem;
 pub use crate::state_modals::CommandId;
 pub use crate::state_modals::{QuickJumpItem, QuickTagCandidate};
 #[cfg(test)]
+pub(crate) use fs_ops::{copy_external_entries, is_same_or_descendant_dir, unique_dest_path};
+#[cfg(test)]
 pub use preview::CachedThumb;
 pub use preview::PreviewState;
 #[cfg(test)]

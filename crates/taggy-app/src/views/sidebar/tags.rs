@@ -2,9 +2,9 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AnyElement, AppContext, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder, px, uniform_list,
+    AnyElement, AppContext, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    div, prelude::FluentBuilder, px, uniform_list,
 };
 
 use crate::model::{ContextMenuTarget, DragEntries, DragTag, InlineEditState, SidebarTagRow};
@@ -455,6 +455,10 @@ fn render_tag_row(
                 .drag_over::<DragEntries>(move |s, _, _, _| s.bg(p.selected))
                 .on_drop(cx.listener(move |this, drag: &DragEntries, _, cx| {
                     this.tag_dragged_items(&drag.items, tid, cx);
+                }))
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(p.selected))
+                .on_drop(cx.listener(move |this, ext: &ExternalPaths, _, cx| {
+                    this.import_external_paths(ext.paths(), Some(tid), cx);
                 }))
                 .when(visual_depth > 0, |el| {
                     el.children(render_indent_guides(visual_depth, 12.5, p))

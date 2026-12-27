@@ -2,8 +2,9 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    Context, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder, px,
+    Context, ExternalPaths, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, img,
+    prelude::FluentBuilder, px,
 };
 
 use crate::state::TaggyApp;
@@ -28,6 +29,7 @@ pub(super) fn render_empty_or_uninitialized(
     let recent = app.recent.recent.clone();
 
     div()
+        .id("welcome-drop-zone")
         .flex()
         .flex_col()
         .flex_1()
@@ -36,6 +38,10 @@ pub(super) fn render_empty_or_uninitialized(
         .justify_center()
         .gap_4()
         .bg(p.canvas)
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(p.selected))
+        .on_drop(cx.listener(|this, ext: &ExternalPaths, _, cx| {
+            this.open_dropped_external_workspace(ext.paths(), cx);
+        }))
         .child(
             div()
                 .flex()

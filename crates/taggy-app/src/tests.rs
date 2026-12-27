@@ -3651,3 +3651,120 @@ fn a1_quick_tag_for_dir_does_not_clobber_file_selection(cx: &mut TestAppContext)
         });
     });
 }
+
+#[test]
+fn a2_unique_dest_path_and_self_descendant_check() {
+    use crate::state::{is_same_or_descendant_dir, unique_dest_path};
+
+    let dir = tempdir().unwrap();
+    let p = dir.path();
+
+    // Non-existing stays unchanged
+    assert_eq!(unique_dest_path(p, "foo.png", false), p.join("foo.png"));
+
+    // Existing file with extension gets " (1)", then " (2)"
+    std::fs::write(p.join("foo.png"), b"0").unwrap();
+    assert_eq!(unique_dest_path(p, "foo.png", false), p.join("foo (1).png"));
+    std::fs::write(p.join("foo (1).png"), b"1").unwrap();
+    assert_eq!(unique_dest_path(p, "foo.png", false), p.join("foo (2).png"));
+
+    // Dotfile appends suffix at end
+    std::fs::write(p.join(".gitignore"), b"").unwrap();
+    assert_eq!(
+        unique_dest_path(p, ".gitignore", false),
+        p.join(".gitignore (1)")
+    );
+
+    // Existing directory appends suffix at end even if it contains a dot
+    std::fs::create_dir_all(p.join("v1.0")).unwrap();
+    assert_eq!(unique_dest_path(p, "v1.0", true), p.join("v1.0 (1)"));
+
+    // Self / descendant rejection
+    let parent = p.join("album");
+    let child = parent.join("sub");
+    let sibling = p.join("other");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    assert!(is_same_or_descendant_dir(&parent, &parent));
+    assert!(is_same_or_descendant_dir(&parent, &child));
+    assert!(!is_same_or_descendant_dir(&parent, &sibling));
+}
+
+#[test]
+fn a2_copy_external_entries_collision_skip_and_reject_self() {
+    use crate::state::copy_external_entries;
+
+    let ws = tempdir().unwrap();
+    let ext = tempdir().unwrap();
+    std::fs::write(ws.path().join("photo.png"), b"existing").unwrap();
+    std::fs::write(ext.path().join("photo.png"), b"new-photo").unwrap();
+
+    // Directory with nested file and nested .taggy (must be skipped)
+    let ext_dir = ext.path().join("folder");
+    std::fs::create_dir_all(ext_dir.join(".taggy")).unwrap();
+    std::fs::write(ext_dir.join(".taggy/config.toml"), b"ignore").unwrap();
+    std::fs::write(ext_dir.join("clip.mp4"), b"video").unwrap();
+
+    // Self-copy rejection
+    let ws_dir = ws.path().join("selfdir");
+    let ws_sub = ws_dir.join("nested");
+    std::fs::create_dir_all(&ws_sub).unwrap();
+
+    let sources = vec![
+        ext.path().join("photo.png"),
+        ext_dir,
+        ws.path().join("photo.png"), // already directly in target dir -> skip
+    ];
+    let res = copy_external_entries(ws.path(), None, &sources);
+    assert_eq!(res.skipped, 1);
+    assert_eq!(res.imported.len(), 2);
+    assert_eq!(res.errors.len(), 0);
+    assert_eq!(
+        std::fs::read(ws.path().join("photo.png")).unwrap(),
+        b"existing"
+    );
+    assert_eq!(
+        std::fs::read(ws.path().join("photo (1).png")).unwrap(),
+        b"new-photo"
+    );
+    assert!(ws.path().join("folder/clip.mp4").exists());
+    assert!(!ws.path().join("folder/.taggy").exists());
+
+    // Copying ws_dir into ws_dir/nested must error
+    let self_res = copy_external_entries(ws.path(), Some("selfdir/nested"), &[ws_dir]);
+    assert!(self_res.imported.is_empty());
+    assert_eq!(self_res.errors.len(), 1);
+}
+
+#[gpui_kit::test]
+fn a2_import_external_paths_and_tag_undoable(cx: &mut TestAppContext) {
+    let ws_dir = tempdir().unwrap();
+    let ext_dir = tempdir().unwrap();
+    let src_file = ext_dir.path().join("sample.wav");
+    std::fs::write(&src_file, b"audio").unwrap();
+
+    let mut ws = taggy_core::Workspace::init_and_open(ws_dir.path()).unwrap();
+    let tag_id = ws.create_tag(None, "fx", None).unwrap();
+    drop(ws);
+
+    let app = setup(cx, Some(ws_dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        // Import onto tag "fx" -> copies file and applies tag in one undoable batch
+        app.import_external_paths(std::slice::from_ref(&src_file), Some(tag_id), cx);
+        assert!(ws_dir.path().join("sample.wav").exists());
+        let ws = app.workspace.as_ref().unwrap();
+        let eid = ws
+            .state()
+            .present_path_to_entry
+            .get("sample.wav")
+            .copied()
+            .unwrap();
+        assert_eq!(ws.entry_explicit_tags(eid), vec![tag_id]);
+        assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+        // Undo removes the tag assignment cleanly
+        app.undo_action(cx);
+        let ws = app.workspace.as_ref().unwrap();
+        assert!(!ws.state().present_path_to_entry.contains_key("sample.wav"));
+    });
+}

@@ -5,7 +5,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AppContext, ClickEvent, Context, ExternalDragPayload, FileDragPaths, FontWeight,
+    AppContext, ClickEvent, Context, ExternalDragPayload, ExternalPaths, FileDragPaths, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px, rgba,
     uniform_list,
@@ -268,6 +268,12 @@ pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                        s.bg(p.accent_subtle).border_1().border_color(p.accent)
+                    })
+                    .on_drop(cx.listener(|this, ext: &ExternalPaths, _, cx| {
+                        this.import_external_paths(ext.paths(), None, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -295,6 +301,12 @@ pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                        s.bg(p.accent_subtle).border_1().border_color(p.accent)
+                    })
+                    .on_drop(cx.listener(|this, ext: &ExternalPaths, _, cx| {
+                        this.import_external_paths(ext.paths(), None, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, window, cx| {

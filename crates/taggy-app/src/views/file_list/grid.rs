@@ -6,10 +6,10 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AppContext, ClickEvent, Context, ExternalDragPayload, FileDragPaths, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, canvas, div, img, prelude::FluentBuilder, px,
-    uniform_list,
+    AppContext, ClickEvent, Context, ExternalDragPayload, ExternalPaths, FileDragPaths,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, canvas, div, img,
+    prelude::FluentBuilder, px, uniform_list,
 };
 use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
 
@@ -93,6 +93,12 @@ pub(super) fn render_thumbnail_grid(
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                        s.bg(p.accent_subtle).border_1().border_color(p.accent)
+                    })
+                    .on_drop(cx.listener(|this, ext: &ExternalPaths, _, cx| {
+                        this.import_external_paths(ext.paths(), None, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -118,6 +124,12 @@ pub(super) fn render_thumbnail_grid(
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                        s.bg(p.accent_subtle).border_1().border_color(p.accent)
+                    })
+                    .on_drop(cx.listener(|this, ext: &ExternalPaths, _, cx| {
+                        this.import_external_paths(ext.paths(), None, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, window, cx| {

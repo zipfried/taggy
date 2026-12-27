@@ -2,9 +2,9 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Focusable, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
-    Window, deferred, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, ExternalPaths, Focusable, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement,
+    Styled, Window, deferred, div, prelude::FluentBuilder, px,
 };
 use taggy_core::{EntryKind, EntryStatus, Term};
 
@@ -87,7 +87,16 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
             .h(px(TOPBAR_H))
             .bg(p.canvas)
             .border_b_0()
-            .child(div().flex_1().h_full());
+            .child(
+                div()
+                    .id("topbar-empty")
+                    .flex_1()
+                    .h_full()
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(p.selected))
+                    .on_drop(cx.listener(|this, ext: &ExternalPaths, _, cx| {
+                        this.open_dropped_external_workspace(ext.paths(), cx);
+                    })),
+            );
     }
 
     let ws_name = app.workspace_name();
@@ -575,6 +584,10 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .h_full()
                 .pr_2()
                 .gap_2()
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(p.selected))
+                .on_drop(cx.listener(|this, ext: &ExternalPaths, _, cx| {
+                    this.open_dropped_external_workspace(ext.paths(), cx);
+                }))
                 // Fixed Left Group: Sidebar toggle + Workspace dropdown
                 .child(
                     div()

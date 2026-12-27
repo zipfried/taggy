@@ -1,12 +1,282 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{ClipboardEntry, ClipboardItem, Context, ExternalPaths, Window};
-use taggy_core::{EntryId, EntryKind, EntryStatus, path::join_rel_path};
+use taggy_core::{
+    EntryId, EntryKind, EntryStatus, TagId,
+    path::{join_rel_path, normalize_rel_path},
+};
 
 use super::TaggyApp;
 use crate::model::{ConfirmAction, FlashSeverity, ModalKind};
 
+#[derive(Debug, Default)]
+pub(crate) struct ExternalCopyResult {
+    pub imported: Vec<(String, EntryKind)>,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Computes a collision-safe destination path inside `dest_dir`.
+/// For files with an extension, inserts ` (1)`, ` (2)`, ... before the extension.
+/// Dotfiles without an extra extension (e.g. `.gitignore`) append the suffix at the end.
+pub(crate) fn unique_dest_path(dest_dir: &Path, file_name: &str, is_dir: bool) -> PathBuf {
+    let candidate = dest_dir.join(file_name);
+    if !candidate.exists() && std::fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+    let (stem, ext) = if is_dir {
+        (file_name, None)
+    } else if let Some((s, e)) = file_name.rsplit_once('.')
+        && !s.is_empty()
+        && !e.is_empty()
+    {
+        (s, Some(e))
+    } else {
+        (file_name, None)
+    };
+    for n in 1u64.. {
+        let next_name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let next = dest_dir.join(next_name);
+        if !next.exists() && std::fs::symlink_metadata(&next).is_err() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn normalized_existing_path(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Returns true if `dest_dir` is the same directory as `src_dir` or nested inside it.
+pub(crate) fn is_same_or_descendant_dir(src_dir: &Path, dest_dir: &Path) -> bool {
+    let src = normalized_existing_path(src_dir);
+    let dest = normalized_existing_path(dest_dir);
+    dest.starts_with(&src)
+}
+
+fn copy_dir_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".taggy" {
+            continue;
+        }
+        let child_src = entry.path();
+        let child_dest = dest.join(&name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_recursive(&child_src, &child_dest)?;
+        } else if ft.is_file() {
+            std::fs::copy(&child_src, &child_dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies external files/directories into `ws_root/target_dir_rel` using collision-safe names,
+/// skipping `.taggy`, skipping items already directly inside `dest_dir`, and rejecting
+/// copying a directory into itself or any descendant.
+pub(crate) fn copy_external_entries(
+    ws_root: &Path,
+    target_dir_rel: Option<&str>,
+    sources: &[PathBuf],
+) -> ExternalCopyResult {
+    let mut out = ExternalCopyResult::default();
+    let dest_dir_abs = match target_dir_rel {
+        Some(rel) if !rel.is_empty() => join_rel_path(ws_root, rel),
+        _ => ws_root.to_path_buf(),
+    };
+    let dest_dir_norm = normalized_existing_path(&dest_dir_abs);
+
+    for src in sources {
+        let Some(file_name_os) = src.file_name() else {
+            out.errors
+                .push(format!("Skipped invalid path: {}", src.display()));
+            continue;
+        };
+        let file_name = file_name_os.to_string_lossy();
+        if file_name == ".taggy" {
+            out.skipped += 1;
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(err) => {
+                out.errors.push(format!("{}: {err}", src.display()));
+                continue;
+            }
+        };
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            out.skipped += 1;
+            continue;
+        }
+        if let Some(parent) = src.parent()
+            && normalized_existing_path(parent) == dest_dir_norm
+        {
+            out.skipped += 1;
+            continue;
+        }
+        if is_dir && is_same_or_descendant_dir(src, &dest_dir_abs) {
+            out.errors.push(format!(
+                "Cannot copy folder \"{file_name}\" into itself or a subfolder"
+            ));
+            continue;
+        }
+        let dest = unique_dest_path(&dest_dir_abs, &file_name, is_dir);
+        let copy_res = if is_dir {
+            copy_dir_recursive(src, &dest)
+        } else {
+            std::fs::create_dir_all(&dest_dir_abs)
+                .and_then(|()| std::fs::copy(src, &dest).map(|_| ()))
+        };
+        match copy_res {
+            Ok(()) => match normalize_rel_path(ws_root, &dest) {
+                Ok(rel) => out.imported.push((
+                    rel,
+                    if is_dir {
+                        EntryKind::Dir
+                    } else {
+                        EntryKind::File
+                    },
+                )),
+                Err(err) => out.errors.push(format!("{file_name}: {err}")),
+            },
+            Err(err) => out.errors.push(format!("{file_name}: {err}")),
+        }
+    }
+    out
+}
+
 impl TaggyApp {
+    pub fn open_dropped_external_workspace(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.len() == 1 && paths[0].is_dir() {
+            self.open_workspace_path(&paths[0], cx);
+        }
+    }
+
+    pub fn import_external_paths(
+        &mut self,
+        paths: &[PathBuf],
+        tag_id: Option<TagId>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(root) = self.workspace.as_ref().map(|ws| ws.root().to_path_buf()) else {
+            return;
+        };
+        let target_dir = self.active_dir.clone();
+        let sources = paths.to_vec();
+        let open_epoch = self.open_epoch;
+
+        if !self.runtime.async_open {
+            let res = copy_external_entries(&root, target_dir.as_deref(), &sources);
+            self.finish_external_import(res, tag_id, cx);
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { copy_external_entries(&root, target_dir.as_deref(), &sources) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.open_epoch != open_epoch {
+                    return;
+                }
+                app.finish_external_import(res, tag_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_external_import(
+        &mut self,
+        res: ExternalCopyResult,
+        tag_id: Option<TagId>,
+        cx: &mut Context<Self>,
+    ) {
+        let imported_count = res.imported.len();
+        let mut can_undo = false;
+        let mut tag_label = None;
+        let mut tag_err = None;
+        let mut fp_jobs = Vec::new();
+        let mut fp_seen = HashSet::new();
+
+        if imported_count > 0 {
+            for (rel, kind) in &res.imported {
+                self.index.add(rel.clone(), *kind, None);
+            }
+            if let Some(tid) = tag_id
+                && let Some(ws) = &mut self.workspace
+            {
+                let is_valid_tag = ws.state().tags.get(&tid).is_some_and(|t| !t.is_divider);
+                if is_valid_tag {
+                    tag_label = self.display_tag_names.get(&tid).cloned();
+                    let batch: Vec<(&str, EntryKind)> =
+                        res.imported.iter().map(|(r, k)| (r.as_str(), *k)).collect();
+                    match ws.tag_paths_multi(&batch, &[tid]) {
+                        Ok(ids) => {
+                            can_undo = true;
+                            for (id, (rel, kind)) in ids.into_iter().zip(res.imported.iter()) {
+                                if ws.entry_needs_fingerprint(id) && fp_seen.insert(id) {
+                                    fp_jobs.push((id, *kind, rel.clone()));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            crate::logging::warn(format!(
+                                "tag after external import failed: {err}"
+                            ));
+                            tag_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            self.reload_active_dir_children(cx);
+            self.refresh_all(cx);
+            self.sync_watcher_dirs(cx);
+            if !fp_jobs.is_empty() {
+                self.spawn_fingerprint_job(fp_jobs, cx);
+            }
+        }
+
+        let item_word = if imported_count == 1 { "item" } else { "items" };
+        if imported_count > 0 {
+            let mut msg = format!("Imported {imported_count} {item_word}");
+            if let Some(label) = tag_label.filter(|_| can_undo) {
+                msg.push_str(&format!(" +{label}"));
+            }
+            if let Some(err) = tag_err {
+                self.set_flash(
+                    FlashSeverity::Warn,
+                    format!("{msg} (tag failed: {err})"),
+                    cx,
+                );
+            } else if !res.errors.is_empty() {
+                self.set_flash(
+                    FlashSeverity::Warn,
+                    format!("{msg} ({} failed)", res.errors.len()),
+                    cx,
+                );
+            } else if can_undo {
+                self.set_undoable_flash(FlashSeverity::Info, msg, cx);
+            } else {
+                self.set_flash(FlashSeverity::Info, msg, cx);
+            }
+        } else if let Some(first_err) = res.errors.first() {
+            self.set_flash(FlashSeverity::Error, first_err.clone(), cx);
+        }
+        cx.notify();
+    }
     pub fn open_selected_entry(&mut self, cx: &mut Context<Self>) {
         let Some(ws) = &self.workspace else {
             return;
