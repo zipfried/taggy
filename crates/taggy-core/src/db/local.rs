@@ -343,22 +343,45 @@ pub fn upsert_recent_tag(
     max_rows: usize,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO local_recent_tags (tag_id, last_used_at)
-         VALUES (?1, ?2)
-         ON CONFLICT(tag_id) DO UPDATE SET
-             last_used_at = MAX(local_recent_tags.last_used_at, excluded.last_used_at)",
-        params![tag_id.to_string(), last_used_at],
-    )?;
-    tx.execute(
-        "DELETE FROM local_recent_tags
-         WHERE tag_id NOT IN (
-             SELECT tag_id FROM local_recent_tags
-             ORDER BY last_used_at DESC, tag_id ASC
-             LIMIT ?1
-         )",
-        params![max_rows as i64],
-    )?;
+    if max_rows == 0 {
+        tx.execute("DELETE FROM local_recent_tags", [])?;
+    } else {
+        tx.execute(
+            "INSERT INTO local_recent_tags (tag_id, last_used_at)
+             VALUES (?1, ?2)
+             ON CONFLICT(tag_id) DO UPDATE SET
+                 last_used_at = MAX(local_recent_tags.last_used_at, excluded.last_used_at)",
+            params![tag_id.to_string(), last_used_at],
+        )?;
+        tx.execute(
+            "DELETE FROM local_recent_tags
+             WHERE tag_id NOT IN (
+                 SELECT tag_id FROM local_recent_tags
+                 ORDER BY last_used_at DESC, tag_id ASC
+                 LIMIT ?1
+             )",
+            params![max_rows as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn trim_recent_tags(conn: &mut Connection, max_rows: usize) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if max_rows == 0 {
+        tx.execute("DELETE FROM local_recent_tags", [])?;
+    } else {
+        tx.execute(
+            "DELETE FROM local_recent_tags
+             WHERE tag_id NOT IN (
+                 SELECT tag_id FROM local_recent_tags
+                 ORDER BY last_used_at DESC, tag_id ASC
+                 LIMIT ?1
+             )",
+            params![max_rows as i64],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }

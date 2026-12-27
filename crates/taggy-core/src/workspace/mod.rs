@@ -9,8 +9,8 @@ use crate::db::{
     LoadDiagnostics, MAX_RECENT_TAGS, MediaMeta, MediaMetaCache, current_wall_ms,
     delete_media_meta, get_media_meta, is_domain_empty, load_domain_state_with_diagnostics,
     load_media_dims_cache, load_media_meta_cache, load_recent_tags, open_db,
-    prune_orphan_media_meta, query_data_version, upsert_media_dims, upsert_media_meta,
-    upsert_recent_tag,
+    prune_orphan_media_meta, query_data_version, trim_recent_tags, upsert_media_dims,
+    upsert_media_meta, upsert_recent_tag,
 };
 use crate::domain::{DomainState, EntryKind, EntryStatus, SavedViewState};
 use crate::error::{Result, TaggyError};
@@ -123,6 +123,7 @@ pub struct Workspace {
     pub(crate) undo: UndoStack,
     pub(crate) recent_tags: HashMap<TagId, i64>,
     pub(crate) recent_tag_seq: i64,
+    pub(crate) max_recent_tags: usize,
     pub(crate) load_diagnostics: LoadDiagnostics,
     pub(crate) last_data_version: i64,
     // Declared AFTER `conn` so SQLite closes before the advisory lock file is released.
@@ -190,6 +191,7 @@ impl Workspace {
             undo: UndoStack::new(MAX_UNDO_STEPS),
             recent_tags,
             recent_tag_seq,
+            max_recent_tags: MAX_RECENT_TAGS,
             load_diagnostics,
             last_data_version,
             lock_file,
@@ -234,6 +236,33 @@ impl Workspace {
         &self.recent_tags
     }
 
+    pub fn max_recent_tags(&self) -> usize {
+        self.max_recent_tags
+    }
+
+    /// Update the maximum number of saved recent tags and immediately trim
+    /// both in-memory state and `local_recent_tags` in SQLite.
+    pub fn set_max_recent_tags(&mut self, max_recent_tags: usize) -> Result<()> {
+        self.max_recent_tags = max_recent_tags;
+        self.trim_recent_tags_in_memory();
+        trim_recent_tags(&mut self.conn, self.max_recent_tags)
+    }
+
+    fn trim_recent_tags_in_memory(&mut self) {
+        if self.max_recent_tags == 0 {
+            self.recent_tags.clear();
+            return;
+        }
+        if self.recent_tags.len() > self.max_recent_tags {
+            let mut entries: Vec<(TagId, i64)> =
+                self.recent_tags.iter().map(|(&id, &t)| (id, t)).collect();
+            entries
+                .sort_by(|(a_id, a_ts), (b_id, b_ts)| b_ts.cmp(a_ts).then_with(|| a_id.cmp(b_id)));
+            entries.truncate(self.max_recent_tags);
+            self.recent_tags = entries.into_iter().collect();
+        }
+    }
+
     /// Reload authoritative state from `.taggy/taggy.sqlite`.
     pub fn reload_state(&mut self) -> Result<()> {
         let (state, diag) = load_domain_state_with_diagnostics(&self.conn)?;
@@ -247,6 +276,7 @@ impl Workspace {
         let loaded_max = recent_tags.values().copied().max().unwrap_or(0);
         self.recent_tag_seq = self.recent_tag_seq.max(loaded_max);
         self.recent_tags = recent_tags;
+        self.trim_recent_tags_in_memory();
         self.last_data_version = query_data_version(&self.conn)?;
         Ok(())
     }
@@ -270,6 +300,10 @@ impl Workspace {
     }
 
     pub(super) fn record_recent_tag_at(&mut self, tag_id: TagId, ts: i64) {
+        if self.max_recent_tags == 0 {
+            self.recent_tags.clear();
+            return;
+        }
         if !self.state.tags.get(&tag_id).is_some_and(|t| !t.is_divider) {
             return;
         }
@@ -280,15 +314,8 @@ impl Workspace {
             .map_or(ts, |prev| prev.max(ts));
         self.recent_tag_seq = self.recent_tag_seq.max(effective_ts);
         self.recent_tags.insert(tag_id, effective_ts);
-        if self.recent_tags.len() > MAX_RECENT_TAGS {
-            let mut entries: Vec<(TagId, i64)> =
-                self.recent_tags.iter().map(|(&id, &t)| (id, t)).collect();
-            entries
-                .sort_by(|(a_id, a_ts), (b_id, b_ts)| b_ts.cmp(a_ts).then_with(|| a_id.cmp(b_id)));
-            entries.truncate(MAX_RECENT_TAGS);
-            self.recent_tags = entries.into_iter().collect();
-        }
-        let _ = upsert_recent_tag(&mut self.conn, tag_id, effective_ts, MAX_RECENT_TAGS);
+        self.trim_recent_tags_in_memory();
+        let _ = upsert_recent_tag(&mut self.conn, tag_id, effective_ts, self.max_recent_tags);
     }
 
     pub(super) fn record_recent_tag(&mut self, tag_id: TagId) {

@@ -1550,3 +1550,65 @@ fn folder_to_tags_preview_apply_scope_antichain_idempotent_and_undo() {
     assert!(ws.resolve_tag_path("Bass").unwrap().is_some());
     assert_eq!(ws.entry_explicit_tags(kick_eid), vec![kicks]);
 }
+
+#[test]
+fn set_max_recent_tags_trims_immediately_and_persists() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a.wav"), b"a").unwrap();
+
+    let mut ws = Workspace::init_and_open(root).unwrap();
+    let t1 = ws.ensure_tag_path("t1").unwrap();
+    let t2 = ws.ensure_tag_path("t2").unwrap();
+    let t3 = ws.ensure_tag_path("t3").unwrap();
+    let t4 = ws.ensure_tag_path("t4").unwrap();
+    let t5 = ws.ensure_tag_path("t5").unwrap();
+    let t6 = ws.ensure_tag_path("t6").unwrap();
+
+    for tid in [t1, t2, t3, t4, t5] {
+        ws.tag_path("a.wav", EntryKind::File, tid).unwrap();
+    }
+    assert_eq!(ws.recent_tags().len(), 5);
+
+    // Lowering the limit trims memory and SQLite immediately, keeping most recent.
+    ws.set_max_recent_tags(3).unwrap();
+    assert_eq!(ws.max_recent_tags(), 3);
+    assert_eq!(ws.recent_tags().len(), 3);
+    assert!(!ws.recent_tags().contains_key(&t1));
+    assert!(!ws.recent_tags().contains_key(&t2));
+    assert!(ws.recent_tags().contains_key(&t3));
+    assert!(ws.recent_tags().contains_key(&t4));
+    assert!(ws.recent_tags().contains_key(&t5));
+
+    // Subsequent tagging respects the updated limit.
+    ws.tag_path("a.wav", EntryKind::File, t6).unwrap();
+    assert_eq!(ws.recent_tags().len(), 3);
+    assert!(!ws.recent_tags().contains_key(&t3));
+    assert!(ws.recent_tags().contains_key(&t4));
+    assert!(ws.recent_tags().contains_key(&t5));
+    assert!(ws.recent_tags().contains_key(&t6));
+
+    // Persists trimmed rows across reopen.
+    drop(ws);
+    let mut ws2 = Workspace::open(root).unwrap();
+    assert_eq!(ws2.recent_tags().len(), 3);
+    assert!(ws2.recent_tags().contains_key(&t4));
+    assert!(ws2.recent_tags().contains_key(&t5));
+    assert!(ws2.recent_tags().contains_key(&t6));
+
+    // Setting limit to 0 clears all saved recent tags and skips recording new ones.
+    ws2.set_max_recent_tags(0).unwrap();
+    assert!(ws2.recent_tags().is_empty());
+    ws2.tag_path("a.wav", EntryKind::File, t1).unwrap();
+    assert!(ws2.recent_tags().is_empty());
+
+    drop(ws2);
+    let mut ws3 = Workspace::open(root).unwrap();
+    assert!(ws3.recent_tags().is_empty());
+
+    // Raising the limit back allows recording again.
+    ws3.set_max_recent_tags(4).unwrap();
+    ws3.tag_path("a.wav", EntryKind::File, t2).unwrap();
+    assert_eq!(ws3.recent_tags().len(), 1);
+    assert!(ws3.recent_tags().contains_key(&t2));
+}

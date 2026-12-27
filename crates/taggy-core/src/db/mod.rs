@@ -12,8 +12,8 @@ pub use load::{
 pub use local::{
     delete_local_file_id, delete_media_meta, get_local_file_id_row, get_media_meta,
     load_local_file_ids, load_media_dims_cache, load_media_meta_cache, load_recent_tags,
-    prune_orphan_media_meta, rename_media_meta, set_local_file_id, upsert_media_dims,
-    upsert_media_meta, upsert_recent_tag,
+    prune_orphan_media_meta, rename_media_meta, set_local_file_id, trim_recent_tags,
+    upsert_media_dims, upsert_media_meta, upsert_recent_tag,
 };
 pub use patch::apply_domain_patch;
 #[cfg(test)]
