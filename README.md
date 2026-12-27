@@ -1,83 +1,72 @@
 <p align="center">
-  <img src="assets/icon.png" alt="Taggy" width="96" height="96">
+  <img src="assets/icon.png" alt="Taggy" width="88" height="88">
 </p>
 
 <h1 align="center">Taggy</h1>
 
 <p align="center">
-  A fast, local-first desktop file and media tagger built with Rust and GPUI.
+  <strong>A fast, local-first desktop file and media tagger built with Rust and GPUI.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/zipfried/taggy/releases"><img src="https://img.shields.io/github/v/release/zipfried/taggy?style=flat-square" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square" alt="Platforms">
 </p>
 
 <p align="center">
   English | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hero-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/hero-en-light.png">
+    <img src="assets/screenshots/hero-en-dark.png" alt="Taggy main workspace view with hierarchical tags, thumbnail grid, and inspector" width="100%">
+  </picture>
+</p>
 
 > [!CAUTION]
 > **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.5.1`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
 
+---
+
 ## Overview
 
-Taggy lets you organize local directories of audio samples, images, videos, and general files with hierarchical tags without restructuring your folders. Any directory can be initialized as a workspace, storing its tag library and index in a single self-contained `.taggy/` folder.
+Taggy lets you organize local directories of audio samples, images, videos, and general files with **hierarchical tags** without restructuring your folders. Any directory can be initialized as a self-contained workspace, storing its tag library, index, and thumbnail cache in a single `.taggy/` folder alongside your files.
 
-## Features
+## Highlights
 
-- **Non-invasive local storage**: Stores authoritative tags, entries, and caches in `.taggy/taggy.sqlite` alongside your files, with a per-workspace `.taggy/config.toml`.
-- **Hierarchical tags with antichain semantics**: Organize tags into trees, collapsible sidebar dividers, and searchable tag aliases. Tagging a file with a more specific child tag automatically implies its ancestors; filtering a parent tag includes its subtree, or use `=tag` for direct matches only.
-- **Fast browsing, previews, and lightbox**: Virtualized list and resizable thumbnail grid views, saved views, persisted per-workspace UI state, live scan and smart-view counts, runtime System/Dark/Light themes, `en`/`zh-CN` localization, background directory scanning, file-system watching, an inspector drawer (including multi-select tag editing), and a full-screen lightbox viewer (`Space`) with wheel zoom, drag pan, and media-only stepping alongside image (including JPEG XL, AVIF/HEIC via CLI fallback), video poster/metadata, and text previews.
-- **Resilient file tracking**: Reconciles renamed or moved files using OS file IDs and BLAKE3 hashes, honors path-glob `ignore_patterns`, and surfaces missing entries with smart relink candidates for relinking or cleanup.
-- **Keyboard-first workflow**: Quick tag modal (`t`) with recently used tag prioritization, keyboard-driven search completion popover, inline rename/create, unified launcher for command palette (`Ctrl+K` / `Cmd+K`, including Folder-to-Tag, Tag Tree JSON export/import, and Find Duplicates), quick jump (`Ctrl+P` / `Cmd+P`), and recent workspaces, settings popover (`Ctrl+,` / `Cmd+,`), desktop selection and navigation history (marquee select, `Esc` clear, `Alt+←`/`Alt+→` and mouse side buttons), multi-select atomic batch tagging, external drag-in/drag-out, and multi-step Undo/Redo.
+### Hierarchical Tags & Non-Invasive Storage
+- **Antichain tag trees**: Organize tags into trees with collapsible sidebar dividers and searchable tag aliases. Tagging a file with a specific child tag automatically implies its ancestors; filtering a parent tag includes its subtree, or use `=tag` for direct matches only.
+- **Local-first & resilient**: Authoritative tags, tracked entries, and caches live in `.taggy/taggy.sqlite` with per-workspace `.taggy/config.toml` ignore rules. Renamed or moved files are reconciled automatically via OS file IDs and BLAKE3 hashes, with smart relink candidates for missing entries.
 
-## Building from Source
+### Fast Media Browsing, Inspector & Lightbox
+- Virtualized **List** and resizable **Grid** views, saved views, persisted per-workspace UI state, live scan progress, background scanning, and file-system watching.
+- An **Inspector** drawer with metadata and multi-select batch tag editing, plus a full-screen **Lightbox** viewer (`Space`) with wheel zoom, drag pan, and media-only stepping across images (including native JPEG XL, AVIF/HEIC via CLI fallback), video posters/metadata, and text previews.
+- Runtime **System / Dark / Light** themes and **English / 简体中文** (`en` / `zh-CN`) localization.
 
-Taggy requires a recent stable Rust toolchain supporting Rust Edition 2024.
+### Structured Search & Saved Views
+Combine plain text, tags, boolean grouping, negation, and rich metadata filters in the search bar with keyboard-driven completion, then pin frequent queries as **Saved Views**:
 
-```sh
-git clone https://github.com/zipfried/taggy.git
-cd taggy
-cargo build --release
+```text
+#photo orientation:landscape res:>=1920x1080
+drums -loop ext:wav,flac size:<10m
+-(draft | archive) tagged date:7d
 ```
 
-The compiled binary is output to `target/release/taggy` (`target\release\taggy.exe` on Windows).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/search-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/search-en-light.png">
+    <img src="assets/screenshots/search-en-dark.png" alt="Structured search query with live completion popover" width="92%">
+  </picture>
+</p>
 
-### Nix (Linux)
+<details>
+<summary><strong>Full Query Syntax Reference</strong></summary>
 
-Run directly with Nix Flakes, or enter the development shell (with Wayland/X11/Vulkan/font libraries and `ffmpeg`):
-
-```sh
-nix run github:zipfried/taggy
-# or build locally
-nix build
-# or enter the dev shell
-nix develop
-```
-
-### Usage
-
-Launch the app directly or pass a directory path:
-
-```sh
-taggy
-taggy /path/to/workspace
-taggy --version
-```
-
-## Optional Runtime Tools
-
-Core file browsing, tagging, standard image previews, and JPEG XL decoding work out of the box with no external dependencies. Installing the following optional CLI tools on your `PATH` enables additional media features:
-
-| Tool | Purpose |
-| :--- | :--- |
-| `ffmpeg` / `ffprobe` | Video thumbnails, video duration and resolution probing, fallback decoding for AVIF/HEIC |
-| `ffmpegthumbnailer` | Faster video thumbnail generation (preferred over `ffmpeg` when available) |
-| `magick` / `djxl` | Fallback decoding for exotic image formats (AVIF, HEIC, HEIF, JXL) |
-
-On macOS, `sips` and `qlmanage` are used automatically as fallbacks.
-
-## Query Syntax
-
-Combine plain text, tags, and structured filters in the search bar (space-separated AND, `|` or `OR`, `(...)` grouping, uniform `-` negation on any filter/group, and `"..."` for literal text):
+Space-separated AND, `|` or `OR`, `(...)` grouping, uniform `-` negation on any filter or group, and `"..."` for literal text:
 
 | Syntax | Description |
 | :--- | :--- |
@@ -96,7 +85,23 @@ Combine plain text, tags, and structured filters in the search bar (space-separa
 | `is:duplicate` | Show entries sharing duplicate content hashes |
 | `status:missing` | Show tracked entries missing from disk |
 
-## Keyboard Shortcuts
+</details>
+
+### Keyboard-First Workflow
+- **Quick Tag** modal (`t`) with recently used tag prioritization, multi-select atomic batch tagging, inline rename (`F2`), and multi-step **Undo / Redo**.
+- Unified launcher for **Command Palette** (`Ctrl+K` / `Cmd+K` — including Folder-to-Tag, Tag Tree JSON export/import, and Find Duplicates), **Quick Jump** (`Ctrl+P` / `Cmd+P`), and recent workspaces.
+- Desktop-grade marquee selection, directory navigation history (`Alt+←` / `Alt+→` and mouse side buttons), and external drag-in / drag-out.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/quicktag-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/quicktag-en-light.png">
+    <img src="assets/screenshots/quicktag-en-dark.png" alt="Quick Tag modal for keyboard-driven tagging" width="92%">
+  </picture>
+</p>
+
+<details>
+<summary><strong>Full Keyboard Shortcuts Reference</strong></summary>
 
 On macOS, replace `Ctrl` with `Cmd`.
 
@@ -125,6 +130,62 @@ On macOS, replace `Ctrl` with `Cmd`.
 | `Ctrl+C` / `Ctrl+Shift+C` | Copy files to clipboard / Copy plain paths |
 | `Ctrl+Alt+R` | Reveal in system file manager |
 | `Ctrl+R` or `F5` | Rescan and reconcile workspace |
+
+</details>
+
+---
+
+## Installation
+
+### Prebuilt Binaries
+
+Download the latest release for **Windows** (`.zip`), **macOS (Apple Silicon)** (`.dmg`), or **Linux** (`.tar.gz`) from [GitHub Releases](https://github.com/zipfried/taggy/releases).
+
+### Nix (Linux)
+
+Run directly with Nix Flakes, or enter the development shell (with Wayland/X11/Vulkan/font libraries and `ffmpeg`):
+
+```sh
+nix run github:zipfried/taggy
+# or build locally
+nix build
+# or enter the dev shell
+nix develop
+```
+
+### Building from Source
+
+Taggy requires a recent stable Rust toolchain supporting Rust Edition 2024.
+
+```sh
+git clone https://github.com/zipfried/taggy.git
+cd taggy
+cargo build --release
+```
+
+The compiled binary is output to `target/release/taggy` (`target\release\taggy.exe` on Windows).
+
+### Usage
+
+Launch the app directly or pass a directory path:
+
+```sh
+taggy
+taggy /path/to/workspace
+taggy --version
+```
+
+## Optional Runtime Tools
+
+Core file browsing, tagging, standard image previews, and JPEG XL decoding work out of the box with no external dependencies. Installing the following optional CLI tools on your `PATH` enables additional media features:
+
+| Tool | Purpose |
+| :--- | :--- |
+| `ffmpeg` / `ffprobe` | Video thumbnails, video duration and resolution probing, fallback decoding for AVIF/HEIC |
+| `ffmpegthumbnailer` | Faster video thumbnail generation (preferred over `ffmpeg` when available) |
+| `magick` / `djxl` | Fallback decoding for exotic image formats (AVIF, HEIC, HEIF, JXL) |
+
+On macOS, `sips` and `qlmanage` are used automatically as fallbacks.
 
 ## Workspace Layout
 
