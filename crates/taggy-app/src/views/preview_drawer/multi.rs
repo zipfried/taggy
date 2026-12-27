@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 use taggy_core::EntryKind;
 
+use crate::i18n::t;
 use crate::model::{ModalKind, format_bytes};
 use crate::state::TaggyApp;
 use crate::theme::{ThemePalette, tag_color_for};
@@ -18,6 +19,7 @@ pub(super) fn render_multi_select_inspector(
     p: ThemePalette,
     cx: &mut Context<TaggyApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let loc = app.locale();
     let selected_items = app.selected_or_focused_browse_items();
     let total = selected_items.len();
     let total_bytes: u64 = selected_items.iter().filter_map(|i| i.size).sum();
@@ -80,7 +82,10 @@ pub(super) fn render_multi_select_inspector(
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .child(format!("{total} items")),
+                                .child(match loc {
+                                    crate::i18n::Locale::En => format!("{total} items"),
+                                    crate::i18n::Locale::ZhCn => format!("{total} 项"),
+                                }),
                         )
                         .when_some(size_summary, |el, s| {
                             el.child(div().text_size(px(11.5)).text_color(p.text_muted).child(s))
@@ -89,7 +94,7 @@ pub(super) fn render_multi_select_inspector(
                 .child(header_icon_btn(
                     "btn-preview-close",
                     Icon::new(IconName::Close),
-                    "Close inspector",
+                    t(loc, "Close inspector", "关闭检查器"),
                     p,
                     cx.listener(|this, _, _, cx| {
                         this.toggle_preview_drawer(cx);
@@ -163,7 +168,7 @@ pub(super) fn render_multi_select_inspector(
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.text_muted)
-                                                .child("Common Tags"),
+                                                .child(t(loc, "Common Tags", "共有标签")),
                                         )
                                         .child(
                                             div()
@@ -179,7 +184,11 @@ pub(super) fn render_multi_select_inspector(
                                                 .hover(move |s| {
                                                     s.bg(p.control_hover).text_color(p.accent)
                                                 })
-                                                .tooltip(text_tooltip("Tag all selected (T)"))
+                                                .tooltip(text_tooltip(t(
+                                                    loc,
+                                                    "Tag all selected (T)",
+                                                    "为选中项全部打标签 (T)",
+                                                )))
                                                 .child(
                                                     Icon::new(IconName::Plus)
                                                         .with_size(Size::XSmall),
@@ -239,7 +248,7 @@ pub(super) fn render_multi_select_inspector(
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_muted)
-                                            .child("Partial Tags"),
+                                            .child(t(loc, "Partial Tags", "部分标签")),
                                     )
                                     .child(
                                         div().flex().flex_wrap().items_center().gap_1().children(
@@ -265,9 +274,11 @@ pub(super) fn render_multi_select_inspector(
                                                         .text_size(px(11.5))
                                                         .text_color(p.text_primary)
                                                         .hover(move |s| s.border_color(p.accent))
-                                                        .tooltip(text_tooltip(
+                                                        .tooltip(text_tooltip(t(
+                                                            loc,
                                                             "Click to apply to all selected items",
-                                                        ))
+                                                            "点击应用到所有选中项",
+                                                        )))
                                                         .child(
                                                             div()
                                                                 .w(px(6.0))

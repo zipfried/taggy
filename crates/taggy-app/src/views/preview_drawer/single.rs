@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use taggy_core::{EntryKind, EntryStatus};
 
+use crate::i18n::t;
 use crate::model::{InlineEditState, ModalKind, format_bytes, format_mtime_local};
 use crate::preview::{PreviewData, format_duration};
 use crate::state::TaggyApp;
@@ -28,6 +29,7 @@ pub(super) fn render_single_inspector(
     cx: &mut Context<TaggyApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let drawer_width = app.preview_width;
+    let loc = app.locale();
     let Some(entry) = app.focused_item().cloned() else {
         return drawer.child(
             div().flex().flex_1().items_center().justify_center().child(
@@ -165,7 +167,7 @@ pub(super) fn render_single_inspector(
                     el.child(header_icon_btn(
                         "pv-act-open",
                         Icon::new(IconName::ExternalLink),
-                        "Open in default app",
+                        t(loc, "Open in default app", "用默认应用打开"),
                         p,
                         cx.listener(|this, _, _, cx| {
                             this.open_selected_entry(cx);
@@ -174,7 +176,7 @@ pub(super) fn render_single_inspector(
                     .child(header_icon_btn(
                         "pv-act-reveal",
                         Icon::new(IconName::FolderOpen),
-                        "Reveal in File Manager",
+                        t(loc, "Reveal in File Manager", "在文件管理器中显示"),
                         p,
                         cx.listener(|this, _, _, cx| {
                             this.reveal_selected_in_file_manager(cx);
@@ -184,7 +186,7 @@ pub(super) fn render_single_inspector(
                 .child(header_icon_btn(
                     "pv-act-copy-path",
                     Icon::new(IconName::Copy),
-                    "Copy full path",
+                    t(loc, "Copy full path", "复制完整路径"),
                     p,
                     cx.listener(|this, _, _, cx| {
                         this.copy_plain_paths(cx);
@@ -193,7 +195,7 @@ pub(super) fn render_single_inspector(
                 .child(header_icon_btn(
                     "btn-preview-close",
                     Icon::new(IconName::Close),
-                    "Close inspector",
+                    t(loc, "Close inspector", "关闭检查器"),
                     p,
                     cx.listener(|this, _, _, cx| {
                         this.toggle_preview_drawer(cx);
@@ -268,7 +270,11 @@ pub(super) fn render_single_inspector(
                                                     .overflow_hidden()
                                                     .cursor_pointer()
                                                     .hover(move |s| s.border_color(p.accent))
-                                                    .tooltip(text_tooltip("Open in Lightbox"))
+                                                    .tooltip(text_tooltip(t(
+                                                        loc,
+                                                        "Open in Lightbox",
+                                                        "在灯箱中打开",
+                                                    )))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -332,7 +338,11 @@ pub(super) fn render_single_inspector(
                                                     .overflow_hidden()
                                                     .cursor_pointer()
                                                     .hover(move |s| s.border_color(p.accent))
-                                                    .tooltip(text_tooltip("Open in Lightbox"))
+                                                    .tooltip(text_tooltip(t(
+                                                        loc,
+                                                        "Open in Lightbox",
+                                                        "在灯箱中打开",
+                                                    )))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -435,7 +445,11 @@ pub(super) fn render_single_inspector(
                                                 .hover(move |s| {
                                                     s.bg(p.control_hover).text_color(p.accent)
                                                 })
-                                                .tooltip(text_tooltip("Expand in Lightbox"))
+                                                .tooltip(text_tooltip(t(
+                                                    loc,
+                                                    "Expand in Lightbox",
+                                                    "在灯箱中展开",
+                                                )))
                                                 .child(
                                                     Icon::default()
                                                         .data(EXPAND_ICON_SVG)
@@ -471,7 +485,7 @@ pub(super) fn render_single_inspector(
                                             .text_size(px(12.0))
                                             .text_color(p.warning)
                                             .hover(move |s| s.opacity(0.85))
-                                            .child("Relink")
+                                            .child(t(loc, "Relink", "重新链接"))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_modal(
                                                     ModalKind::RelinkEntry(missing_id),
@@ -496,7 +510,7 @@ pub(super) fn render_single_inspector(
                                             .text_size(px(12.0))
                                             .text_color(p.danger)
                                             .hover(move |s| s.bg(p.danger_subtle))
-                                            .child("Purge")
+                                            .child(t(loc, "Purge", "清除记录"))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.request_purge_missing(missing_id, window, cx);
                                             })),
@@ -522,7 +536,7 @@ pub(super) fn render_single_inspector(
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.text_muted)
-                                                .child("Tags"),
+                                                .child(t(loc, "Tags", "标签")),
                                         )
                                         .child(
                                             div()
@@ -538,7 +552,11 @@ pub(super) fn render_single_inspector(
                                                 .hover(move |s| {
                                                     s.bg(p.control_hover).text_color(p.accent)
                                                 })
-                                                .tooltip(text_tooltip("Add tag (T)"))
+                                                .tooltip(text_tooltip(t(
+                                                    loc,
+                                                    "Add tag (T)",
+                                                    "添加标签 (T)",
+                                                )))
                                                 .child(
                                                     Icon::new(IconName::Plus)
                                                         .with_size(Size::XSmall),
@@ -617,7 +635,7 @@ pub(super) fn render_single_inspector(
                                                     .min_w(px(62.0))
                                                     .flex_shrink_0()
                                                     .text_color(p.text_muted)
-                                                    .child("Location"),
+                                                    .child(t(loc, "Location", "位置")),
                                             )
                                             .child(
                                                 div()
@@ -655,7 +673,7 @@ pub(super) fn render_single_inspector(
                                                     .min_w(px(62.0))
                                                     .flex_shrink_0()
                                                     .text_color(p.text_muted)
-                                                    .child("Modified"),
+                                                    .child(t(loc, "Modified", "修改时间")),
                                             )
                                             .child(
                                                 div()

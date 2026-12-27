@@ -1,3 +1,4 @@
+use crate::i18n::{Locale, t};
 use crate::model::{LauncherMode, ModalKind, format_bytes, format_mtime_local};
 use crate::state::{QuickJumpItem, QuickTagCandidate, TaggyApp};
 use crate::theme::{ThemePalette, palette, tag_color_for};
@@ -22,6 +23,7 @@ pub fn render_overlay(
     }
 
     let p = palette(cx);
+    let loc = app.locale();
     let query = app.modal_input.read(cx).value().to_string();
     let trimmed = query.trim().to_lowercase();
     let cursor = app.modal_cursor;
@@ -40,11 +42,15 @@ pub fn render_overlay(
             let count = targets.len();
             let (title, item_badge) = if count == 1 {
                 let name = taggy_core::path::rel_name(&targets[0].1).to_string();
-                ("Tag item".to_string(), Some(name))
+                (t(loc, "Tag item", "为项目打标签").to_string(), Some(name))
             } else if count == 0 {
-                ("Tag item".to_string(), None)
+                (t(loc, "Tag item", "为项目打标签").to_string(), None)
             } else {
-                (format!("Tag {count} items"), None)
+                let lbl = match loc {
+                    Locale::En => format!("Tag {count} items"),
+                    Locale::ZhCn => format!("为 {count} 项打标签"),
+                };
+                (lbl, None)
             };
             (
                 440.0,
@@ -91,7 +97,10 @@ pub fn render_overlay(
                 .unwrap_or_else(|| "tag".to_string());
             (
                 400.0,
-                format!("Merge \"{src_name}\" into…"),
+                match loc {
+                    Locale::En => format!("Merge \"{src_name}\" into…"),
+                    Locale::ZhCn => format!("将“{src_name}”合并至…"),
+                },
                 None,
                 div()
                     .text_xs()
@@ -103,7 +112,7 @@ pub fn render_overlay(
         }
         ModalKind::RelinkEntry(_) => (
             440.0,
-            "Relink Missing Entry".to_string(),
+            t(loc, "Relink Missing Entry", "重新链接缺失文件").to_string(),
             None,
             div()
                 .text_xs()
@@ -114,7 +123,7 @@ pub fn render_overlay(
         ),
         ModalKind::SaveView => (
             380.0,
-            "Save View".to_string(),
+            t(loc, "Save View", "保存视图").to_string(),
             None,
             Icon::default()
                 .data(crate::views::icons::BOOKMARK_ICON_SVG)
@@ -125,7 +134,7 @@ pub fn render_overlay(
         ),
         ModalKind::RenameSavedView(_) => (
             380.0,
-            "Rename View".to_string(),
+            t(loc, "Rename View", "重命名视图").to_string(),
             None,
             Icon::default()
                 .data(crate::views::icons::BOOKMARK_ICON_SVG)
@@ -148,7 +157,7 @@ pub fn render_overlay(
                 .unwrap_or_else(|| "tag".to_string());
             (
                 400.0,
-                "Edit Aliases".to_string(),
+                t(loc, "Edit Aliases", "编辑别名").to_string(),
                 Some(tag_name),
                 div()
                     .text_xs()
@@ -203,7 +212,8 @@ pub fn render_overlay(
             let mut divider_inserted = false;
             let mut list_children: Vec<gpui_kit::AnyElement> = Vec::new();
             if candidates.is_empty() {
-                list_children.push(empty_list_row("No matches", p).into_any_element());
+                list_children
+                    .push(empty_list_row(t(loc, "No matches", "无匹配项"), p).into_any_element());
             } else {
                 for (i, cand) in candidates.into_iter().enumerate() {
                     let target = cand.text().to_string();
@@ -369,9 +379,9 @@ pub fn render_overlay(
                 .border_color(p.border_hairline)
                 .children(
                     [
-                        (LauncherMode::Commands, "Commands"),
-                        (LauncherMode::QuickJump, "Jump @"),
-                        (LauncherMode::Workspaces, "Workspaces >"),
+                        (LauncherMode::Commands, t(loc, "Commands", "命令")),
+                        (LauncherMode::QuickJump, t(loc, "Jump @", "跳转 @")),
+                        (LauncherMode::Workspaces, t(loc, "Workspaces >", "工作区 >")),
                     ]
                     .into_iter()
                     .map(|(m, label)| {
@@ -406,7 +416,7 @@ pub fn render_overlay(
                         .overflow_y_scroll()
                         .track_scroll(&app.modal_scroll)
                         .when(cmds.is_empty(), |el| {
-                            el.child(empty_list_row("No matches", p))
+                            el.child(empty_list_row(t(loc, "No matches", "无匹配项"), p))
                         })
                         .children(cmds.into_iter().enumerate().map(|(i, cmd)| {
                             let id = cmd.id;
@@ -426,7 +436,11 @@ pub fn render_overlay(
                                 .when(!is_cur, |el| el.hover(move |s| s.bg(p.control_hover)))
                                 .text_size(px(12.5))
                                 .text_color(p.text_primary)
-                                .child(div().min_w_0().truncate().child(cmd.label))
+                                .child(div().min_w_0().truncate().child(t(
+                                    loc,
+                                    cmd.label,
+                                    cmd.label_zh,
+                                )))
                                 .when_some(cmd.shortcut, |el, sc| {
                                     el.child(shortcut_text(sc, mono_font.clone(), p))
                                 })
@@ -447,7 +461,7 @@ pub fn render_overlay(
                         .overflow_y_scroll()
                         .track_scroll(&app.modal_scroll)
                         .when(items.is_empty(), |el| {
-                            el.child(empty_list_row("No matches", p))
+                            el.child(empty_list_row(t(loc, "No matches", "无匹配项"), p))
                         })
                         .children(items.into_iter().enumerate().map(|(i, item)| {
                             let is_cur = i == cursor;
@@ -658,7 +672,7 @@ pub fn render_overlay(
                             .overflow_y_scroll()
                             .track_scroll(&app.modal_scroll)
                             .when(cands.is_empty(), |el| {
-                                el.child(empty_list_row("No matches", p))
+                                el.child(empty_list_row(t(loc, "No matches", "无匹配项"), p))
                             })
                             .children(cands.into_iter().enumerate().map(
                                 |(i, (target_id, path))| {
@@ -844,7 +858,7 @@ pub fn render_overlay(
                                     .text_color(p.text_primary)
                                     .hover(move |s| s.bg(p.control_hover).border_color(p.accent))
                                     .child(Icon::new(IconName::FolderOpen).with_size(Size::XSmall))
-                                    .child("Browse…")
+                                    .child(t(loc, "Browse…", "浏览…"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.pick_relink_target(entry_id, cx);
                                     })),
@@ -892,7 +906,7 @@ pub fn render_overlay(
                                 .text_size(px(12.0))
                                 .text_color(p.text_primary)
                                 .hover(move |s| s.bg(p.control_hover))
-                                .child("Cancel")
+                                .child(t(loc, "Cancel", "取消"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_modal(window, cx);
                                 })),

@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use taggy_core::EntryKind;
 
+use crate::i18n::t;
 use crate::model::{FlashSeverity, ModalKind};
 use crate::preview::{PreviewData, PreviewKind, format_duration, format_duration_ms};
 use crate::state::{LightboxZoom, TaggyApp, lightbox_wheel_zoom_factor};
@@ -23,6 +24,7 @@ pub fn render_lightbox(
     }
     let item = app.focused_item().cloned()?;
     let p = palette(cx);
+    let loc = app.locale();
     let mono_font = cx.theme().mono_font_family.clone();
     let rel = item.rel_path.clone();
     let name = taggy_core::path::rel_name(&rel).to_string();
@@ -235,7 +237,7 @@ pub fn render_lightbox(
                             .text_color(fg_light)
                             .hover(move |s| s.border_color(p.accent).text_color(p.accent))
                             .child(Icon::new(IconName::Play).with_size(Size::Small))
-                            .child("Open externally")
+                            .child(t(loc, "Open externally", "在外部打开"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(path) = &open_abs
                                     && let Err(err) = open::that(path)
@@ -343,7 +345,7 @@ pub fn render_lightbox(
                     .text_color(fg_light)
                     .hover(move |s| s.border_color(p.accent).text_color(p.accent))
                     .child(Icon::new(IconName::ExternalLink).with_size(Size::XSmall))
-                    .child("Open externally")
+                    .child(t(loc, "Open externally", "在外部打开"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(path) = &open_abs
                             && let Err(err) = open::that(path)
@@ -448,7 +450,7 @@ pub fn render_lightbox(
                                         .border_color(chrome_border)
                                         .children(
                                             [
-                                                (LightboxZoom::Fit, "Fit"),
+                                                (LightboxZoom::Fit, t(loc, "Fit", "适应")),
                                                 (LightboxZoom::Scale(1.0), "100%"),
                                                 (LightboxZoom::Scale(1.5), "150%"),
                                             ]
@@ -508,7 +510,11 @@ pub fn render_lightbox(
                                     .hover(move |s| {
                                         s.bg(rgba_f(255, 255, 255, 0.1)).text_color(fg_light)
                                     })
-                                    .tooltip(text_tooltip("Open in default app"))
+                                    .tooltip(text_tooltip(t(
+                                        loc,
+                                        "Open in default app",
+                                        "用默认应用打开",
+                                    )))
                                     .child(
                                         Icon::new(IconName::ExternalLink).with_size(Size::XSmall),
                                     )
@@ -538,7 +544,7 @@ pub fn render_lightbox(
                                     .hover(move |s| {
                                         s.bg(rgba_f(255, 255, 255, 0.1)).text_color(fg_light)
                                     })
-                                    .tooltip(text_tooltip("Close (Esc)"))
+                                    .tooltip(text_tooltip(t(loc, "Close (Esc)", "关闭 (Esc)")))
                                     .child(Icon::new(IconName::Close).with_size(Size::Small))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_lightbox(cx);
@@ -675,7 +681,7 @@ pub fn render_lightbox(
                                             .bg(rgba_f(255, 255, 255, 0.1))
                                             .text_color(fg_light)
                                             .hover(move |s| s.text_color(p.accent))
-                                            .tooltip(text_tooltip("Tag (T)"))
+                                            .tooltip(text_tooltip(t(loc, "Tag (T)", "打标签 (T)")))
                                             .child(
                                                 Icon::new(IconName::Plus).with_size(Size::XSmall),
                                             )

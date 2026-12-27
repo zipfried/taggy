@@ -5,6 +5,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
+use crate::i18n::t;
 use crate::model::ActivePopover;
 use crate::state::TaggyApp;
 use crate::theme::{TAG_PALETTE, c, palette};
@@ -38,6 +39,7 @@ pub fn render_active_popover(
         return None;
     }
     let p = palette(cx);
+    let loc = app.locale();
     let anchor = app.active_popover_anchor;
 
     let card: gpui_kit::AnyElement = match pop {
@@ -45,10 +47,10 @@ pub fn render_active_popover(
         ActivePopover::TagChip(tid) => {
             let chip = app.filter_chips.iter().find(|c| c.tag_id == tid)?;
             let modes = [
-                (false, false, "Include subtree", ""),
-                (true, false, "Direct only", "="),
-                (false, true, "Exclude", "-"),
-                (true, true, "Exclude direct", "-="),
+                (false, false, t(loc, "Include subtree", "包含子标签"), ""),
+                (true, false, t(loc, "Direct only", "仅直接标签"), "="),
+                (false, true, t(loc, "Exclude", "排除"), "-"),
+                (true, true, t(loc, "Exclude direct", "仅排除直接"), "-="),
             ];
             let (left, _) = clamped_popover_pos(
                 anchor,
@@ -196,7 +198,7 @@ pub fn render_active_popover(
                                 .text_size(px(11.0))
                                 .text_color(p.text_secondary)
                                 .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
-                                .child("Clear")
+                                .child(t(loc, "Clear", "清除"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.recolor_tag(tid, None, cx);
                                     this.active_popover = ActivePopover::None;
@@ -285,7 +287,7 @@ pub fn render_active_popover(
                 .child(menu_separator(p))
                 .child(menu_item(
                     "ws-pop-open",
-                    "Open Folder…",
+                    t(loc, "Open Folder…", "打开文件夹…"),
                     None,
                     false,
                     p,
@@ -297,7 +299,7 @@ pub fn render_active_popover(
                 .when(app.uninitialized_dir.is_some(), |el| {
                     el.child(menu_item(
                         "ws-pop-init",
-                        "Initialize Workspace",
+                        t(loc, "Initialize Workspace", "初始化工作区"),
                         None,
                         false,
                         p,

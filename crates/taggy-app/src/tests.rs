@@ -4424,3 +4424,44 @@ fn a8a_i18n_locale_parsing_prefs_and_strings() {
         "正在扫描 42…"
     );
 }
+
+#[gpui_kit::test]
+fn a8b_command_palette_bilingual_search_and_modal_placeholders(cx: &mut TestAppContext) {
+    use crate::i18n::Locale;
+    use crate::model::{LauncherMode, ModalKind};
+    use crate::state_modals::modal_placeholder;
+
+    let dir = tempdir().unwrap();
+    taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.read_with(cx, |app, _| {
+        // Bilingual matching in Ctrl+K: both English and Chinese queries find the same command
+        let by_en = app.filtered_commands("duplicate");
+        let by_zh = app.filtered_commands("重复");
+        assert!(
+            by_en
+                .iter()
+                .any(|c| c.id == crate::state::CommandId::FindDuplicates)
+        );
+        assert!(
+            by_zh
+                .iter()
+                .any(|c| c.id == crate::state::CommandId::FindDuplicates)
+        );
+
+        let by_zh_settings = app.filtered_commands("设置");
+        assert!(
+            by_zh_settings
+                .iter()
+                .any(|c| c.id == crate::state::CommandId::OpenSettings)
+        );
+    });
+
+    assert!(modal_placeholder(&ModalKind::QuickTag, Locale::ZhCn).contains("标签"));
+    assert!(
+        modal_placeholder(&ModalKind::Launcher(LauncherMode::Commands), Locale::ZhCn)
+            .contains("命令")
+    );
+    assert!(modal_placeholder(&ModalKind::SaveView, Locale::ZhCn).contains("视图"));
+    assert!(modal_placeholder(&ModalKind::QuickTag, Locale::En).contains("tag"));
+}

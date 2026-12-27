@@ -6,6 +6,7 @@ use gpui_kit::{
 
 use taggy_core::{EntryStatus, path::join_rel_path};
 
+use crate::i18n::t;
 use crate::model::{ContextMenuTarget, FlashSeverity, InlineEditState, ModalKind};
 use crate::state::TaggyApp;
 use crate::theme::{ThemePalette, palette};
@@ -19,6 +20,7 @@ pub fn render_context_menu(
 ) -> Option<gpui_kit::AnyElement> {
     let menu = app.context_menu.clone()?;
     let p = palette(cx);
+    let loc = app.locale();
     let menu_w = 184.0_f32;
     let mono_font = cx.theme().mono_font_family.clone();
     let (item_count, sep_count, items): (usize, usize, gpui_kit::AnyElement) = match menu.target {
@@ -34,7 +36,7 @@ pub fn render_context_menu(
                     .flex_col()
                     .child(menu_item(
                         "cm-div-rename",
-                        "Rename",
+                        t(loc, "Rename", "重命名"),
                         None,
                         false,
                         p,
@@ -50,7 +52,7 @@ pub fn render_context_menu(
                     .child(menu_separator(p))
                     .child(menu_item(
                         "cm-div-del",
-                        "Delete Divider",
+                        t(loc, "Delete Divider", "删除分隔线"),
                         None,
                         true,
                         p,
@@ -67,7 +69,7 @@ pub fn render_context_menu(
                     .flex_col()
                     .child(menu_item(
                         "cm-tag-child",
-                        "New Child",
+                        t(loc, "New Child", "新建子标签"),
                         None,
                         false,
                         p,
@@ -84,7 +86,7 @@ pub fn render_context_menu(
                     ))
                     .child(menu_item(
                         "cm-tag-div-below",
-                        "Add Divider Below",
+                        t(loc, "Add Divider Below", "在下方添加分隔线"),
                         None,
                         false,
                         p,
@@ -95,7 +97,7 @@ pub fn render_context_menu(
                     ))
                     .child(menu_item(
                         "cm-tag-rename",
-                        "Rename",
+                        t(loc, "Rename", "重命名"),
                         None,
                         false,
                         p,
@@ -108,15 +110,22 @@ pub fn render_context_menu(
                             );
                         }),
                     ))
-                    .child(menu_item("cm-tag-color", "Recolor", None, false, p, {
-                        let color_anchor = menu.pos;
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_color_popover(tid, Some(color_anchor), window, cx);
-                        })
-                    }))
+                    .child(menu_item(
+                        "cm-tag-color",
+                        t(loc, "Recolor", "修改颜色"),
+                        None,
+                        false,
+                        p,
+                        {
+                            let color_anchor = menu.pos;
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_color_popover(tid, Some(color_anchor), window, cx);
+                            })
+                        },
+                    ))
                     .child(menu_item(
                         "cm-tag-merge",
-                        "Merge…",
+                        t(loc, "Merge…", "合并…"),
                         None,
                         false,
                         p,
@@ -125,21 +134,33 @@ pub fn render_context_menu(
                             this.open_modal(ModalKind::MergeTag(tid), "", window, cx);
                         }),
                     ))
-                    .child(menu_item("cm-tag-aliases", "Aliases…", None, false, p, {
-                        let initial = app
-                            .tag_aliases
-                            .get(&tid)
-                            .map(|list| list.join(", "))
-                            .unwrap_or_default();
-                        cx.listener(move |this, _, window, cx| {
-                            this.close_context_menu(cx);
-                            this.open_modal(ModalKind::EditTagAliases(tid), &initial, window, cx);
-                        })
-                    }))
+                    .child(menu_item(
+                        "cm-tag-aliases",
+                        t(loc, "Aliases…", "别名…"),
+                        None,
+                        false,
+                        p,
+                        {
+                            let initial = app
+                                .tag_aliases
+                                .get(&tid)
+                                .map(|list| list.join(", "))
+                                .unwrap_or_default();
+                            cx.listener(move |this, _, window, cx| {
+                                this.close_context_menu(cx);
+                                this.open_modal(
+                                    ModalKind::EditTagAliases(tid),
+                                    &initial,
+                                    window,
+                                    cx,
+                                );
+                            })
+                        },
+                    ))
                     .child(menu_separator(p))
                     .child(menu_item(
                         "cm-tag-del",
-                        "Delete",
+                        t(loc, "Delete", "删除"),
                         None,
                         true,
                         p,
@@ -150,7 +171,7 @@ pub fn render_context_menu(
                     ))
                     .child(menu_item(
                         "cm-tag-del-sub",
-                        "Delete Subtree…",
+                        t(loc, "Delete Subtree…", "删除子树…"),
                         None,
                         true,
                         p,
@@ -171,7 +192,7 @@ pub fn render_context_menu(
                 .flex_col()
                 .child(menu_item(
                     "cm-empty-new-tag",
-                    "New Tag",
+                    t(loc, "New Tag", "新建标签"),
                     None,
                     false,
                     p,
@@ -186,7 +207,7 @@ pub fn render_context_menu(
                 ))
                 .child(menu_item(
                     "cm-empty-new-div",
-                    "New Divider",
+                    t(loc, "New Divider", "新建分隔线"),
                     None,
                     false,
                     p,
@@ -211,7 +232,7 @@ pub fn render_context_menu(
                 .flex_col()
                 .child(menu_item(
                     "cm-dir-open",
-                    "Open",
+                    t(loc, "Open", "打开"),
                     None,
                     false,
                     p,
@@ -224,7 +245,7 @@ pub fn render_context_menu(
                 ))
                 .child(menu_item(
                     "cm-dir-new-folder",
-                    "New Folder",
+                    t(loc, "New Folder", "新建文件夹"),
                     None,
                     false,
                     p,
@@ -245,7 +266,7 @@ pub fn render_context_menu(
                 ))
                 .child(menu_item(
                     "cm-dir-tag",
-                    "Tag…",
+                    t(loc, "Tag…", "打标签…"),
                     None,
                     false,
                     p,
@@ -256,7 +277,7 @@ pub fn render_context_menu(
                 ))
                 .child(menu_item(
                     "cm-dir-rename",
-                    "Rename",
+                    t(loc, "Rename", "重命名"),
                     None,
                     false,
                     p,
@@ -273,9 +294,9 @@ pub fn render_context_menu(
                 .child(menu_item(
                     "cm-dir-reveal",
                     #[cfg(target_os = "macos")]
-                    "Reveal in Finder",
+                    t(loc, "Reveal in Finder", "在访达中显示"),
                     #[cfg(not(target_os = "macos"))]
-                    "Reveal in File Manager",
+                    t(loc, "Reveal in File Manager", "在文件管理器中显示"),
                     None,
                     false,
                     p,
@@ -289,7 +310,7 @@ pub fn render_context_menu(
                 ))
                 .child(menu_item(
                     "cm-dir-copy-path",
-                    "Copy Path",
+                    t(loc, "Copy Path", "复制路径"),
                     None,
                     false,
                     p,
@@ -308,7 +329,7 @@ pub fn render_context_menu(
                 .child(menu_separator(p))
                 .child(menu_item(
                     "cm-dir-trash",
-                    "Trash",
+                    t(loc, "Trash", "移至废纸篓"),
                     None,
                     true,
                     p,
@@ -332,7 +353,7 @@ pub fn render_context_menu(
                 .flex_col()
                 .child(menu_item(
                     "cm-sv-rename",
-                    "Rename",
+                    t(loc, "Rename", "重命名"),
                     None,
                     false,
                     p,
@@ -349,7 +370,7 @@ pub fn render_context_menu(
                 .child(menu_separator(p))
                 .child(menu_item(
                     "cm-sv-del",
-                    "Delete",
+                    t(loc, "Delete", "删除"),
                     None,
                     true,
                     p,
@@ -369,7 +390,7 @@ pub fn render_context_menu(
                 .flex_col()
                 .child(menu_item(
                     "cm-canvas-new-folder",
-                    "New Folder",
+                    t(loc, "New Folder", "新建文件夹"),
                     Some((new_folder_kbd, mono_font.clone())),
                     false,
                     p,
@@ -385,7 +406,7 @@ pub fn render_context_menu(
                 ))
                 .child(menu_item(
                     "cm-canvas-refresh",
-                    "Refresh",
+                    t(loc, "Refresh", "刷新"),
                     Some((refresh_kbd, mono_font)),
                     false,
                     p,
@@ -406,24 +427,36 @@ pub fn render_context_menu(
             let multi = sel_count > 1;
 
             let tag_label = if multi {
-                format!("Tag {sel_count} items…")
+                match loc {
+                    crate::i18n::Locale::En => format!("Tag {sel_count} items…"),
+                    crate::i18n::Locale::ZhCn => format!("为 {sel_count} 项打标签…"),
+                }
             } else {
-                "Tag…".to_string()
+                t(loc, "Tag…", "打标签…").to_string()
             };
             let copy_label = if multi {
-                format!("Copy {sel_count} items")
+                match loc {
+                    crate::i18n::Locale::En => format!("Copy {sel_count} items"),
+                    crate::i18n::Locale::ZhCn => format!("复制 {sel_count} 项"),
+                }
             } else {
-                "Copy File".to_string()
+                t(loc, "Copy File", "复制文件").to_string()
             };
             let copy_path_label = if multi {
-                format!("Copy {sel_count} Paths")
+                match loc {
+                    crate::i18n::Locale::En => format!("Copy {sel_count} Paths"),
+                    crate::i18n::Locale::ZhCn => format!("复制 {sel_count} 个路径"),
+                }
             } else {
-                "Copy Path".to_string()
+                t(loc, "Copy Path", "复制路径").to_string()
             };
             let trash_label = if multi {
-                format!("Trash {sel_count} items")
+                match loc {
+                    crate::i18n::Locale::En => format!("Trash {sel_count} items"),
+                    crate::i18n::Locale::ZhCn => format!("移至废纸篓 ({sel_count})"),
+                }
             } else {
-                "Trash".to_string()
+                t(loc, "Trash", "移至废纸篓").to_string()
             };
             let reveal_kbd = format!("{MOD}Alt+R");
             let copy_kbd = format!("{MOD}C");
@@ -443,7 +476,7 @@ pub fn render_context_menu(
                     .flex_col()
                     .child(menu_item(
                         "cm-ent-relink",
-                        "Relink…",
+                        t(loc, "Relink…", "重新链接…"),
                         None,
                         false,
                         p,
@@ -459,7 +492,7 @@ pub fn render_context_menu(
                     ))
                     .child(menu_item(
                         "cm-ent-purge",
-                        "Purge…",
+                        t(loc, "Purge…", "清除记录…"),
                         None,
                         true,
                         p,
@@ -514,7 +547,7 @@ pub fn render_context_menu(
                     .when(show_open, |el| {
                         el.child(menu_item(
                             "cm-ent-open",
-                            "Open",
+                            t(loc, "Open", "打开"),
                             Some(("Enter".to_string(), mono_font.clone())),
                             false,
                             p,
@@ -538,7 +571,7 @@ pub fn render_context_menu(
                     .when(show_rename, |el| {
                         el.child(menu_item(
                             "cm-ent-rename",
-                            "Rename",
+                            t(loc, "Rename", "重命名"),
                             Some(("F2".to_string(), mono_font.clone())),
                             false,
                             p,
@@ -557,9 +590,9 @@ pub fn render_context_menu(
                         el.child(menu_item(
                             "cm-ent-reveal",
                             #[cfg(target_os = "macos")]
-                            "Reveal in Finder",
+                            t(loc, "Reveal in Finder", "在访达中显示"),
                             #[cfg(not(target_os = "macos"))]
-                            "Reveal in File Manager",
+                            t(loc, "Reveal in File Manager", "在文件管理器中显示"),
                             Some((reveal_kbd, mono_font.clone())),
                             false,
                             p,

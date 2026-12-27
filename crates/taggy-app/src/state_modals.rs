@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use gpui_kit::{App, Context, PathPromptOptions, Window};
 use taggy_core::{DeleteTagMode, EntryId, EntryKind, EntryStatus, Term, path::normalize_rel_path};
 
+use crate::i18n::{Locale, t};
 use crate::model::{
     ConfirmAction, FlashSeverity, InlineEditState, ItemKey, LauncherMode, ModalKind, SidebarMode,
     ViewMode,
@@ -37,17 +38,35 @@ fn split_stem_ext(name_lower: &str, is_file: bool) -> (&str, Option<&str>) {
     }
 }
 
-fn modal_placeholder(kind: &ModalKind) -> &'static str {
+pub(crate) fn modal_placeholder(kind: &ModalKind, loc: Locale) -> &'static str {
     match kind {
-        ModalKind::QuickTag => "tag or parent/child, another…",
-        ModalKind::Launcher(LauncherMode::Commands) => "Commands… (@ jump, > workspaces)",
-        ModalKind::Launcher(LauncherMode::QuickJump) => "Search files, folders, or #tags…",
-        ModalKind::Launcher(LauncherMode::Workspaces) => "Filter recent workspaces…",
-        ModalKind::MergeTag(_) => "Filter target tag…",
-        ModalKind::RelinkEntry(_) => "Relative path inside workspace…",
-        ModalKind::SaveView => "Saved view name…",
-        ModalKind::RenameSavedView(_) => "New view name…",
-        ModalKind::EditTagAliases(_) => "Comma-separated aliases…",
+        ModalKind::QuickTag => t(
+            loc,
+            "tag or parent/child, another…",
+            "输入标签或 父/子标签，多个用逗号分隔…",
+        ),
+        ModalKind::Launcher(LauncherMode::Commands) => t(
+            loc,
+            "Commands… (@ jump, > workspaces)",
+            "搜索命令…（@ 跳转，> 工作区）",
+        ),
+        ModalKind::Launcher(LauncherMode::QuickJump) => t(
+            loc,
+            "Search files, folders, or #tags…",
+            "搜索文件、文件夹或 #标签…",
+        ),
+        ModalKind::Launcher(LauncherMode::Workspaces) => {
+            t(loc, "Filter recent workspaces…", "筛选最近工作区…")
+        }
+        ModalKind::MergeTag(_) => t(loc, "Filter target tag…", "筛选目标标签…"),
+        ModalKind::RelinkEntry(_) => t(
+            loc,
+            "Relative path inside workspace…",
+            "工作区内的相对路径…",
+        ),
+        ModalKind::SaveView => t(loc, "Saved view name…", "保存的视图名称…"),
+        ModalKind::RenameSavedView(_) => t(loc, "New view name…", "新视图名称…"),
+        ModalKind::EditTagAliases(_) => t(loc, "Comma-separated aliases…", "逗号分隔的别名…"),
         ModalKind::Confirm { .. } | ModalKind::None => "",
     }
 }
@@ -83,7 +102,7 @@ impl TaggyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placeholder = modal_placeholder(&kind);
+        let placeholder = modal_placeholder(&kind, self.locale());
         self.modal = kind;
         self.context_menu = None;
         self.quick_tag_dir_target = None;
@@ -1292,7 +1311,11 @@ impl TaggyApp {
             .iter()
             .copied()
             .filter(|c| self.command_available(c.id))
-            .filter(|c| f.is_empty() || c.label.to_lowercase().contains(&f))
+            .filter(|c| {
+                f.is_empty()
+                    || c.label.to_lowercase().contains(&f)
+                    || c.label_zh.to_lowercase().contains(&f)
+            })
             .collect()
     }
 
@@ -1535,6 +1558,7 @@ pub enum CommandId {
 pub struct CommandItem {
     pub id: CommandId,
     pub label: &'static str,
+    pub label_zh: &'static str,
     pub shortcut: Option<&'static str>,
 }
 
@@ -1615,206 +1639,250 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::SwitchWorkspace,
         label: "Switch Recent Workspace…",
+        label_zh: "切换最近工作区…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenWorkspace,
         label: "Open Folder as Workspace…",
+        label_zh: "打开文件夹为工作区…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::InitWorkspace,
         label: "Init .taggy",
+        label_zh: "初始化 .taggy",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::Undo,
         label: "Undo",
+        label_zh: "撤销",
         shortcut: Some(K_UNDO),
     },
     CommandItem {
         id: CommandId::Redo,
         label: "Redo",
+        label_zh: "重做",
         shortcut: Some(K_REDO),
     },
     CommandItem {
         id: CommandId::SetListView,
         label: "List View",
+        label_zh: "列表视图",
         shortcut: Some(K_LIST),
     },
     CommandItem {
         id: CommandId::SetGridView,
         label: "Grid View",
+        label_zh: "网格视图",
         shortcut: Some(K_GRID),
     },
     CommandItem {
         id: CommandId::ToggleSidebar,
         label: "Toggle Sidebar",
+        label_zh: "切换侧栏",
         shortcut: Some(K_SIDEBAR),
     },
     CommandItem {
         id: CommandId::SetTagsSidebar,
         label: "Sidebar: Tags",
+        label_zh: "侧栏：标签",
         shortcut: Some("["),
     },
     CommandItem {
         id: CommandId::SetFoldersSidebar,
         label: "Sidebar: Folders",
+        label_zh: "侧栏：文件夹",
         shortcut: Some("]"),
     },
     CommandItem {
         id: CommandId::ToggleInspector,
         label: "Toggle Inspector",
+        label_zh: "切换检查器",
         shortcut: Some(K_INSPECTOR),
     },
     CommandItem {
         id: CommandId::ToggleLightbox,
         label: "Toggle Lightbox",
+        label_zh: "切换灯箱",
         shortcut: Some("Space"),
     },
     CommandItem {
         id: CommandId::ToggleRecursiveFolder,
         label: "Toggle Recursive Folder Scope",
+        label_zh: "切换递归文件夹范围",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ToggleGridFit,
         label: "Toggle Grid Fit/Fill",
+        label_zh: "切换网格适应/填充",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::GridZoomIn,
         label: "Grid Zoom In",
+        label_zh: "放大缩略图",
         shortcut: Some(K_ZOOM_IN),
     },
     CommandItem {
         id: CommandId::GridZoomOut,
         label: "Grid Zoom Out",
+        label_zh: "缩小缩略图",
         shortcut: Some(K_ZOOM_OUT),
     },
     CommandItem {
         id: CommandId::GridZoomReset,
         label: "Grid Zoom Reset",
+        label_zh: "重置缩略图大小",
         shortcut: Some(K_ZOOM_RESET),
     },
     CommandItem {
         id: CommandId::CycleTheme,
         label: "Cycle Theme (System / Dark / Light)",
+        label_zh: "切换主题（系统/深色/浅色）",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenSettings,
         label: "Open Settings",
+        label_zh: "打开设置",
         shortcut: Some(K_SETTINGS),
     },
     CommandItem {
         id: CommandId::QuickTag,
         label: "Quick Tag…",
+        label_zh: "快速打标签…",
         shortcut: Some("T"),
     },
     CommandItem {
         id: CommandId::RenameSelected,
         label: "Rename",
+        label_zh: "重命名",
         shortcut: Some("F2"),
     },
     CommandItem {
         id: CommandId::TrashSelected,
         label: "Move to Trash",
+        label_zh: "移至废纸篓",
         shortcut: Some(K_TRASH),
     },
     CommandItem {
         id: CommandId::NewFolder,
         label: "New Folder",
+        label_zh: "新建文件夹",
         shortcut: Some(K_NEW_FOLDER),
     },
     CommandItem {
         id: CommandId::NewTag,
         label: "New Tag",
+        label_zh: "新建标签",
         shortcut: Some(K_NEW_TAG),
     },
     CommandItem {
         id: CommandId::NewDivider,
         label: "New Divider",
+        label_zh: "新建分隔线",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::Reconcile,
         label: "Reconcile",
+        label_zh: "校准工作区",
         shortcut: Some(K_RECONCILE),
     },
     CommandItem {
         id: CommandId::RevealInFileManager,
         label: REVEAL_LABEL,
+        #[cfg(target_os = "macos")]
+        label_zh: "在访达中显示",
+        #[cfg(not(target_os = "macos"))]
+        label_zh: "在文件管理器中显示",
         shortcut: Some(K_REVEAL),
     },
     CommandItem {
         id: CommandId::CopyFiles,
         label: "Copy File(s)",
+        label_zh: "复制文件",
         shortcut: Some(K_COPY_FILE),
     },
     CommandItem {
         id: CommandId::CopyPlainPaths,
         label: "Copy Path(s)",
+        label_zh: "复制路径",
         shortcut: Some(K_COPY_PATH),
     },
     CommandItem {
         id: CommandId::FilterMissing,
         label: "Filter Missing",
+        label_zh: "筛选缺失文件",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::FilterUntagged,
         label: "Filter Untagged",
+        label_zh: "筛选未打标签",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ClearFilters,
         label: "Clear Filters",
+        label_zh: "清除筛选",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::SaveCurrentView,
         label: "Save Current View…",
+        label_zh: "保存当前视图…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::RelinkMissing,
         label: "Relink Missing…",
+        label_zh: "重新链接缺失文件…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::PurgeMissing,
         label: "Purge Missing…",
+        label_zh: "清除缺失记录…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::DeleteActiveTag,
         label: "Delete Active Tag",
+        label_zh: "删除当前标签",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::MergeActiveTag,
         label: "Merge Active Tag…",
+        label_zh: "合并当前标签…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::FolderToTags,
         label: "Generate Tags from Folders…",
+        label_zh: "按文件夹生成标签…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ExportTagsJson,
         label: "Export Tags (JSON)…",
+        label_zh: "导出标签 (JSON)…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ImportTagsJson,
         label: "Import Tags (JSON)…",
+        label_zh: "导入标签 (JSON)…",
         shortcut: None,
     },
     CommandItem {
         id: CommandId::FindDuplicates,
         label: "Find Duplicate Managed Files",
+        label_zh: "查找重复的已管理文件",
         shortcut: None,
     },
 ];
