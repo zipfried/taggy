@@ -55,6 +55,9 @@ pub enum ConfirmAction {
         trash_paths: Vec<String>,
         purge_ids: Vec<EntryId>,
     },
+    ApplyFolderToTags {
+        scope_dir: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

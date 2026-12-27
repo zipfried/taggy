@@ -4251,3 +4251,126 @@ fn a6_tag_aliases_edit_and_match_in_quick_tag_and_quick_jump(cx: &mut TestAppCon
         });
     });
 }
+
+#[gpui_kit::test]
+fn a7_folder_to_tags_preview_confirm_apply_and_undo(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Drums/Kicks")).unwrap();
+    std::fs::write(dir.path().join("Drums/Kicks/k1.wav"), b"kick1").unwrap();
+    taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, cx_handle) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    cx_handle.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            // Guards against incomplete index
+            app.index_ready = false;
+            app.request_folder_to_tags(window, cx);
+            assert_eq!(app.modal, crate::model::ModalKind::None);
+            assert!(app.status_flash.is_some());
+
+            // Populate index and trigger preview confirm modal
+            let items = vec![taggy_core::ScannedItem {
+                rel_path: "Drums/Kicks/k1.wav".to_string(),
+                kind: taggy_core::EntryKind::File,
+                ino: None,
+            }];
+            let mut pos = std::collections::HashMap::new();
+            pos.insert("Drums/Kicks/k1.wav".to_string(), 0);
+            app.index.replace_scanned(items, pos);
+            app.index_ready = true;
+
+            app.request_folder_to_tags(window, cx);
+            assert!(matches!(
+                app.modal,
+                crate::model::ModalKind::Confirm {
+                    action: crate::model::ConfirmAction::ApplyFolderToTags { .. },
+                    ..
+                }
+            ));
+
+            // Confirm applies tags in single undo step
+            app.submit_modal_inner(false, window, cx);
+            assert_eq!(app.modal, crate::model::ModalKind::None);
+            let ws = app.workspace.as_ref().unwrap();
+            let kicks = ws.resolve_tag_path("Drums/Kicks").unwrap().unwrap();
+            let eid = *ws
+                .state()
+                .present_path_to_entry
+                .get("Drums/Kicks/k1.wav")
+                .unwrap();
+            assert_eq!(ws.entry_explicit_tags(eid), vec![kicks]);
+
+            // Undo reverts cleanly
+            app.undo_action(cx);
+            let ws = app.workspace.as_ref().unwrap();
+            assert!(ws.resolve_tag_path("Drums/Kicks").unwrap().is_none());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn a7_export_and_import_tags_json_roundtrip_and_undo(cx: &mut TestAppContext) {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let mut src_ws = taggy_core::Workspace::init_and_open(src_dir.path()).unwrap();
+    let parent = src_ws.create_tag(None, "audio", None).unwrap();
+    src_ws
+        .set_tag_aliases(parent, &["snd".to_string()])
+        .unwrap();
+    let json = src_ws.export_tag_tree_json().unwrap();
+    drop(src_ws);
+
+    taggy_core::Workspace::init_and_open(dst_dir.path()).unwrap();
+    let app = setup(cx, Some(dst_dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.import_tags_json_str(&json, cx);
+        let ws = app.workspace.as_ref().unwrap();
+        let imported = ws.resolve_tag_path("audio").unwrap().unwrap();
+        assert_eq!(ws.tag_aliases(imported), vec!["snd".to_string()]);
+        assert!(app.status_flash.as_ref().is_some_and(|f| f.can_undo));
+
+        // Second import is a clean no-op
+        app.import_tags_json_str(&json, cx);
+        assert_eq!(
+            app.status_flash.as_ref().map(|f| f.message.as_str()),
+            Some("Tags already up to date")
+        );
+
+        // Undo removes imported tag cleanly
+        app.undo_action(cx);
+        assert!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .resolve_tag_path("audio")
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a7_find_duplicates_command_sets_query(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, cx_handle) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    cx_handle.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.run_command(crate::state::CommandId::FindDuplicates, window, cx);
+            assert_eq!(app.search_input.read(cx).value().as_ref(), "is:duplicate");
+            assert!(app.search_has_text);
+            assert!(app.filter_chips.is_empty());
+            assert!(app.special_terms.is_empty());
+        });
+    });
+}

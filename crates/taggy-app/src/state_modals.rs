@@ -619,7 +619,230 @@ impl TaggyApp {
             } => {
                 self.execute_trash_and_purge(trash_paths, purge_ids, cx);
             }
+            ConfirmAction::ApplyFolderToTags { scope_dir } => {
+                self.apply_folder_to_tags_action(scope_dir.as_deref(), cx);
+            }
         }
+    }
+
+    pub fn request_folder_to_tags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.index_ready {
+            self.set_flash(FlashSeverity::Warn, "Wait for workspace scan to finish", cx);
+            cx.notify();
+            return;
+        }
+        let preview = match self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.preview_folder_to_tags(self.active_dir.as_deref(), self.index.items()))
+        {
+            Some(Ok(p)) => p,
+            Some(Err(err)) => {
+                self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                cx.notify();
+                return;
+            }
+            None => return,
+        };
+        if preview.new_tag_paths.is_empty() && preview.files_to_tag == 0 {
+            self.set_flash(FlashSeverity::Info, "Nothing new to tag from folders", cx);
+            cx.notify();
+            return;
+        }
+        let scope_label = preview.scope_dir.as_deref().unwrap_or("workspace root");
+        let sample = if preview.new_tag_paths.is_empty() {
+            String::new()
+        } else {
+            let shown: Vec<&str> = preview
+                .new_tag_paths
+                .iter()
+                .take(4)
+                .map(String::as_str)
+                .collect();
+            let suffix = if preview.new_tag_paths.len() > 4 {
+                ", …"
+            } else {
+                ""
+            };
+            format!(" ({}{suffix})", shown.join(", "))
+        };
+        let detail = format!(
+            "Create {} new tag(s){sample} and tag {} file(s) under {scope_label}? Single undo step.",
+            preview.new_tag_paths.len(),
+            preview.files_to_tag
+        );
+        self.open_modal(
+            ModalKind::Confirm {
+                title: "Generate Tags from Folders".to_string(),
+                detail,
+                confirm_label: "Apply Tags".to_string(),
+                action: ConfirmAction::ApplyFolderToTags {
+                    scope_dir: preview.scope_dir,
+                },
+            },
+            "",
+            window,
+            cx,
+        );
+    }
+
+    pub fn apply_folder_to_tags_action(&mut self, scope_dir: Option<&str>, cx: &mut Context<Self>) {
+        let res = match self.workspace.as_mut() {
+            Some(ws) => ws.apply_folder_to_tags(scope_dir, self.index.items()),
+            None => return,
+        };
+        match res {
+            Ok(summary) => {
+                if summary.created_tags == 0 && summary.tagged_files == 0 {
+                    self.set_flash(FlashSeverity::Info, "Nothing new to tag from folders", cx);
+                } else {
+                    let mut fp_jobs = Vec::new();
+                    if let Some(ws) = &self.workspace {
+                        for item in self.index.items() {
+                            if item.kind != EntryKind::File {
+                                continue;
+                            }
+                            if let Some(&eid) = ws.state().present_path_to_entry.get(&item.rel_path)
+                                && ws.entry_needs_fingerprint(eid)
+                            {
+                                fp_jobs.push((eid, item.kind, item.rel_path.clone()));
+                            }
+                        }
+                    }
+                    self.refresh_all(cx);
+                    self.sync_watcher_dirs(cx);
+                    if !fp_jobs.is_empty() {
+                        self.spawn_fingerprint_job(fp_jobs, cx);
+                    }
+                    self.set_undoable_flash(
+                        FlashSeverity::Info,
+                        format!(
+                            "Tagged {} file(s) ({} new tag(s))",
+                            summary.tagged_files, summary.created_tags
+                        ),
+                        cx,
+                    );
+                }
+            }
+            Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn prompt_export_tags_json(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let root = ws.root().to_path_buf();
+        let json = match ws.export_tag_tree_json() {
+            Ok(j) => j,
+            Err(err) => {
+                self.set_flash(FlashSeverity::Error, err.to_string(), cx);
+                cx.notify();
+                return;
+            }
+        };
+        let open_epoch = self.open_epoch;
+        let rx = cx.prompt_for_new_path(&root, Some("taggy-tags.json"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = rx.await else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move { taggy_core::config::atomic_write(&dest, json.as_bytes()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.open_epoch != open_epoch {
+                    return;
+                }
+                match res {
+                    Ok(()) => app.set_flash(FlashSeverity::Info, "Exported tag tree", cx),
+                    Err(err) => {
+                        app.set_flash(FlashSeverity::Error, format!("Export failed: {err}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn import_tags_json_str(&mut self, json: &str, cx: &mut Context<Self>) {
+        let res = match self.workspace.as_mut() {
+            Some(ws) => ws.import_tag_tree_json(json),
+            None => return,
+        };
+        match res {
+            Ok(sum) => {
+                let total_changes = sum.created_tags + sum.created_dividers + sum.added_aliases;
+                if total_changes == 0 {
+                    self.set_flash(FlashSeverity::Info, "Tags already up to date", cx);
+                } else {
+                    self.refresh_all(cx);
+                    self.set_undoable_flash(
+                        FlashSeverity::Info,
+                        format!(
+                            "Imported {} tag(s), {} alias(es)",
+                            sum.created_tags + sum.created_dividers,
+                            sum.added_aliases
+                        ),
+                        cx,
+                    );
+                }
+            }
+            Err(err) => self.set_flash(FlashSeverity::Error, format!("Import failed: {err}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn prompt_import_tags_json(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.is_none() {
+            return;
+        }
+        let open_epoch = self.open_epoch;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Tags (JSON)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(first) = paths.into_iter().next() else {
+                return;
+            };
+            let content = cx
+                .background_executor()
+                .spawn(async move { std::fs::read_to_string(&first) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.open_epoch != open_epoch {
+                    return;
+                }
+                match content {
+                    Ok(json) => app.import_tags_json_str(&json, cx),
+                    Err(err) => {
+                        app.set_flash(FlashSeverity::Error, format!("Read failed: {err}"), cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn find_duplicate_managed_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_chips.clear();
+        self.special_terms.clear();
+        self.active_saved_view = None;
+        self.search_input
+            .update(cx, |s, cx| s.set_value("is:duplicate", window, cx));
+        self.search_has_text = true;
+        self.refresh_items(cx);
+        cx.notify();
     }
 
     fn count_tag_descendants(&self, root_id: taggy_core::TagId) -> usize {
@@ -1021,7 +1244,11 @@ impl TaggyApp {
             | CommandId::ToggleSidebar
             | CommandId::SetTagsSidebar
             | CommandId::SetFoldersSidebar
-            | CommandId::ToggleInspector => has_ws,
+            | CommandId::ToggleInspector
+            | CommandId::FolderToTags
+            | CommandId::ExportTagsJson
+            | CommandId::ImportTagsJson
+            | CommandId::FindDuplicates => has_ws,
             CommandId::ToggleRecursiveFolder => has_ws && self.active_dir.is_some(),
             CommandId::ToggleGridFit
             | CommandId::GridZoomIn
@@ -1251,6 +1478,10 @@ impl TaggyApp {
                 }
             }
             CommandId::TrashSelected => self.trash_selected_entries(window, cx),
+            CommandId::FolderToTags => self.request_folder_to_tags(window, cx),
+            CommandId::ExportTagsJson => self.prompt_export_tags_json(cx),
+            CommandId::ImportTagsJson => self.prompt_import_tags_json(cx),
+            CommandId::FindDuplicates => self.find_duplicate_managed_files(window, cx),
         }
     }
 }
@@ -1294,6 +1525,10 @@ pub enum CommandId {
     QuickTag,
     RenameSelected,
     TrashSelected,
+    FolderToTags,
+    ExportTagsJson,
+    ImportTagsJson,
+    FindDuplicates,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1560,6 +1795,26 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::MergeActiveTag,
         label: "Merge Active Tag…",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::FolderToTags,
+        label: "Generate Tags from Folders…",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ExportTagsJson,
+        label: "Export Tags (JSON)…",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ImportTagsJson,
+        label: "Import Tags (JSON)…",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::FindDuplicates,
+        label: "Find Duplicate Managed Files",
         shortcut: None,
     },
 ];
