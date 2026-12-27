@@ -108,9 +108,14 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
         })
         .when(is_busy, |el| {
             let label = if scanning {
-                "Scanning…"
+                let count = app.scan_progress.load(std::sync::atomic::Ordering::Relaxed);
+                if count > 0 {
+                    format!("Scanning {}…", format_count(count))
+                } else {
+                    "Scanning…".to_string()
+                }
             } else {
-                "Indexing…"
+                "Indexing…".to_string()
             };
             el.child(
                 div()
@@ -953,7 +958,7 @@ fn format_tools_tooltip(status: Option<&crate::preview::ExternalToolsStatus>) ->
     }
 }
 
-fn format_count(n: usize) -> String {
+pub(crate) fn format_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {

@@ -9,7 +9,7 @@ mod workspace;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -40,7 +40,7 @@ pub use query::SearchCompletionKind;
 #[cfg(test)]
 pub use selection::{MarqueeRect, marquee_intersecting_grid, marquee_intersecting_list};
 
-use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs};
+use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs, WorkspaceUiState};
 use crate::model::{
     ActivePopover, ContextMenuState, DirTreeRow, FlashSeverity, InlineEditState, ItemKey,
     LauncherMode, ModalKind, SidebarMode, SidebarTagRow, StatusFlash, TagFilterChip, ViewMode,
@@ -226,10 +226,15 @@ pub struct TaggyApp {
     pub nav_forward: Vec<Option<String>>,
 
     pub index: IndexStore,
+    pub index_ready: bool,
+    pub all_files_count: usize,
+    pub untagged_count: usize,
+    pub(super) restored_ui_state: bool,
     /// Test-compatibility mirror for existing unit tests that write `app.path_index = vec![...]`.
     #[cfg(test)]
     pub path_index: Vec<ScannedItem>,
     pub scanning: bool,
+    pub scan_progress: Arc<AtomicUsize>,
     pub probing_media: bool,
     pub(super) probe_epoch: usize,
     pub(super) pending_reconcile_missing: bool,
@@ -546,9 +551,14 @@ impl TaggyApp {
             nav_forward: Vec::new(),
 
             index: IndexStore::default(),
+            index_ready: false,
+            all_files_count: 0,
+            untagged_count: 0,
+            restored_ui_state: false,
             #[cfg(test)]
             path_index: Vec::new(),
             scanning: false,
+            scan_progress: Arc::new(AtomicUsize::new(0)),
             probing_media: false,
             probe_epoch: 0,
             pending_reconcile_missing: false,
@@ -692,6 +702,88 @@ impl TaggyApp {
         if self.runtime.persist_user_config {
             self.ui_prefs.save();
         }
+    }
+
+    pub fn snapshot_workspace_ui_state(&self) -> WorkspaceUiState {
+        let mut expanded_tags: Vec<String> =
+            self.expanded_tags.iter().map(ToString::to_string).collect();
+        expanded_tags.sort();
+        let mut expanded_dirs: Vec<String> = self.expanded_dirs.iter().cloned().collect();
+        expanded_dirs.sort();
+        let mut collapsed_dividers: Vec<String> = self
+            .collapsed_dividers
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        collapsed_dividers.sort();
+        WorkspaceUiState {
+            dir_recursive: self.dir_recursive,
+            expanded_tags,
+            expanded_dirs,
+            collapsed_dividers,
+        }
+    }
+
+    pub fn save_workspace_ui_state(&self) {
+        if !self.runtime.persist_user_config {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let path = WorkspaceUiState::path_for(ws.root());
+        self.snapshot_workspace_ui_state().save_to(&path);
+    }
+
+    pub fn apply_workspace_ui_state(&mut self, state: WorkspaceUiState) {
+        self.dir_recursive = state.dir_recursive;
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let tags = &ws.state().tags;
+        self.expanded_tags = state
+            .expanded_tags
+            .iter()
+            .filter_map(|s| s.parse::<TagId>().ok())
+            .filter(|id| tags.get(id).is_some_and(|t| !t.is_divider))
+            .collect();
+        self.collapsed_dividers = state
+            .collapsed_dividers
+            .iter()
+            .filter_map(|s| s.parse::<TagId>().ok())
+            .filter(|id| tags.get(id).is_some_and(|t| t.is_divider))
+            .collect();
+        self.expanded_dirs = state
+            .expanded_dirs
+            .into_iter()
+            .filter(|d| !d.is_empty())
+            .collect();
+    }
+
+    pub fn recompute_smart_counts(&mut self) {
+        let Some(ws) = &self.workspace else {
+            self.all_files_count = 0;
+            self.untagged_count = 0;
+            return;
+        };
+        let state = ws.state();
+        let mut total_files = 0usize;
+        let mut untagged_files = 0usize;
+        for item in self.index.items() {
+            if item.kind != taggy_core::EntryKind::File {
+                continue;
+            }
+            total_files += 1;
+            let has_tag = state
+                .present_path_to_entry
+                .get(&item.rel_path)
+                .is_some_and(|&eid| !ws.entry_explicit_tags(eid).is_empty());
+            if !has_tag {
+                untagged_files += 1;
+            }
+        }
+        self.all_files_count = total_files;
+        self.untagged_count = untagged_files;
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {

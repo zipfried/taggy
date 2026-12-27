@@ -221,6 +221,7 @@ impl TaggyApp {
                                 })
                                 .collect();
                             self.expanded_dirs = updated_expanded;
+                            self.save_workspace_ui_state();
                             if self
                                 .preview
                                 .rel_path
@@ -1027,7 +1028,9 @@ impl TaggyApp {
         match ws.delete_tag(tag_id, mode) {
             Ok(()) => {
                 self.filter_chips.retain(|c| c.tag_id != tag_id);
-                self.collapsed_dividers.remove(&tag_id);
+                if self.collapsed_dividers.remove(&tag_id) {
+                    self.save_workspace_ui_state();
+                }
                 self.refresh_all(cx);
                 self.set_undoable_flash(FlashSeverity::Info, format!("Deleted {label}"), cx);
             }

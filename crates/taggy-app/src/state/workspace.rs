@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, PathPromptOptions};
@@ -9,11 +9,12 @@ use taggy_core::{
     EntryId, EntryKind, ScannedItem, TaggyError, VerifyReport, WatchEvent, Workspace,
     WorkspaceWatcher, compute_entry_fingerprints,
     path::join_rel_path,
-    plan_reconcile_missing, plan_verify_managed, scan_workspace_parallel,
+    plan_reconcile_missing, plan_verify_managed, scan_workspace_parallel_with_progress,
     workspace_fs::{is_workspace_root, thumbs_dir},
 };
 
 use super::{TaggyApp, WATCHER_RESCAN_COOLDOWN, format_workspace_error};
+use crate::app_config::WorkspaceUiState;
 use crate::model::{FlashSeverity, ModalKind};
 use crate::preview::{
     DEFAULT_THUMBS_MAX_BYTES, DEFAULT_THUMBS_MAX_FILES, evict_thumbs_cache_if_needed,
@@ -37,6 +38,11 @@ impl TaggyApp {
         self.dir_load_epoch = self.dir_load_epoch.wrapping_add(1);
         self.browse_epoch = self.browse_epoch.wrapping_add(1);
         self.scanning = false;
+        self.scan_progress = Arc::new(AtomicUsize::new(0));
+        self.index_ready = false;
+        self.all_files_count = 0;
+        self.untagged_count = 0;
+        self.restored_ui_state = false;
         self.probing_media = false;
         self.probe_epoch += 1;
         self.index.clear();
@@ -119,11 +125,26 @@ impl TaggyApp {
         self.workspace = Some(ws);
         self.status_flash = None;
 
+        let ui_state_path = WorkspaceUiState::path_for(&root);
+        let restored = if self.runtime.persist_user_config && ui_state_path.exists() {
+            let st = WorkspaceUiState::load_from(&ui_state_path);
+            self.apply_workspace_ui_state(st);
+            self.restored_ui_state = true;
+            self.expanded_dirs.iter().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+
         self.reload_root_dirs(cx);
+        for d in restored {
+            self.spawn_load_dir_children(d, cx);
+        }
         self.refresh_all(cx);
-        for t in &self.tags {
-            if t.parent_id.is_none() && !t.is_divider {
-                self.expanded_tags.insert(t.id);
+        if !self.restored_ui_state {
+            for t in &self.tags {
+                if t.parent_id.is_none() && !t.is_divider {
+                    self.expanded_tags.insert(t.id);
+                }
             }
         }
         self.rebuild_tag_rows();
@@ -624,6 +645,9 @@ impl TaggyApp {
                             }
                         }
                         app.reload_active_dir_children(cx);
+                        if app.index_ready {
+                            app.recompute_smart_counts();
+                        }
                         app.refresh_items(cx);
                         if need_verify {
                             app.spawn_background_verify(allow_missing_rescan, false, cx);
@@ -679,11 +703,36 @@ impl TaggyApp {
             self.rescan_requested = true;
             return;
         }
-        let cancel = self.scan_cancel.clone();
-        let cancel_check = cancel.clone();
+        let progress = Arc::new(AtomicUsize::new(0));
+        let progress_bg = progress.clone();
+        self.scan_progress = progress;
         self.scan_epoch += 1;
         let epoch = self.scan_epoch;
+        let open_epoch = self.open_epoch;
         self.scanning = true;
+
+        // Lightweight statusbar refresh ticker (~120ms) while scanning is active.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.open_epoch != open_epoch || app.scan_epoch != epoch || !app.scanning
+                        {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         let root = ws.root().to_path_buf();
         let cfg = ws.config().clone();
@@ -691,7 +740,9 @@ impl TaggyApp {
             let (scanned, pos, live_paths) = cx
                 .background_executor()
                 .spawn(async move {
-                    let scanned = scan_workspace_parallel(&root, &cfg, &cancel);
+                    let scanned =
+                        scan_workspace_parallel_with_progress(&root, &cfg, Some(&progress_bg))
+                            .unwrap_or_default();
                     let mut pos: HashMap<String, usize> = HashMap::with_capacity(scanned.len());
                     let mut live_paths: HashSet<String> = HashSet::with_capacity(scanned.len());
                     for (i, s) in scanned.iter().enumerate() {
@@ -707,8 +758,10 @@ impl TaggyApp {
                 }
                 app.scanning = false;
                 app.index.replace_scanned(scanned, pos);
+                app.index_ready = true;
+                app.recompute_smart_counts();
 
-                if !cancel_check.load(Ordering::Relaxed)
+                if app.open_epoch == open_epoch
                     && let Some(ws) = &mut app.workspace
                 {
                     match ws.prune_orphan_media_meta(&live_paths) {

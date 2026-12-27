@@ -6,6 +6,7 @@ use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{ROW_H, ThemePalette, palette};
 use crate::views::components::text_tooltip_with_kbd;
 use crate::views::icons::TAG_ICON_SVG;
+use crate::views::statusbar::format_count;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
@@ -92,7 +93,7 @@ pub fn render_sidebar(
                             icon: Icon::new(IconName::Inbox),
                             label: "All Files",
                             active: is_all_active,
-                            badge: None,
+                            badge: app.index_ready.then(|| format_count(app.all_files_count)),
                             warning: false,
                             mono_font: mono_font.clone(),
                             p,
@@ -114,7 +115,7 @@ pub fn render_sidebar(
                             icon: Icon::default().data(TAG_ICON_SVG),
                             label: "Untagged",
                             active: is_untagged_active,
-                            badge: None,
+                            badge: app.index_ready.then(|| format_count(app.untagged_count)),
                             warning: false,
                             mono_font: mono_font.clone(),
                             p,

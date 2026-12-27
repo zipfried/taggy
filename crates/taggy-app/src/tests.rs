@@ -4022,3 +4022,111 @@ fn a4b_search_completions_values_aliases_and_keyboard_accept(cx: &mut TestAppCon
         });
     });
 }
+
+#[gpui_kit::test]
+fn a5_workspace_ui_state_roundtrip_and_prunes_stale_ids(cx: &mut TestAppContext) {
+    use crate::app_config::WorkspaceUiState;
+
+    let dir = tempdir().unwrap();
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let keep_tag = ws.create_tag(None, "keep", None).unwrap();
+    let keep_div = ws.create_divider(None, "sec").unwrap();
+    let stale_tag = taggy_core::TagId::new_v7();
+    let stale_div = taggy_core::TagId::new_v7();
+    drop(ws);
+
+    let state = WorkspaceUiState {
+        dir_recursive: false,
+        expanded_tags: vec![
+            keep_tag.to_string(),
+            stale_tag.to_string(),
+            keep_div.to_string(),
+        ],
+        expanded_dirs: vec!["photos".to_string(), String::new()],
+        collapsed_dividers: vec![
+            keep_div.to_string(),
+            stale_div.to_string(),
+            keep_tag.to_string(),
+        ],
+    };
+    let path = WorkspaceUiState::path_for(dir.path());
+    state.save_to(&path);
+    let loaded = WorkspaceUiState::load_from(&path);
+    assert_eq!(loaded, state);
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, _cx| {
+        app.apply_workspace_ui_state(loaded);
+        assert!(!app.dir_recursive);
+        assert_eq!(app.expanded_tags.len(), 1);
+        assert!(app.expanded_tags.contains(&keep_tag));
+        assert_eq!(app.collapsed_dividers.len(), 1);
+        assert!(app.collapsed_dividers.contains(&keep_div));
+        assert_eq!(app.expanded_dirs.len(), 1);
+        assert!(app.expanded_dirs.contains("photos"));
+    });
+}
+
+#[gpui_kit::test]
+fn a5_smart_counts_track_tag_untag_and_index_updates(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let tid = ws.create_tag(None, "work", None).unwrap();
+    drop(ws);
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        let items = vec![
+            taggy_core::ScannedItem {
+                rel_path: "a.txt".to_string(),
+                kind: taggy_core::EntryKind::File,
+                ino: None,
+            },
+            taggy_core::ScannedItem {
+                rel_path: "b.txt".to_string(),
+                kind: taggy_core::EntryKind::File,
+                ino: None,
+            },
+            taggy_core::ScannedItem {
+                rel_path: "sub".to_string(),
+                kind: taggy_core::EntryKind::Dir,
+                ino: None,
+            },
+        ];
+        let mut pos = std::collections::HashMap::new();
+        for (i, s) in items.iter().enumerate() {
+            pos.insert(s.rel_path.clone(), i);
+        }
+        app.index.replace_scanned(items, pos);
+        app.index_ready = true;
+        app.recompute_smart_counts();
+        assert_eq!(app.all_files_count, 2);
+        assert_eq!(app.untagged_count, 2);
+
+        // Tag a.txt -> untagged drops to 1
+        app.tag_dragged_items(
+            &[(None, "a.txt".to_string(), taggy_core::EntryKind::File)],
+            tid,
+            cx,
+        );
+        assert_eq!(app.all_files_count, 2);
+        assert_eq!(app.untagged_count, 1);
+
+        // Untag a.txt -> untagged returns to 2
+        let eid = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .state()
+            .present_path_to_entry
+            .get("a.txt")
+            .copied()
+            .unwrap();
+        app.untag_entry(eid, tid, cx);
+        assert_eq!(app.all_files_count, 2);
+        assert_eq!(app.untagged_count, 2);
+    });
+}

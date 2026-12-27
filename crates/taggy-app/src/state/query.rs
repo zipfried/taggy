@@ -42,6 +42,7 @@ use crate::theme::tag_color_for;
 impl TaggyApp {
     pub fn toggle_dir_recursive(&mut self, cx: &mut Context<Self>) {
         self.dir_recursive = !self.dir_recursive;
+        self.save_workspace_ui_state();
         self.refresh_items(cx);
         self.set_flash(
             FlashSeverity::Info,
@@ -283,7 +284,7 @@ impl TaggyApp {
         self.rebuild_dir_rows();
     }
 
-    fn spawn_load_dir_children(&mut self, parent_key: String, cx: &mut Context<Self>) {
+    pub(crate) fn spawn_load_dir_children(&mut self, parent_key: String, cx: &mut Context<Self>) {
         let Some(ws) = &self.workspace else {
             return;
         };
@@ -353,6 +354,9 @@ impl TaggyApp {
         self.tag_counts = ws.tag_counts().clone();
         self.recent_tags = ws.recent_tags().clone();
         self.missing_count = ws.missing_count();
+        if self.index_ready {
+            self.recompute_smart_counts();
+        }
         self.rebuild_tag_rows();
         self.rebuild_dir_rows();
         self.refresh_items(cx);
@@ -648,6 +652,7 @@ impl TaggyApp {
         if !self.expanded_tags.remove(&tag_id) {
             self.expanded_tags.insert(tag_id);
         }
+        self.save_workspace_ui_state();
         self.rebuild_tag_rows();
         cx.notify();
     }
@@ -656,6 +661,7 @@ impl TaggyApp {
         if !self.collapsed_dividers.remove(&divider_id) {
             self.collapsed_dividers.insert(divider_id);
         }
+        self.save_workspace_ui_state();
         self.rebuild_tag_rows();
         cx.notify();
     }
@@ -667,6 +673,7 @@ impl TaggyApp {
             }
             self.expanded_dirs.insert(rel_path);
         }
+        self.save_workspace_ui_state();
         self.rebuild_dir_rows();
         cx.notify();
     }

@@ -456,3 +456,86 @@ mod ui_prefs_tests {
         assert_eq!(loaded, prefs);
     }
 }
+
+fn default_dir_recursive() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUiState {
+    #[serde(default = "default_dir_recursive")]
+    pub dir_recursive: bool,
+    #[serde(default)]
+    pub expanded_tags: Vec<String>,
+    #[serde(default)]
+    pub expanded_dirs: Vec<String>,
+    #[serde(default)]
+    pub collapsed_dividers: Vec<String>,
+}
+
+impl Default for WorkspaceUiState {
+    fn default() -> Self {
+        Self {
+            dir_recursive: true,
+            expanded_tags: Vec::new(),
+            expanded_dirs: Vec::new(),
+            collapsed_dividers: Vec::new(),
+        }
+    }
+}
+
+impl WorkspaceUiState {
+    pub fn path_for(ws_root: &Path) -> PathBuf {
+        taggy_core::workspace_fs::local_dir(ws_root).join("ui_state.toml")
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    logging::warn(format!(
+                        "failed to read workspace UI state from {}: {err}",
+                        path.display()
+                    ));
+                }
+                return Self::default();
+            }
+        };
+        match toml::from_str(&content) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                logging::warn(format!(
+                    "failed to parse workspace UI state from {}: {err}",
+                    path.display()
+                ));
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            logging::warn(format!(
+                "failed to create dir for workspace UI state {}: {err}",
+                path.display()
+            ));
+            return;
+        }
+        match toml::to_string_pretty(self) {
+            Ok(content) => {
+                if let Err(err) = taggy_core::config::atomic_write(path, content.as_bytes()) {
+                    logging::warn(format!(
+                        "failed to save workspace UI state to {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                logging::warn(format!("failed to serialize workspace UI state: {err}"));
+            }
+        }
+    }
+}
