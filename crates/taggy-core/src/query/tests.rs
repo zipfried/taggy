@@ -1256,3 +1256,134 @@ fn query_path_dir_name_tags_and_duplicate_filters() {
     assert!(!ws.parse_query("-is:duplicate").unwrap().requires_managed());
     assert!(ws.parse_query("-is:duplicate").unwrap().can_match_missing());
 }
+
+#[test]
+fn query_reviewer_regressions_dir_bounds_neg_alias_or_gaps_and_dup_probe() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("fooo/bar")).unwrap();
+    std::fs::create_dir_all(root.join("2000")).unwrap();
+    std::fs::create_dir_all(root.join("baa")).unwrap();
+    std::fs::write(root.join("fooo/bar/file.wav"), b"1").unwrap();
+    std::fs::write(root.join("2000/file.wav"), b"2").unwrap();
+    std::fs::write(root.join("baa/file.wav"), b"3").unwrap();
+    std::fs::write(root.join("kick.wav"), b"dup").unwrap();
+    std::fs::write(root.join("bass.wav"), b"dup").unwrap();
+    std::fs::write(root.join("snare.wav"), b"uniq").unwrap();
+    std::fs::write(root.join("other.txt"), b"x").unwrap();
+
+    let mut ws = Workspace::init_and_open(root).unwrap();
+    let kick = ws.ensure_tag_path("kick").unwrap();
+    let bass = ws.ensure_tag_path("bass").unwrap();
+    let snare = ws.ensure_tag_path("snare").unwrap();
+    ws.set_tag_aliases(kick, &["low".into()]).unwrap();
+    ws.set_tag_aliases(bass, &["low".into()]).unwrap();
+
+    let ek = ws.tag_path("kick.wav", EntryKind::File, kick).unwrap();
+    let eb = ws.tag_path("bass.wav", EntryKind::File, bass).unwrap();
+    ws.tag_path("snare.wav", EntryKind::File, snare).unwrap();
+    ws.conn_mut()
+        .execute(
+            "UPDATE entries SET content_hash = 'same_h' WHERE id IN (?1, ?2)",
+            rusqlite::params![ek.to_string(), eb.to_string()],
+        )
+        .unwrap();
+    ws.reload_state().unwrap();
+
+    let disk = vec![
+        ScannedItem {
+            rel_path: "fooo/bar/file.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "2000/file.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "baa/file.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "kick.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "bass.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "snare.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "other.txt".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+    ];
+    let meta = HashMap::new();
+    let media = MediaMetaCache::new();
+    let run = |q: &str| -> Vec<String> {
+        let spec = ws.parse_query(q).unwrap();
+        let mut out: Vec<String> = ws
+            .eval_query(&spec, &disk, &meta, &media)
+            .into_iter()
+            .map(|b| b.rel_path)
+            .collect();
+        out.sort();
+        out
+    };
+
+    // Bug #1: mid-segment dir matches must NOT hit
+    assert!(run("dir:oo").is_empty());
+    assert!(run("dir:0").is_empty());
+    assert!(run("dir:a").is_empty());
+    assert_eq!(run("dir:bar"), vec!["fooo/bar/file.wav"]);
+
+    // Bug #2: negated multi-match alias must exclude ALL matching tags (AND, not OR)
+    assert_eq!(
+        run("name:.wav -low"),
+        vec![
+            "baa/file.wav",
+            "2000/file.wav",
+            "fooo/bar/file.wav",
+            "snare.wav"
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    assert!(!run("-low").contains(&"kick.wav".to_string()));
+    assert!(!run("-low").contains(&"bass.wav".to_string()));
+    assert!(!run("-#low").contains(&"kick.wav".to_string()));
+    assert!(!run("-#low").contains(&"bass.wav".to_string()));
+    assert!(run("-low").contains(&"snare.wav".to_string()));
+
+    // Bug #6: OR across empty parens or consecutive OR tokens stays disjunction
+    assert_eq!(run("kick OR () OR snare"), vec!["kick.wav", "snare.wav"]);
+    assert_eq!(run("kick OR OR snare"), vec!["kick.wav", "snare.wav"]);
+
+    // Bug #3: probe prefilter must preserve duplicate candidates inside OR expressions
+    let dup_spec = ws
+        .parse_query("(is:duplicate OR ext:png) size:>1m")
+        .unwrap();
+    assert!(!dup_spec.requires_managed());
+    let mut probed = ws.collect_unprobed_candidates_with_videos(
+        &dup_spec,
+        &disk,
+        &meta,
+        &media,
+        |p| p.ends_with(".png"),
+        |_| false,
+        100,
+    );
+    probed.sort();
+    assert_eq!(probed, vec!["bass.wav", "kick.wav"]);
+}

@@ -198,10 +198,18 @@ impl<'a> QueryParser<'a> {
                 break;
             }
             self.next_tok();
-            let Some(next) = self.parse_primary()? else {
+            while let Some(dup) = self.peek() {
+                if is_or_tok(dup) {
+                    self.next_tok();
+                } else {
+                    break;
+                }
+            }
+            if let Some(next) = self.parse_primary()? {
+                flatten_or(next, &mut parts);
+            } else if !self.peek().is_some_and(is_or_tok) {
                 break;
-            };
-            flatten_or(next, &mut parts);
+            }
         }
         Ok(combine_or(parts))
     }
@@ -498,10 +506,14 @@ impl Workspace {
         }
 
         let terms = self.parse_tag_or_text_token(tok, warnings)?;
+        let is_negated_tag = terms
+            .first()
+            .is_some_and(|t| matches!(t, Term::NotTagSubtree(_) | Term::NotTagDirect(_)));
         let mut exprs: Vec<QueryExpr> = terms.into_iter().map(QueryExpr::Term).collect();
         Ok(match exprs.len() {
             0 => None,
             1 => exprs.pop(),
+            _ if is_negated_tag => Some(QueryExpr::And(exprs)),
             _ => Some(QueryExpr::Or(exprs)),
         })
     }

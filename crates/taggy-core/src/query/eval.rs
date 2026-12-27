@@ -116,24 +116,25 @@ fn matches_dir_filter(rel_lower: &str, needle: &str) -> bool {
     if parent.len() <= needle_len {
         return false;
     }
-    let mut search = parent;
-    while let Some(pos) = search.find(needle) {
-        let before_ok = pos == 0 || search.as_bytes()[pos - 1] == b'/';
+    let mut offset = 0usize;
+    while let Some(rel_pos) = parent[offset..].find(needle) {
+        let pos = offset + rel_pos;
+        let before_ok = pos == 0 || parent.as_bytes()[pos - 1] == b'/';
         let after_pos = pos + needle_len;
-        let after_ok = after_pos == search.len() || search.as_bytes()[after_pos] == b'/';
+        let after_ok = after_pos == parent.len() || parent.as_bytes()[after_pos] == b'/';
         if before_ok && after_ok {
             return true;
         }
-        let next = pos + needle.chars().next().map_or(1, char::len_utf8);
-        if next >= search.len() {
+        let step = needle.chars().next().map_or(1, char::len_utf8);
+        offset = pos + step;
+        if offset >= parent.len() {
             break;
         }
-        search = &search[next..];
     }
     false
 }
 
-fn compute_duplicate_entry_ids(state: &DomainState) -> HashSet<EntryId> {
+pub(super) fn compute_duplicate_entry_ids(state: &DomainState) -> HashSet<EntryId> {
     let mut by_hash: HashMap<&str, Vec<EntryId>> = HashMap::new();
     for e in state.entries.values() {
         if e.kind == EntryKind::File
@@ -306,35 +307,7 @@ pub(super) fn eval_lowered_expr_in_mem_ctx(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn eval_lowered_expr_in_mem(
-    expr: &LoweredExpr,
-    kind: EntryKind,
-    status: EntryStatus,
-    rel_lower: &str,
-    explicit: &[TagId],
-    closure: &HashMap<TagId, HashSet<TagId>>,
-    size: Option<u64>,
-    mtime_ms: Option<i64>,
-    dims: Option<(u32, u32)>,
-    duration_ms: Option<u64>,
-) -> bool {
-    eval_lowered_expr_in_mem_ctx(
-        expr,
-        kind,
-        status,
-        rel_lower,
-        explicit,
-        closure,
-        size,
-        mtime_ms,
-        dims,
-        duration_ms,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_groups_in_mem_ctx(
+pub(super) fn eval_groups_in_mem_ctx(
     groups: &[Vec<(Term, Option<String>)>],
     kind: EntryKind,
     status: EntryStatus,

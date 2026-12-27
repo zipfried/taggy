@@ -5,8 +5,9 @@ use crate::scanner::ScannedItem;
 use crate::workspace::Workspace;
 
 use super::eval::{
-    eval_groups_in_mem, eval_lowered_expr_in_mem, has_valid_dims_entry, has_valid_duration_entry,
-    matches_dir_scope, pre_lower_expr, pre_lower_groups,
+    compute_duplicate_entry_ids, eval_groups_in_mem_ctx, eval_lowered_expr_in_mem_ctx,
+    has_valid_dims_entry, has_valid_duration_entry, matches_dir_scope, pre_lower_expr,
+    pre_lower_groups,
 };
 use super::{MediaDimsLookup, QuerySpec, SortOrder, Term};
 
@@ -105,16 +106,19 @@ impl Workspace {
         }
 
         let closure = self.tag_closure_ancestors();
+        let dup_ids = spec
+            .needs_duplicates()
+            .then(|| compute_duplicate_entry_ids(&self.state));
         let mut consider = |rel: &str, kind: EntryKind, sz: Option<u64>, mt: Option<i64>| -> bool {
-            let explicit = self
-                .state
-                .present_path_to_entry
-                .get(rel)
-                .map(|&eid| self.state.active_entry_tags(eid))
+            let managed_id = self.state.present_path_to_entry.get(rel).copied();
+            let explicit = managed_id
+                .map(|eid| self.state.active_entry_tags(eid))
                 .unwrap_or(&[]);
             if !cheap_groups.is_empty() || cheap_expr.is_some() {
                 let rel_lower = rel.to_lowercase();
-                if !eval_groups_in_mem(
+                let is_dup = managed_id
+                    .is_some_and(|eid| dup_ids.as_ref().is_some_and(|s| s.contains(&eid)));
+                if !eval_groups_in_mem_ctx(
                     &cheap_groups,
                     kind,
                     EntryStatus::Present,
@@ -125,8 +129,9 @@ impl Workspace {
                     None,
                     None,
                     None,
+                    is_dup,
                 ) || cheap_expr.as_ref().is_some_and(|ex| {
-                    !eval_lowered_expr_in_mem(
+                    !eval_lowered_expr_in_mem_ctx(
                         ex,
                         kind,
                         EntryStatus::Present,
@@ -137,6 +142,7 @@ impl Workspace {
                         None,
                         None,
                         None,
+                        is_dup,
                     )
                 }) {
                     return false;

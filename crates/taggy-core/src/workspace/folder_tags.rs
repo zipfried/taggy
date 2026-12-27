@@ -116,7 +116,43 @@ impl Workspace {
                 PlannedTag::New(idx) => resolved_new_ids[idx],
             };
             if let Some(eid) = self.state.find_present_entry_by_path(norm_rel) {
-                self.record_antichain_tag_add(&mut patch, eid, tag_id);
+                match *target {
+                    PlannedTag::Existing(_) => {
+                        self.record_antichain_tag_add(&mut patch, eid, tag_id);
+                    }
+                    PlannedTag::New(idx) => {
+                        // Walk up planned new parents to the nearest existing ancestor so
+                        // redundant ancestor links are dropped from SQLite `entry_tags`.
+                        let mut cur = plan.new_tags[idx].parent;
+                        let mut nearest_existing = None;
+                        while let Some(p) = cur {
+                            match p {
+                                PlannedTag::Existing(anc_id) => {
+                                    nearest_existing = Some(anc_id);
+                                    break;
+                                }
+                                PlannedTag::New(pidx) => {
+                                    cur = plan.new_tags[pidx].parent;
+                                }
+                            }
+                        }
+                        if let Some(anc_id) = nearest_existing
+                            && let Some(ancs) = self.state.ancestors.get(&anc_id)
+                        {
+                            let to_remove: Vec<TagId> = self
+                                .state
+                                .active_entry_tags(eid)
+                                .iter()
+                                .copied()
+                                .filter(|et| ancs.contains(et))
+                                .collect();
+                            for anc in to_remove {
+                                patch.record_entry_tag(&self.state, eid, anc, false);
+                            }
+                        }
+                        patch.record_entry_tag(&self.state, eid, tag_id, true);
+                    }
+                }
                 tagged_files += 1;
             } else if let Ok(entry) = self.probe_new_entry(norm_rel, EntryKind::File) {
                 let eid = entry.id;
@@ -171,7 +207,11 @@ impl Workspace {
             let Ok(norm_rel) = normalize_rel_str(&item.rel_path) else {
                 continue;
             };
-            if !seen_files.insert(norm_rel.clone()) {
+            #[cfg(any(windows, target_os = "macos"))]
+            let seen_key = norm_rel.to_lowercase();
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let seen_key = norm_rel.clone();
+            if !seen_files.insert(seen_key) {
                 continue;
             }
             let Some(segs) = folder_segments_for_item(&norm_rel, scope_prefix.as_deref()) else {

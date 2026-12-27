@@ -174,11 +174,21 @@ fn import_nodes(
 ) -> Result<()> {
     for node in nodes {
         if node.is_divider {
+            if !node.children.is_empty() {
+                return Err(TaggyError::InvalidTagExport(format!(
+                    "divider '{}' cannot have child tags",
+                    node.name
+                )));
+            }
+            if !node.aliases.is_empty() {
+                return Err(TaggyError::InvalidTagExport(format!(
+                    "divider '{}' cannot have aliases",
+                    node.name
+                )));
+            }
             let name = validate_divider_name(&node.name)?;
             let key = (raw_parent, name.to_lowercase());
-            let id = if let Some(&existing_id) = existing_dividers.get(&key) {
-                existing_id
-            } else {
+            if let std::collections::hash_map::Entry::Vacant(e) = existing_dividers.entry(key) {
                 let id = TagId::new_v7();
                 let order = next_order.entry(raw_parent).or_insert(0);
                 let sort_order = *order;
@@ -191,26 +201,13 @@ fn import_nodes(
                         parent_id: raw_parent,
                         is_divider: true,
                         name,
-                        color: node.color.clone(),
+                        color: None,
                         sort_order,
                     }),
                 );
-                existing_dividers.insert(key, id);
+                e.insert(id);
                 summary.created_dividers += 1;
-                id
-            };
-            import_nodes(
-                &node.children,
-                Some(id),
-                eff_parent,
-                ws,
-                existing_tags,
-                existing_dividers,
-                next_order,
-                aliases_by_tag,
-                patch,
-                summary,
-            )?;
+            }
             continue;
         }
 

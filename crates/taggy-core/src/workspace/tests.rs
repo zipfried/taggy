@@ -1410,6 +1410,30 @@ fn tag_tree_json_export_import_roundtrip_idempotent_and_undoable() {
     dst.redo().unwrap();
     assert!(dst.resolve_tag_path("drums/kick").unwrap().is_some());
     assert_eq!(dst.find_tags_by_leaf_or_alias("bassdrum").len(), 1);
+
+    // Bug #5: divider children and aliases are rejected; divider color is normalized to None.
+    assert!(matches!(
+        dst.import_tag_tree_json(
+            r#"{"version": 1, "tags": [{"name": "Bad", "is_divider": true, "children": [{"name": "child"}]}]}"#
+        ),
+        Err(TaggyError::InvalidTagExport(_))
+    ));
+    assert!(matches!(
+        dst.import_tag_tree_json(
+            r#"{"version": 1, "tags": [{"name": "Bad", "is_divider": true, "aliases": ["x"]}]}"#
+        ),
+        Err(TaggyError::InvalidTagExport(_))
+    ));
+    dst.import_tag_tree_json(
+        r##"{"version": 1, "tags": [{"name": "ColoredDiv", "is_divider": true, "color": "#ff0000"}]}"##,
+    )
+    .unwrap();
+    let div_rec = dst
+        .list_tags()
+        .into_iter()
+        .find(|t| t.is_divider && t.name == "ColoredDiv")
+        .unwrap();
+    assert_eq!(div_rec.color, None);
 }
 
 #[test]
@@ -1462,6 +1486,18 @@ fn folder_to_tags_preview_apply_scope_antichain_idempotent_and_undo() {
     assert_eq!(ws.entry_explicit_tags(kick_eid), vec![kicks]);
     assert!(ws.entry_effective_tags(kick_eid).contains(&drums));
     assert!(ws.entry_effective_tags(kick_eid).contains(&kicks));
+    // Bug #4: verify raw SQLite `entry_tags` dropped the redundant `Drums` ancestor link.
+    assert!(!ws.state().entry_tags.contains(&(kick_eid, drums)));
+    assert!(ws.state().entry_tags.contains(&(kick_eid, kicks)));
+    let raw_count: i64 = ws
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM entry_tags WHERE entry_id = ?1",
+            rusqlite::params![kick_eid.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_count, 1);
 
     let sub_eid = ws
         .state()
