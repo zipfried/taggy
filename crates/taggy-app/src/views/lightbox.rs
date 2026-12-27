@@ -2,15 +2,15 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
-    prelude::FluentBuilder, px, rgb,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    ParentElement, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage, div,
+    img, prelude::FluentBuilder, px, rgb,
 };
 use taggy_core::EntryKind;
 
 use crate::model::{FlashSeverity, ModalKind};
 use crate::preview::{PreviewData, PreviewKind, format_duration, format_duration_ms};
-use crate::state::{LightboxZoom, TaggyApp};
+use crate::state::{LightboxZoom, TaggyApp, lightbox_wheel_zoom_factor};
 use crate::theme::{ThemePalette, palette, rgba_f, tag_color_for};
 use crate::views::components::{tag_pill, text_tooltip};
 
@@ -33,9 +33,14 @@ pub fn render_lightbox(
 
     let total = app.items.len();
     let cur_idx = app.focused_index.unwrap_or(0);
-    let can_prev = cur_idx > 0;
-    let can_next = cur_idx + 1 < total;
+    let can_prev = app.find_lightbox_neighbor(cur_idx, -1).is_some();
+    let can_next = app.find_lightbox_neighbor(cur_idx, 1).is_some();
     let zoom = app.lightbox.zoom;
+    let is_panning = app.lightbox.pan_drag.is_some();
+    let custom_zoom_label = zoom
+        .scale()
+        .filter(|_| !zoom.is_pct(1.0) && !zoom.is_pct(1.5))
+        .map(|s| format!("{}%", (s * 100.0).round() as u32));
     let lb_img = app.lightbox.image_path.clone();
     let lb_dims = app.lightbox.dimensions;
     let lb_loading = app.lightbox.loading;
@@ -103,19 +108,22 @@ pub fn render_lightbox(
         } else if let Some(path) = lb_img {
             match zoom {
                 LightboxZoom::Fit => div()
+                    .id("lb-image-fit-stage")
                     .size_full()
                     .flex()
                     .items_center()
                     .justify_center()
                     .p_6()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
+                        if dy.abs() > 0.01 {
+                            cx.stop_propagation();
+                            this.zoom_lightbox_by(lightbox_wheel_zoom_factor(dy), cx);
+                        }
+                    }))
                     .child(img(path).size_full().object_fit(ObjectFit::Contain))
                     .into_any_element(),
-                LightboxZoom::Pct100 | LightboxZoom::Pct150 => {
-                    let scale = if zoom == LightboxZoom::Pct150 {
-                        1.5
-                    } else {
-                        1.0
-                    };
+                LightboxZoom::Scale(scale) => {
                     let (nat_w, nat_h) = lb_dims.unwrap_or((1200, 800));
                     let w = (nat_w as f32) * scale;
                     let h = (nat_h as f32) * scale;
@@ -126,12 +134,30 @@ pub fn render_lightbox(
                         .track_scroll(&app.lightbox.scroll)
                         .child(
                             div()
+                                .id("lb-zoom-stage")
                                 .min_w_full()
                                 .min_h_full()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .p_6()
+                                .when(!is_panning, |el| el.cursor_grab())
+                                .when(is_panning, |el| el.cursor_grabbing())
+                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                    let dy: f32 = ev.delta.pixel_delta(px(20.0)).y.into();
+                                    if dy.abs() > 0.01 {
+                                        cx.stop_propagation();
+                                        this.zoom_lightbox_by(lightbox_wheel_zoom_factor(dy), cx);
+                                    }
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.start_lightbox_pan(ev.position);
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(img(path).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain)),
                         )
                         .into_any_element()
@@ -405,7 +431,12 @@ pub fn render_lightbox(
                             .items_center()
                             .gap_2()
                             .when(is_image, |el| {
-                                el.child(
+                                el.when_some(custom_zoom_label, |el, lbl| {
+                                    el.child(
+                                        div().text_size(px(11.0)).text_color(fg_muted).child(lbl),
+                                    )
+                                })
+                                .child(
                                     div()
                                         .flex()
                                         .items_center()
@@ -418,13 +449,18 @@ pub fn render_lightbox(
                                         .children(
                                             [
                                                 (LightboxZoom::Fit, "Fit"),
-                                                (LightboxZoom::Pct100, "100%"),
-                                                (LightboxZoom::Pct150, "150%"),
+                                                (LightboxZoom::Scale(1.0), "100%"),
+                                                (LightboxZoom::Scale(1.5), "150%"),
                                             ]
                                             .into_iter()
                                             .map(
                                                 |(z, label)| {
-                                                    let active = zoom == z;
+                                                    let active = match z {
+                                                        LightboxZoom::Fit => {
+                                                            zoom == LightboxZoom::Fit
+                                                        }
+                                                        LightboxZoom::Scale(t) => zoom.is_pct(t),
+                                                    };
                                                     div()
                                                         .id(SharedString::from(format!(
                                                             "lb-zoom-{label}"

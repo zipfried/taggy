@@ -3768,3 +3768,94 @@ fn a2_import_external_paths_and_tag_undoable(cx: &mut TestAppContext) {
         assert!(!ws.state().present_path_to_entry.contains_key("sample.wav"));
     });
 }
+
+#[test]
+fn a3_lightbox_zoom_step_snap_and_clamp() {
+    use crate::state::{
+        LIGHTBOX_ZOOM_MAX, LIGHTBOX_ZOOM_MIN, LightboxZoom, lightbox_wheel_zoom_factor,
+        next_lightbox_scale,
+    };
+
+    // From Fit, base is 1.0
+    assert!((next_lightbox_scale(LightboxZoom::Fit, 1.25) - 1.25).abs() < 0.001);
+    assert!((next_lightbox_scale(LightboxZoom::Fit, 0.8) - 0.8).abs() < 0.001);
+
+    // Clamp min / max
+    assert_eq!(
+        next_lightbox_scale(LightboxZoom::Scale(0.3), 0.1),
+        LIGHTBOX_ZOOM_MIN
+    );
+    assert_eq!(
+        next_lightbox_scale(LightboxZoom::Scale(6.0), 5.0),
+        LIGHTBOX_ZOOM_MAX
+    );
+
+    // Soft snap onto 1.0 and 1.5 presets
+    assert_eq!(next_lightbox_scale(LightboxZoom::Scale(1.005), 1.0), 1.0);
+    assert_eq!(next_lightbox_scale(LightboxZoom::Scale(1.505), 1.0), 1.5);
+
+    // Wheel zoom direction: positive dy zooms in, negative zooms out
+    assert!(lightbox_wheel_zoom_factor(30.0) > 1.0);
+    assert!(lightbox_wheel_zoom_factor(-30.0) < 1.0);
+    assert!((lightbox_wheel_zoom_factor(0.0) - 1.0).abs() < 0.0001);
+}
+
+#[gpui_kit::test]
+fn a3_step_lightbox_skips_dirs_missing_and_other(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("00_folder")).unwrap();
+    std::fs::write(dir.path().join("01_pic.png"), b"png").unwrap();
+    std::fs::write(dir.path().join("02_archive.zip"), b"zip").unwrap();
+    std::fs::write(dir.path().join("03_song.wav"), b"wav").unwrap();
+    std::fs::write(dir.path().join("04_note.txt"), b"txt").unwrap();
+    std::fs::write(dir.path().join("05_gone.png"), b"gone").unwrap();
+    std::fs::write(dir.path().join("06_clip.mp4"), b"mp4").unwrap();
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let tag_id = ws.create_tag(None, "seen", None).unwrap();
+    ws.tag_paths(&[("05_gone.png", taggy_core::EntryKind::File)], tag_id)
+        .unwrap();
+    std::fs::remove_file(dir.path().join("05_gone.png")).unwrap();
+    ws.verify_managed().unwrap();
+    drop(ws);
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        // Focus 01_pic.png and open lightbox
+        let pic_idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "01_pic.png")
+            .unwrap();
+        let note_idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "04_note.txt")
+            .unwrap();
+        let clip_idx = app
+            .items
+            .iter()
+            .position(|i| i.rel_path == "06_clip.mp4")
+            .unwrap();
+
+        app.select_row(pic_idx, false, false, cx);
+        app.open_lightbox(cx);
+
+        // No steppable item before 01_pic.png (00_folder is a Dir)
+        assert_eq!(app.find_lightbox_neighbor(pic_idx, -1), None);
+        // Step forward skips 02_archive.zip (Other) and 03_song.wav (Audio) -> 04_note.txt
+        app.step_lightbox(1, cx);
+        assert_eq!(app.focused_index, Some(note_idx));
+        // Step forward skips 05_gone.png (Missing) -> 06_clip.mp4
+        app.step_lightbox(1, cx);
+        assert_eq!(app.focused_index, Some(clip_idx));
+        // At edge: stays on 06_clip.mp4
+        assert_eq!(app.find_lightbox_neighbor(clip_idx, 1), None);
+        app.step_lightbox(1, cx);
+        assert_eq!(app.focused_index, Some(clip_idx));
+        // Step backward returns to 04_note.txt, then 01_pic.png
+        app.step_lightbox(-1, cx);
+        assert_eq!(app.focused_index, Some(note_idx));
+        app.step_lightbox(-1, cx);
+        assert_eq!(app.focused_index, Some(pic_idx));
+    });
+}

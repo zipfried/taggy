@@ -126,11 +126,19 @@ impl Render for TaggyApp {
                         cx.stop_propagation();
                     }
                     "1" => {
-                        this.set_lightbox_zoom(state::LightboxZoom::Pct100, cx);
+                        this.set_lightbox_zoom(state::LightboxZoom::Scale(1.0), cx);
                         cx.stop_propagation();
                     }
                     "2" => {
-                        this.set_lightbox_zoom(state::LightboxZoom::Pct150, cx);
+                        this.set_lightbox_zoom(state::LightboxZoom::Scale(1.5), cx);
+                        cx.stop_propagation();
+                    }
+                    "+" | "=" => {
+                        this.zoom_lightbox_by(1.25, cx);
+                        cx.stop_propagation();
+                    }
+                    "-" => {
+                        this.zoom_lightbox_by(1.0 / 1.25, cx);
                         cx.stop_propagation();
                     }
                     _ => {}
@@ -291,6 +299,12 @@ impl Render for TaggyApp {
                     } else {
                         this.finish_zoom_drag(cx);
                     }
+                } else if this.lightbox.pan_drag.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.update_lightbox_pan(ev.position, cx);
+                    } else {
+                        this.finish_lightbox_pan();
+                    }
                 } else if this.marquee.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         this.update_marquee(ev.position, cx);
@@ -304,6 +318,7 @@ impl Render for TaggyApp {
                 cx.listener(|this, _, _, cx| {
                     this.finish_resize(cx);
                     this.finish_zoom_drag(cx);
+                    this.finish_lightbox_pan();
                     this.finish_marquee(cx);
                 }),
             )
@@ -312,6 +327,7 @@ impl Render for TaggyApp {
                 cx.listener(|this, _, _, cx| {
                     this.finish_resize(cx);
                     this.finish_zoom_drag(cx);
+                    this.finish_lightbox_pan();
                     this.finish_marquee(cx);
                 }),
             )

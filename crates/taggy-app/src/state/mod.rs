@@ -33,6 +33,9 @@ pub(crate) use fs_ops::{copy_external_entries, is_same_or_descendant_dir, unique
 #[cfg(test)]
 pub use preview::CachedThumb;
 pub use preview::PreviewState;
+pub(crate) use preview::lightbox_wheel_zoom_factor;
+#[cfg(test)]
+pub(crate) use preview::next_lightbox_scale;
 #[cfg(test)]
 pub use selection::{MarqueeRect, marquee_intersecting_grid, marquee_intersecting_list};
 
@@ -60,11 +63,32 @@ pub struct ResizeDrag {
     pub start_w: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub const LIGHTBOX_ZOOM_MIN: f32 = 0.25;
+pub const LIGHTBOX_ZOOM_MAX: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LightboxZoom {
     Fit,
-    Pct100,
-    Pct150,
+    Scale(f32),
+}
+
+impl LightboxZoom {
+    pub fn scale(self) -> Option<f32> {
+        match self {
+            Self::Fit => None,
+            Self::Scale(s) => Some(s),
+        }
+    }
+
+    pub fn is_pct(self, target: f32) -> bool {
+        matches!(self, Self::Scale(s) if (s - target).abs() < 0.01)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LightboxPanDrag {
+    pub start_mouse: gpui_kit::Point<gpui_kit::Pixels>,
+    pub start_offset: gpui_kit::Point<gpui_kit::Pixels>,
 }
 
 pub struct LightboxState {
@@ -75,6 +99,7 @@ pub struct LightboxState {
     pub zoom: LightboxZoom,
     pub loading: bool,
     pub scroll: ScrollHandle,
+    pub pan_drag: Option<LightboxPanDrag>,
     epoch: usize,
 }
 
@@ -88,6 +113,7 @@ impl Default for LightboxState {
             zoom: LightboxZoom::Fit,
             loading: false,
             scroll: ScrollHandle::new(),
+            pan_drag: None,
             epoch: 0,
         }
     }

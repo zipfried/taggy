@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Pixels, Point, point, px};
 use taggy_core::{BrowseItem, EntryKind, EntryStatus, compute_quick_hash, path::join_rel_path};
 
 use super::cache::{LruCache, LruSet};
 use super::{
-    LightboxZoom, MAX_FAILED_THUMBS, MAX_QUEUED_THUMBS, MAX_THUMB_CACHE, PREVIEW_DEBOUNCE,
-    ResizeSide, TaggyApp,
+    LIGHTBOX_ZOOM_MAX, LIGHTBOX_ZOOM_MIN, LightboxPanDrag, LightboxZoom, MAX_FAILED_THUMBS,
+    MAX_QUEUED_THUMBS, MAX_THUMB_CACHE, PREVIEW_DEBOUNCE, ResizeSide, TaggyApp,
 };
 use crate::preview::{
     PreviewData, PreviewKind, ThumbEvictionCounter, ensure_thumbnail, ensure_video_thumbnail,
@@ -137,6 +137,36 @@ impl PreviewState {
     }
 }
 
+/// Returns true if an entry is previewable in the lightbox (`Image`, `Video`, or `Text`).
+pub(crate) fn is_lightbox_steppable(item: &BrowseItem) -> bool {
+    if item.status == EntryStatus::Missing || item.kind == EntryKind::Dir {
+        return false;
+    }
+    matches!(
+        PreviewKind::classify(&item.rel_path, false),
+        PreviewKind::Image | PreviewKind::Video | PreviewKind::Text
+    )
+}
+
+/// Computes the next clamped lightbox zoom scale after multiplying by `factor`,
+/// snapping softly onto `1.0` and `1.5` presets when very close.
+pub(crate) fn next_lightbox_scale(current: LightboxZoom, factor: f32) -> f32 {
+    let base = current.scale().unwrap_or(1.0);
+    let raw = (base * factor).clamp(LIGHTBOX_ZOOM_MIN, LIGHTBOX_ZOOM_MAX);
+    if (raw - 1.0).abs() < 0.015 {
+        1.0
+    } else if (raw - 1.5).abs() < 0.015 {
+        1.5
+    } else {
+        raw
+    }
+}
+
+/// Converts a vertical scroll-wheel delta (positive = wheel up) into a zoom multiplier.
+pub(crate) fn lightbox_wheel_zoom_factor(dy: f32) -> f32 {
+    1.18_f32.powf((dy / 30.0).clamp(-3.0, 3.0))
+}
+
 impl TaggyApp {
     pub fn open_lightbox(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.focused_item().cloned() else {
@@ -147,6 +177,8 @@ impl TaggyApp {
         }
         self.lightbox.open = true;
         self.lightbox.zoom = LightboxZoom::Fit;
+        self.lightbox.pan_drag = None;
+        self.lightbox.scroll.set_offset(point(px(0.0), px(0.0)));
         self.lightbox.rel_path = Some(item.rel_path.clone());
         self.lightbox.image_path = None;
         self.lightbox.dimensions = None;
@@ -160,6 +192,7 @@ impl TaggyApp {
     pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
         if self.lightbox.open {
             self.lightbox.open = false;
+            self.lightbox.pan_drag = None;
             self.lightbox.epoch += 1;
             self.lightbox.loading = false;
             cx.notify();
@@ -167,30 +200,83 @@ impl TaggyApp {
     }
 
     pub fn set_lightbox_zoom(&mut self, zoom: LightboxZoom, cx: &mut Context<Self>) {
-        self.lightbox.zoom = zoom;
+        self.lightbox.pan_drag = None;
+        self.lightbox.zoom = match zoom {
+            LightboxZoom::Fit => {
+                self.lightbox.scroll.set_offset(point(px(0.0), px(0.0)));
+                LightboxZoom::Fit
+            }
+            LightboxZoom::Scale(s) => {
+                LightboxZoom::Scale(s.clamp(LIGHTBOX_ZOOM_MIN, LIGHTBOX_ZOOM_MAX))
+            }
+        };
         cx.notify();
+    }
+
+    pub fn zoom_lightbox_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if !self.lightbox.open || !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let next = next_lightbox_scale(self.lightbox.zoom, factor);
+        self.lightbox.zoom = LightboxZoom::Scale(next);
+        cx.notify();
+    }
+
+    pub fn start_lightbox_pan(&mut self, pos: Point<Pixels>) {
+        if !self.lightbox.open || !matches!(self.lightbox.zoom, LightboxZoom::Scale(_)) {
+            return;
+        }
+        self.lightbox.pan_drag = Some(LightboxPanDrag {
+            start_mouse: pos,
+            start_offset: self.lightbox.scroll.offset(),
+        });
+    }
+
+    pub fn update_lightbox_pan(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.lightbox.pan_drag else {
+            return;
+        };
+        if !self.lightbox.open || !matches!(self.lightbox.zoom, LightboxZoom::Scale(_)) {
+            self.lightbox.pan_drag = None;
+            return;
+        }
+        let dx = pos.x - drag.start_mouse.x;
+        let dy = pos.y - drag.start_mouse.y;
+        self.lightbox
+            .scroll
+            .set_offset(point(drag.start_offset.x + dx, drag.start_offset.y + dy));
+        cx.notify();
+    }
+
+    pub fn finish_lightbox_pan(&mut self) {
+        self.lightbox.pan_drag = None;
+    }
+
+    pub(crate) fn find_lightbox_neighbor(&self, from_idx: usize, delta: isize) -> Option<usize> {
+        if self.items.is_empty() || delta == 0 {
+            return None;
+        }
+        let step = delta.signum();
+        let mut idx = from_idx as isize;
+        let max = self.items.len().saturating_sub(1) as isize;
+        loop {
+            idx += step;
+            if idx < 0 || idx > max {
+                return None;
+            }
+            let cand = idx as usize;
+            if is_lightbox_steppable(&self.items[cand]) {
+                return Some(cand);
+            }
+        }
     }
 
     pub fn step_lightbox(&mut self, delta: isize, cx: &mut Context<Self>) {
         if !self.lightbox.open || self.items.is_empty() || delta == 0 {
             return;
         }
-        let step = delta.signum();
-        let mut idx = self.focused_index.unwrap_or(0) as isize;
-        let max = self.items.len().saturating_sub(1) as isize;
-        let mut target = None;
-        loop {
-            idx += step;
-            if idx < 0 || idx > max {
-                break;
-            }
-            let cand = idx as usize;
-            if self.items[cand].status != EntryStatus::Missing {
-                target = Some(cand);
-                break;
-            }
-        }
-        let Some(next) = target else {
+        let cur = self.focused_index.unwrap_or(0);
+        let Some(next) = self.find_lightbox_neighbor(cur, delta) else {
             return;
         };
         self.select_row(next, false, false, cx);
@@ -199,6 +285,8 @@ impl TaggyApp {
             self.lightbox.image_path = None;
             self.lightbox.dimensions = None;
             self.lightbox.zoom = LightboxZoom::Fit;
+            self.lightbox.pan_drag = None;
+            self.lightbox.scroll.set_offset(point(px(0.0), px(0.0)));
             self.load_lightbox_asset(&item, cx);
             self.refresh_preview(cx);
         }
