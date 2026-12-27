@@ -1411,3 +1411,106 @@ fn tag_tree_json_export_import_roundtrip_idempotent_and_undoable() {
     assert!(dst.resolve_tag_path("drums/kick").unwrap().is_some());
     assert_eq!(dst.find_tags_by_leaf_or_alias("bassdrum").len(), 1);
 }
+
+#[test]
+fn folder_to_tags_preview_apply_scope_antichain_idempotent_and_undo() {
+    use crate::scanner::scan_workspace_parallel;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Samples/Drums/Kicks")).unwrap();
+    std::fs::create_dir_all(root.join("Samples/Bass")).unwrap();
+    std::fs::create_dir_all(root.join("Samples/-invalid")).unwrap();
+    std::fs::create_dir_all(root.join("Other/Keep")).unwrap();
+    std::fs::write(root.join("Samples/top.wav"), b"0").unwrap();
+    std::fs::write(root.join("Samples/Drums/Kicks/kick01.wav"), b"1").unwrap();
+    std::fs::write(root.join("Samples/Drums/top_drum.wav"), b"2").unwrap();
+    std::fs::write(root.join("Samples/Bass/sub.wav"), b"3").unwrap();
+    std::fs::write(root.join("Samples/-invalid/skip.wav"), b"4").unwrap();
+    std::fs::write(root.join("Other/Keep/out.wav"), b"5").unwrap();
+
+    let mut ws = Workspace::init_and_open(root).unwrap();
+    // Pre-existing `Drums` tag, and `kick01.wav` currently tagged only with `Drums`
+    let drums = ws.create_tag(None, "Drums", None).unwrap();
+    let kick_eid = ws
+        .tag_path("Samples/Drums/Kicks/kick01.wav", EntryKind::File, drums)
+        .unwrap();
+
+    let disk = scan_workspace_parallel(root, ws.config(), &AtomicBool::new(false));
+
+    // Preview scoped to `Samples`
+    let preview = ws.preview_folder_to_tags(Some("Samples"), &disk).unwrap();
+    assert_eq!(preview.scope_dir.as_deref(), Some("Samples"));
+    assert_eq!(preview.new_tag_paths, vec!["Bass", "Drums/Kicks"]);
+    assert_eq!(preview.reused_tag_count, 1);
+    assert_eq!(preview.files_to_tag, 3); // kick01, top_drum, sub (skips top.wav, -invalid, Other/)
+
+    // Apply in ONE undoable step
+    let summary = ws.apply_folder_to_tags(Some("Samples"), &disk).unwrap();
+    assert_eq!(
+        summary,
+        FolderToTagSummary {
+            created_tags: 2,
+            tagged_files: 3,
+        }
+    );
+
+    let kicks = ws.resolve_tag_path("Drums/Kicks").unwrap().unwrap();
+    let bass = ws.resolve_tag_path("Bass").unwrap().unwrap();
+    // Antichain: kick01 promoted from `Drums` to `Drums/Kicks` (still implies `Drums`)
+    assert_eq!(ws.entry_explicit_tags(kick_eid), vec![kicks]);
+    assert!(ws.entry_effective_tags(kick_eid).contains(&drums));
+    assert!(ws.entry_effective_tags(kick_eid).contains(&kicks));
+
+    let sub_eid = ws
+        .state()
+        .find_present_entry_by_path("Samples/Bass/sub.wav")
+        .unwrap();
+    assert_eq!(ws.entry_explicit_tags(sub_eid), vec![bass]);
+    assert!(
+        ws.state()
+            .find_present_entry_by_path("Other/Keep/out.wav")
+            .is_none()
+    );
+    assert!(
+        ws.state()
+            .find_present_entry_by_path("Samples/top.wav")
+            .is_none()
+    );
+    assert!(
+        ws.state()
+            .find_present_entry_by_path("Samples/-invalid/skip.wav")
+            .is_none()
+    );
+
+    // Idempotent re-run is a no-op
+    let preview2 = ws.preview_folder_to_tags(Some("Samples"), &disk).unwrap();
+    assert!(preview2.new_tag_paths.is_empty());
+    assert_eq!(preview2.files_to_tag, 0);
+    let summary2 = ws.apply_folder_to_tags(Some("Samples"), &disk).unwrap();
+    assert_eq!(
+        summary2,
+        FolderToTagSummary {
+            created_tags: 0,
+            tagged_files: 0,
+        }
+    );
+
+    // Single Undo reverts all created tags and restores kick01's explicit tag to [Drums]
+    ws.undo().unwrap();
+    assert!(ws.resolve_tag_path("Drums/Kicks").unwrap().is_none());
+    assert!(ws.resolve_tag_path("Bass").unwrap().is_none());
+    assert_eq!(ws.entry_explicit_tags(kick_eid), vec![drums]);
+    assert!(
+        ws.state()
+            .find_present_entry_by_path("Samples/Bass/sub.wav")
+            .is_none()
+    );
+
+    // Redo restores everything cleanly
+    ws.redo().unwrap();
+    assert!(ws.resolve_tag_path("Drums/Kicks").unwrap().is_some());
+    assert!(ws.resolve_tag_path("Bass").unwrap().is_some());
+    assert_eq!(ws.entry_explicit_tags(kick_eid), vec![kicks]);
+}

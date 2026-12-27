@@ -43,7 +43,8 @@ pub use scanner::{
 pub use undo::MAX_UNDO_STEPS;
 pub use watcher::{WatchEvent, WorkspaceWatcher};
 pub use workspace::{
-    BrowseItem, EntryRecord, ExportTagNode, MediaDimsCache, MediaDimsRow, RawDirEntry,
-    SavedViewRecord, TAG_TREE_EXPORT_VERSION, TagCounts, TagImportSummary, TagRecord,
-    TagTreeExport, Workspace, list_child_dirs_with_children, read_dir_raw,
+    BrowseItem, EntryRecord, ExportTagNode, FolderToTagPreview, FolderToTagSummary, MediaDimsCache,
+    MediaDimsRow, RawDirEntry, SavedViewRecord, TAG_TREE_EXPORT_VERSION, TagCounts,
+    TagImportSummary, TagRecord, TagTreeExport, Workspace, list_child_dirs_with_children,
+    read_dir_raw,
 };

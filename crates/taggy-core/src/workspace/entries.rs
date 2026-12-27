@@ -80,7 +80,7 @@ impl Workspace {
     /// Stat-only probe for newly tagged entries: reads `size` and `mtime_ms` via a single
     /// `symlink_metadata` call and rejects symlinks, deferring file hashing and OS file-ID
     /// probing to background fingerprinting so UI-thread tagging never blocks on disk I/O.
-    fn probe_new_entry(&self, norm: &str, kind: EntryKind) -> Result<EntryState> {
+    pub(crate) fn probe_new_entry(&self, norm: &str, kind: EntryKind) -> Result<EntryState> {
         let abs = join_rel_path(&self.root, norm);
         let mut size = None;
         let mut mtime_ms = None;
