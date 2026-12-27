@@ -105,12 +105,18 @@ impl Workspace {
                 continue;
             }
             let Ok(ft) = entry.file_type() else { continue };
-            if !ft.is_dir() || is_nested_workspace_dir(&self.root, &path) {
+            if !ft.is_dir() {
                 continue;
             }
-            if let Ok(rel) = normalize_rel_path(&self.root, &path) {
-                out.push(rel);
+            let Ok(rel) = normalize_rel_path(&self.root, &path) else {
+                continue;
+            };
+            if self.config.should_ignore_rel_path(&rel)
+                || is_nested_workspace_dir(&self.root, &path)
+            {
+                continue;
             }
+            out.push(rel);
         }
         out.sort_by_key(|a| a.to_lowercase());
         Ok(out)
@@ -268,19 +274,22 @@ pub fn read_dir_raw(
                 continue;
             }
             let kind = if ft.is_dir() {
-                if is_nested_workspace_dir(root, &path) {
-                    continue;
-                }
                 EntryKind::Dir
             } else if ft.is_file() {
                 EntryKind::File
             } else {
                 continue;
             };
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            let Ok(rel_path) = normalize_rel_path(root, &path) else {
                 continue;
             };
-            let Ok(rel_path) = normalize_rel_path(root, &path) else {
+            if config.should_ignore_rel_path(&rel_path) {
+                continue;
+            }
+            if kind == EntryKind::Dir && is_nested_workspace_dir(root, &path) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
             let size = if kind == EntryKind::File {
@@ -317,6 +326,10 @@ fn dir_has_child_dirs_on_disk(root: &Path, config: &WorkspaceConfig, rel_path: &
         if name == TAGGY_DIR || config.should_ignore_name(&name) {
             continue;
         }
+        let child_rel = format!("{norm}/{name}");
+        if config.should_ignore_rel_path(&child_rel) {
+            continue;
+        }
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() && !is_nested_workspace_dir(root, &entry.path()) {
             return true;
@@ -351,12 +364,16 @@ pub fn list_child_dirs_with_children(
             continue;
         }
         let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_dir() || is_nested_workspace_dir(root, &path) {
+        if !ft.is_dir() {
             continue;
         }
-        if let Ok(rel) = normalize_rel_path(root, &path) {
-            kids.push(rel);
+        let Ok(rel) = normalize_rel_path(root, &path) else {
+            continue;
+        };
+        if config.should_ignore_rel_path(&rel) || is_nested_workspace_dir(root, &path) {
+            continue;
         }
+        kids.push(rel);
     }
     kids.sort_by_key(|a| a.to_lowercase());
     Ok(kids

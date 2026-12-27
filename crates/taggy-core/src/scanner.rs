@@ -97,6 +97,18 @@ fn scan_dir_rec(
         if name == TAGGY_DIR || config.should_ignore_name(name) {
             continue;
         }
+        let raw_rel = if rel_prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let Ok(rel_path) = normalize_rel_str(&raw_rel) else {
+            report.stats.skipped_errors += 1;
+            continue;
+        };
+        if config.should_ignore_rel_path(&rel_path) {
+            continue;
+        }
         let Ok(ft) = entry.file_type() else {
             report.stats.skipped_errors += 1;
             continue;
@@ -110,16 +122,6 @@ fn scan_dir_rec(
         } else if ft.is_file() {
             EntryKind::File
         } else {
-            continue;
-        };
-
-        let raw_rel = if rel_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-        let Ok(rel_path) = normalize_rel_str(&raw_rel) else {
-            report.stats.skipped_errors += 1;
             continue;
         };
 
@@ -198,5 +200,42 @@ mod tests {
         // Cancellation returns empty quickly
         let cancelled = AtomicBool::new(true);
         assert!(scan_workspace_parallel(root, &cfg, &cancelled).is_empty());
+    }
+
+    #[test]
+    fn parallel_scanner_applies_nested_path_globs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = init_workspace(root).unwrap();
+        cfg.ignore_patterns
+            .extend(["build/*.out".into(), "**/cache".into(), "logs/**".into()]);
+
+        std::fs::create_dir_all(root.join("build/sub")).unwrap();
+        std::fs::write(root.join("build/app.out"), b"ignored").unwrap();
+        std::fs::write(root.join("build/keep.wav"), b"keep").unwrap();
+        std::fs::write(root.join("build/sub/app.out"), b"keep").unwrap();
+
+        std::fs::create_dir_all(root.join("proj/cache")).unwrap();
+        std::fs::write(root.join("proj/cache/blob.bin"), b"ignored").unwrap();
+        std::fs::write(root.join("proj/source.wav"), b"keep").unwrap();
+
+        std::fs::create_dir_all(root.join("logs/2026")).unwrap();
+        std::fs::write(root.join("logs/2026/run.log"), b"ignored").unwrap();
+
+        let items = scan_workspace_parallel(root, &cfg, &AtomicBool::new(false));
+        let mut paths: Vec<&str> = items.iter().map(|i| i.rel_path.as_str()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                "build",
+                "build/keep.wav",
+                "build/sub",
+                "build/sub/app.out",
+                "logs",
+                "proj",
+                "proj/source.wav",
+            ]
+        );
     }
 }

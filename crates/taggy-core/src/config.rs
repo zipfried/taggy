@@ -89,9 +89,47 @@ impl WorkspaceConfig {
     }
 
     pub fn should_ignore_name(&self, name: &str) -> bool {
-        self.ignore_patterns
-            .iter()
-            .any(|pattern| matches_simple_glob(pattern, name))
+        if name.is_empty() {
+            return false;
+        }
+        let target = normalize_case(name);
+        self.ignore_patterns.iter().any(|pattern| {
+            let norm_pat = normalize_glob_str(pattern);
+            !norm_pat.is_empty()
+                && !norm_pat.contains('/')
+                && matches_segment_glob_exact(&norm_pat, &target)
+        })
+    }
+
+    /// Match a workspace-relative path against `ignore_patterns`.
+    /// - Single-segment patterns (no `/` after normalizing) match any segment of `rel_path`.
+    /// - Multi-segment patterns match from the workspace root with `*` (single segment),
+    ///   `?` (single non-`/` char), and `**` (zero or more segments; trailing `/**` matches
+    ///   entries inside the directory). Also matches ancestor prefixes so ignored directories
+    ///   consistently suppress events for their descendants.
+    pub fn should_ignore_rel_path(&self, rel_path: &str) -> bool {
+        let norm_rel = normalize_glob_str(rel_path);
+        let path_segs: Vec<&str> = split_path_segments(&norm_rel);
+        if path_segs.is_empty() {
+            return false;
+        }
+        self.ignore_patterns.iter().any(|pattern| {
+            let norm_pat = normalize_glob_str(pattern);
+            if norm_pat.is_empty() {
+                return false;
+            }
+            if !norm_pat.contains('/') {
+                path_segs
+                    .iter()
+                    .any(|seg| matches_segment_glob_exact(&norm_pat, seg))
+            } else {
+                let pat_segs = split_pattern_segments(&norm_pat);
+                if pat_segs.is_empty() {
+                    return false;
+                }
+                (1..=path_segs.len()).any(|end| matches_path_segments(&pat_segs, &path_segs[..end]))
+            }
+        })
     }
 }
 
@@ -118,44 +156,136 @@ pub fn default_ignore_patterns() -> Vec<String> {
     ]
 }
 
-fn matches_simple_glob(pattern: &str, name: &str) -> bool {
+fn normalize_case(s: &str) -> String {
     #[cfg(any(windows, target_os = "macos"))]
     {
-        let pat_lower = pattern.to_lowercase();
-        let name_lower = name.to_lowercase();
-        matches_simple_glob_exact(&pat_lower, &name_lower)
+        s.to_lowercase()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        matches_simple_glob_exact(pattern, name)
+        s.to_string()
     }
 }
 
-fn matches_simple_glob_exact(pattern: &str, name: &str) -> bool {
-    if !pattern.contains('*') {
-        return pattern == name;
+fn normalize_glob_str(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
     }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let mut rest = name;
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
+    normalize_case(s.trim_end_matches('/'))
+}
+
+fn split_path_segments(norm: &str) -> Vec<&str> {
+    norm.split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect()
+}
+
+fn split_pattern_segments(norm: &str) -> Vec<&str> {
+    let mut segs = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
             continue;
         }
-        if i == 0 {
-            if let Some(after) = rest.strip_prefix(part) {
-                rest = after;
-            } else {
-                return false;
-            }
-        } else if i == parts.len() - 1 {
-            return rest.ends_with(part);
-        } else if let Some(pos) = rest.find(part) {
-            rest = &rest[pos + part.len()..];
+        if seg == "**" && segs.last() == Some(&"**") {
+            continue;
+        }
+        segs.push(seg);
+    }
+    segs
+}
+
+fn matches_path_segments(pattern: &[&str], path: &[&str]) -> bool {
+    if pattern.is_empty() || path.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = pattern.strip_suffix(&["**"]) {
+        if prefix.is_empty() {
+            return true;
+        }
+        // Trailing `/**` matches everything *inside* the directory, not the directory itself.
+        return (1..path.len()).any(|end| matches_path_segments_core(prefix, &path[..end]));
+    }
+    matches_path_segments_core(pattern, path)
+}
+
+fn matches_path_segments_core(pattern: &[&str], path: &[&str]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < path.len() {
+        if pi < pattern.len() && pattern[pi] == "**" {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pattern.len() && matches_segment_glob_exact(pattern[pi], path[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
         } else {
             return false;
         }
     }
-    true
+
+    while pi < pattern.len() && pattern[pi] == "**" {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn matches_segment_glob_exact(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == text;
+    }
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < text.len() {
+        let pch = pattern[pi..].chars().next();
+        let tch = text[ti..].chars().next().unwrap();
+        match pch {
+            Some('*') => {
+                star_pi = Some(pi);
+                pi += 1;
+                star_ti = ti;
+            }
+            Some('?') => {
+                pi += 1;
+                ti += tch.len_utf8();
+            }
+            Some(c) if c == tch => {
+                pi += c.len_utf8();
+                ti += tch.len_utf8();
+            }
+            _ => {
+                if let Some(sp) = star_pi {
+                    pi = sp + 1;
+                    let skipped = text[star_ti..].chars().next().unwrap();
+                    star_ti += skipped.len_utf8();
+                    ti = star_ti;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+
+    while pattern[pi..].starts_with('*') {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 #[cfg(test)]
@@ -179,6 +309,103 @@ mod tests {
             assert!(cfg.should_ignore_name("THUMBS.DB"));
             assert!(cfg.should_ignore_name("DESKTOP.INI"));
             assert!(cfg.should_ignore_name(".SYNCTHING.foo.TMP"));
+        }
+    }
+
+    #[test]
+    fn rel_path_globs_match_single_and_multi_segment_patterns() {
+        let cfg = WorkspaceConfig {
+            ignore_patterns: vec![
+                ".git".into(),
+                "*.tmp".into(),
+                "build/*.tmp".into(),
+                "**/cache".into(),
+                "logs/**".into(),
+                "a/**/b/*.bak".into(),
+                "track_?.wav".into(),
+                "./exports\\draft_*".into(),
+                "/renders/*.exr".into(),
+                "".into(),
+                "./".into(),
+            ],
+            ..WorkspaceConfig::default()
+        };
+
+        // Single-segment patterns still match any segment in rel_path and ignore multi-seg in should_ignore_name
+        assert!(cfg.should_ignore_name(".git"));
+        assert!(cfg.should_ignore_name("foo.tmp"));
+        assert!(cfg.should_ignore_name("track_1.wav"));
+        assert!(!cfg.should_ignore_name("track_10.wav"));
+        assert!(!cfg.should_ignore_name("draft_1"));
+        assert!(cfg.should_ignore_rel_path(".git"));
+        assert!(cfg.should_ignore_rel_path("sub/.git"));
+        assert!(cfg.should_ignore_rel_path("sub/.git/config"));
+        assert!(cfg.should_ignore_rel_path("dir/foo.tmp"));
+
+        // `build/*.tmp` (single-segment wildcard does not cross `/`)
+        assert!(cfg.should_ignore_rel_path("build/out.tmp"));
+        assert!(cfg.should_ignore_rel_path("build/dir.tmp/nested.wav"));
+        assert!(!cfg.should_ignore_rel_path("build/out.wav"));
+        assert!(!cfg.should_ignore_rel_path("other/build/out.wav"));
+        // Use a dedicated pattern without `*.tmp` to verify `*` doesn't cross `/` or float
+        let scoped = WorkspaceConfig {
+            ignore_patterns: vec!["build/*.out".into()],
+            ..WorkspaceConfig::default()
+        };
+        assert!(scoped.should_ignore_rel_path("build/app.out"));
+        assert!(!scoped.should_ignore_rel_path("build/sub/app.out"));
+        assert!(!scoped.should_ignore_rel_path("other/build/app.out"));
+        assert!(!scoped.should_ignore_rel_path("build/app.wav"));
+
+        // `**/cache` matches root, nested, and descendants inside cache
+        assert!(cfg.should_ignore_rel_path("cache"));
+        assert!(cfg.should_ignore_rel_path("cache/index.bin"));
+        assert!(cfg.should_ignore_rel_path("a/b/cache"));
+        assert!(cfg.should_ignore_rel_path("a/b/cache/data.bin"));
+        assert!(!cfg.should_ignore_rel_path("a/b/mycache"));
+
+        // `logs/**` matches entries inside logs/, not logs itself
+        assert!(!cfg.should_ignore_rel_path("logs"));
+        assert!(cfg.should_ignore_rel_path("logs/app.log"));
+        assert!(cfg.should_ignore_rel_path("logs/2026/app.log"));
+        assert!(!cfg.should_ignore_rel_path("sub/logs/app.log"));
+
+        // `a/**/b/*.bak` matches zero or more middle segments
+        assert!(cfg.should_ignore_rel_path("a/b/file.bak"));
+        assert!(cfg.should_ignore_rel_path("a/x/b/file.bak"));
+        assert!(cfg.should_ignore_rel_path("a/x/y/b/file.bak"));
+        assert!(!cfg.should_ignore_rel_path("a/b/sub/file.bak"));
+        assert!(!cfg.should_ignore_rel_path("z/a/b/file.bak"));
+        assert!(!cfg.should_ignore_rel_path("a/b/file.wav"));
+
+        // `?` matches exactly one char (including Unicode)
+        assert!(cfg.should_ignore_rel_path("dir/track_a.wav"));
+        assert!(cfg.should_ignore_rel_path("dir/track_é.wav"));
+        assert!(!cfg.should_ignore_rel_path("dir/track_.wav"));
+        assert!(!cfg.should_ignore_rel_path("dir/track_ab.wav"));
+
+        // Leading `./`, `/`, and backslash normalization
+        assert!(cfg.should_ignore_rel_path("exports/draft_01.wav"));
+        assert!(cfg.should_ignore_rel_path("exports\\draft_02.wav"));
+        assert!(cfg.should_ignore_rel_path("./exports/draft_03.wav"));
+        assert!(cfg.should_ignore_rel_path("/renders/frame01.exr"));
+        assert!(!cfg.should_ignore_rel_path("sub/exports/draft_01.wav"));
+        assert!(!cfg.should_ignore_rel_path("renders/sub/frame01.exr"));
+        assert!(!cfg.should_ignore_rel_path(""));
+        assert!(!cfg.should_ignore_rel_path("./"));
+
+        // Case-sensitivity matches platform semantics
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert!(cfg.should_ignore_rel_path("LOGS/App.Log"));
+            assert!(cfg.should_ignore_rel_path("A/X/B/FILE.BAK"));
+            assert!(cfg.should_ignore_rel_path("EXPORTS/DRAFT_99.WAV"));
+            assert!(cfg.should_ignore_rel_path("Sub/Cache/Item"));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert!(!cfg.should_ignore_rel_path("LOGS/App.Log"));
+            assert!(!cfg.should_ignore_rel_path("A/X/B/FILE.BAK"));
         }
     }
 

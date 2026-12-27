@@ -348,7 +348,8 @@ fn is_workspace_fs_event(
         return false;
     }
 
-    if comps.iter().any(|name| cfg.should_ignore_name(name)) {
+    let rel_str = comps.join("/");
+    if cfg.should_ignore_rel_path(&rel_str) {
         return false;
     }
 
@@ -551,6 +552,42 @@ mod tests {
             &root,
             &nested.join("a.wav"),
             &cfg,
+            &mut cache
+        ));
+
+        // 5. Multi-segment path globs filter matching events and descendants while keeping siblings.
+        let glob_cfg = WorkspaceConfig {
+            ignore_patterns: vec!["build/*.out".into(), "**/cache".into(), "logs/**".into()],
+            ..WorkspaceConfig::default()
+        };
+        assert!(!is_workspace_fs_event(
+            &root,
+            &root.join("build/app.out"),
+            &glob_cfg,
+            &mut cache
+        ));
+        assert!(is_workspace_fs_event(
+            &root,
+            &root.join("build/sub/app.out"),
+            &glob_cfg,
+            &mut cache
+        ));
+        assert!(!is_workspace_fs_event(
+            &root,
+            &root.join("proj/cache/blob.bin"),
+            &glob_cfg,
+            &mut cache
+        ));
+        assert!(!is_workspace_fs_event(
+            &root,
+            &root.join("logs/2026/run.log"),
+            &glob_cfg,
+            &mut cache
+        ));
+        assert!(is_workspace_fs_event(
+            &root,
+            &root.join("proj/keep.wav"),
+            &glob_cfg,
             &mut cache
         ));
     }
