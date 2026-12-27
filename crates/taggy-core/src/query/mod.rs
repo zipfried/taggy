@@ -175,6 +175,16 @@ pub enum Term {
     UnknownTag(String),
     /// Filename/path substring search.
     Text(String),
+    /// Case-insensitive substring match against normalized `rel_path` (`path:sub/dir`).
+    Path(String),
+    /// Match entries whose parent directory path equals/contains the given segment/prefix (`dir:kicks`).
+    Dir(String),
+    /// Case-insensitive substring match against basename only (`name:kick`).
+    Name(String),
+    /// Match count of explicit tags on an entry (`tags:0`, `tags:>=2`, `tags:1..3`, `tagged`).
+    TagCount(RangeFilter<usize>),
+    /// Match present managed files sharing a non-empty `content_hash` with another present file.
+    Duplicate,
 }
 
 impl Term {
@@ -199,6 +209,10 @@ impl Term {
 
     pub fn needs_duration(&self) -> bool {
         matches!(self, Term::Duration(_))
+    }
+
+    pub fn needs_duplicates(&self) -> bool {
+        matches!(self, Term::Duplicate)
     }
 }
 
@@ -236,6 +250,14 @@ impl QueryExpr {
         }
     }
 
+    pub fn needs_duplicates(&self) -> bool {
+        match self {
+            QueryExpr::Term(t) => t.needs_duplicates(),
+            QueryExpr::Not(inner) => inner.needs_duplicates(),
+            QueryExpr::And(es) | QueryExpr::Or(es) => es.iter().any(QueryExpr::needs_duplicates),
+        }
+    }
+
     pub fn requires_managed(&self) -> bool {
         self.requires_managed_inner(false)
     }
@@ -243,21 +265,24 @@ impl QueryExpr {
     fn requires_managed_inner(&self, negated: bool) -> bool {
         match (self, negated) {
             (QueryExpr::Not(inner), neg) => inner.requires_managed_inner(!neg),
-            (QueryExpr::Term(t), false) => matches!(
-                t,
+            (QueryExpr::Term(t), false) => match t {
                 Term::TagSubtree(_)
-                    | Term::TagDirect(_)
-                    | Term::Status(EntryStatus::Missing)
-                    | Term::UnknownTag(_)
-            ),
-            (QueryExpr::Term(t), true) => matches!(
-                t,
+                | Term::TagDirect(_)
+                | Term::Status(EntryStatus::Missing)
+                | Term::UnknownTag(_)
+                | Term::Duplicate => true,
+                Term::TagCount(r) => !r.matches(0),
+                _ => false,
+            },
+            (QueryExpr::Term(t), true) => match t {
                 Term::Untagged
-                    | Term::Status(EntryStatus::Present)
-                    | Term::NotTagSubtree(_)
-                    | Term::NotTagDirect(_)
-                    | Term::UnknownNegatedTag(_)
-            ),
+                | Term::Status(EntryStatus::Present)
+                | Term::NotTagSubtree(_)
+                | Term::NotTagDirect(_)
+                | Term::UnknownNegatedTag(_) => true,
+                Term::TagCount(r) => r.matches(0),
+                _ => false,
+            },
             (QueryExpr::And(es), false) | (QueryExpr::Or(es), true) => {
                 es.iter().any(|e| e.requires_managed_inner(negated))
             }
@@ -274,7 +299,9 @@ impl QueryExpr {
     fn forbids_missing_inner(&self, negated: bool) -> bool {
         match (self, negated) {
             (QueryExpr::Not(inner), neg) => inner.forbids_missing_inner(!neg),
-            (QueryExpr::Term(t), false) => matches!(t, Term::Status(EntryStatus::Present)),
+            (QueryExpr::Term(t), false) => {
+                matches!(t, Term::Status(EntryStatus::Present) | Term::Duplicate)
+            }
             (QueryExpr::Term(t), true) => matches!(t, Term::Status(EntryStatus::Missing)),
             (QueryExpr::And(es), false) | (QueryExpr::Or(es), true) => {
                 es.iter().any(|e| e.forbids_missing_inner(negated))
@@ -360,19 +387,24 @@ impl QuerySpec {
             || self.expr.as_ref().is_some_and(QueryExpr::needs_duration)
     }
 
+    pub fn needs_duplicates(&self) -> bool {
+        self.groups.iter().flatten().any(Term::needs_duplicates)
+            || self.expr.as_ref().is_some_and(QueryExpr::needs_duplicates)
+    }
+
     /// True if every matching item must be a managed entry in `DomainState`.
     pub fn requires_managed(&self) -> bool {
         self.expr.as_ref().is_some_and(QueryExpr::requires_managed)
             || self.groups.iter().any(|g| {
                 !g.is_empty()
-                    && g.iter().all(|t| {
-                        matches!(
-                            t,
-                            Term::TagSubtree(_)
-                                | Term::TagDirect(_)
-                                | Term::Status(EntryStatus::Missing)
-                                | Term::UnknownTag(_)
-                        )
+                    && g.iter().all(|t| match t {
+                        Term::TagSubtree(_)
+                        | Term::TagDirect(_)
+                        | Term::Status(EntryStatus::Missing)
+                        | Term::UnknownTag(_)
+                        | Term::Duplicate => true,
+                        Term::TagCount(r) => !r.matches(0),
+                        _ => false,
                     })
             })
     }
@@ -383,7 +415,7 @@ impl QuerySpec {
             && self.groups.iter().all(|g| {
                 g.is_empty()
                     || g.iter()
-                        .any(|t| !matches!(t, Term::Status(EntryStatus::Present)))
+                        .any(|t| !matches!(t, Term::Status(EntryStatus::Present) | Term::Duplicate))
             })
     }
 }

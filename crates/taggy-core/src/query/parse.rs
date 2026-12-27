@@ -296,9 +296,37 @@ impl Workspace {
             "type:file" => return Some(Term::Kind(EntryKind::File)),
             "type:dir" | "type:folder" => return Some(Term::Kind(EntryKind::Dir)),
             "untagged" => return Some(Term::Untagged),
+            "tagged" => {
+                return Some(Term::TagCount(RangeFilter {
+                    min: Some((1, true)),
+                    max: None,
+                }));
+            }
             "status:missing" => return Some(Term::Status(EntryStatus::Missing)),
             "status:present" => return Some(Term::Status(EntryStatus::Present)),
             _ => {}
+        }
+
+        if let Some(rest) = strip_prefix_ci(tok, "path:") {
+            let norm = rest.replace('\\', "/");
+            let trimmed = norm.trim();
+            return (!trimmed.is_empty()).then(|| Term::Path(trimmed.to_string()));
+        }
+        if let Some(rest) = strip_prefix_ci(tok, "dir:") {
+            let norm = rest.replace('\\', "/");
+            let trimmed = norm.trim().trim_matches('/');
+            return (!trimmed.is_empty()).then(|| Term::Dir(trimmed.to_string()));
+        }
+        if let Some(rest) = strip_prefix_ci(tok, "name:") {
+            let trimmed = rest.trim();
+            return (!trimmed.is_empty()).then(|| Term::Name(trimmed.to_string()));
+        }
+        if let Some(rest) = strip_prefix_ci(tok, "tags:") {
+            let parsed = parse_range(rest, |s| s.trim().parse::<usize>().ok()).map(Term::TagCount);
+            if parsed.is_none() && !is_incomplete_filter_value(rest) {
+                warnings.push(format!("Invalid tags filter '{raw_for_warn}'"));
+            }
+            return parsed;
         }
 
         if let Some(rest) = strip_prefix_ci(tok, "ext:") {
@@ -366,6 +394,12 @@ impl Workspace {
         }
         for pfx in ["orientation:", "aspect:", "ratio:", "is:"] {
             if let Some(rest) = strip_prefix_ci(tok, pfx) {
+                if pfx == "is:" {
+                    let val = rest.trim().to_lowercase();
+                    if matches!(val.as_str(), "duplicate" | "dup") {
+                        return Some(Term::Duplicate);
+                    }
+                }
                 let parsed = parse_orientation(rest).map(Term::ImageOrientation);
                 if parsed.is_none() && !rest.trim().is_empty() {
                     warnings.push(format!("Invalid orientation filter '{raw_for_warn}'"));
@@ -384,12 +418,17 @@ impl Workspace {
                 | "type:dir"
                 | "type:folder"
                 | "untagged"
+                | "tagged"
                 | "status:missing"
                 | "status:present"
         ) {
             return true;
         }
         [
+            "path:",
+            "dir:",
+            "name:",
+            "tags:",
             "ext:",
             "size:",
             "date:",
@@ -430,6 +469,14 @@ impl Workspace {
         }
         for pfx in ["-orientation:", "-aspect:", "-ratio:", "-is:"] {
             if let Some(rest) = strip_prefix_ci(tok, pfx) {
+                if pfx == "-is:" {
+                    let val = rest.trim().to_lowercase();
+                    if matches!(val.as_str(), "duplicate" | "dup") {
+                        return Ok(Some(QueryExpr::Not(Box::new(QueryExpr::Term(
+                            Term::Duplicate,
+                        )))));
+                    }
+                }
                 let parsed = parse_orientation(rest).map(Term::NotImageOrientation);
                 if parsed.is_none() && !rest.trim().is_empty() {
                     warnings.push(format!("Invalid orientation filter '{tok}'"));

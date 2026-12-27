@@ -1096,3 +1096,163 @@ fn query_expr_parens_negated_groups_and_uniform_filter_negation() {
             .can_match_missing()
     );
 }
+
+#[test]
+fn query_path_dir_name_tags_and_duplicate_filters() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("my folder/kicks")).unwrap();
+    std::fs::create_dir_all(root.join("kicks_old")).unwrap();
+    std::fs::write(root.join("my folder/kicks/a.wav"), b"same-content").unwrap();
+    std::fs::write(root.join("kicks_old/b.wav"), b"same-content").unwrap();
+    std::fs::write(root.join("kicks_old/c.wav"), b"unique-copy").unwrap();
+    std::fs::write(root.join("kicks.wav"), b"root-file").unwrap();
+    std::fs::write(root.join("missing_dup.wav"), b"same-content").unwrap();
+
+    let mut ws = Workspace::init_and_open(root).unwrap();
+    let t1 = ws.ensure_tag_path("drums").unwrap();
+    let t2 = ws.ensure_tag_path("fav").unwrap();
+    let ea = ws
+        .tag_path("my folder/kicks/a.wav", EntryKind::File, t1)
+        .unwrap();
+    ws.tag_entry(ea, t2).unwrap();
+    let eb = ws.tag_path("kicks_old/b.wav", EntryKind::File, t1).unwrap();
+    let em = ws.tag_path("missing_dup.wav", EntryKind::File, t1).unwrap();
+    std::fs::remove_file(root.join("missing_dup.wav")).unwrap();
+
+    // Set content_hash directly on entries (ea + eb share hash, em is missing, c.wav is unmanaged).
+    ws.conn_mut()
+        .execute(
+            "UPDATE entries SET content_hash = 'hash_dup' WHERE id IN (?1, ?2, ?3)",
+            rusqlite::params![ea.to_string(), eb.to_string(), em.to_string()],
+        )
+        .unwrap();
+    ws.conn_mut()
+        .execute(
+            "UPDATE entries SET status = 'missing' WHERE id = ?1",
+            rusqlite::params![em.to_string()],
+        )
+        .unwrap();
+    ws.reload_state().unwrap();
+
+    let disk = vec![
+        ScannedItem {
+            rel_path: "my folder/kicks/a.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "kicks_old/b.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "kicks_old/c.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "kicks.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+    ];
+    let meta = HashMap::new();
+    let media = MediaMetaCache::new();
+
+    let run = |q: &str| -> Vec<String> {
+        let spec = ws.parse_query(q).unwrap();
+        assert!(
+            spec.warnings.is_empty(),
+            "unexpected warnings for {q}: {:?}",
+            spec.warnings
+        );
+        let mut out: Vec<String> = ws
+            .eval_query(&spec, &disk, &meta, &media)
+            .into_iter()
+            .map(|b| b.rel_path)
+            .collect();
+        out.sort();
+        out
+    };
+
+    // `path:` matches substring of normalized rel_path (including quoted spaces and negation)
+    assert_eq!(run("path:\"my folder\""), vec!["my folder/kicks/a.wav"]);
+    assert_eq!(
+        run("path:\"my folder/kicks\""),
+        vec!["my folder/kicks/a.wav"]
+    );
+    assert_eq!(
+        run("status:present -path:kicks_old"),
+        vec!["kicks.wav", "my folder/kicks/a.wav"]
+    );
+
+    // `dir:` matches parent directory segments/prefixes only (not basename or partial segment)
+    assert_eq!(run("dir:kicks"), vec!["my folder/kicks/a.wav"]);
+    assert_eq!(run("dir:\"my folder\""), vec!["my folder/kicks/a.wav"]);
+    assert_eq!(
+        run("dir:\"my folder/kicks\""),
+        vec!["my folder/kicks/a.wav"]
+    );
+    assert_eq!(
+        run("status:present -dir:kicks"),
+        vec!["kicks.wav", "kicks_old/b.wav", "kicks_old/c.wav"]
+    );
+
+    // `name:` matches basename only (NOT parent directory names)
+    assert_eq!(run("name:kicks"), vec!["kicks.wav"]);
+    assert_eq!(run("name:A.WAV"), vec!["my folder/kicks/a.wav"]);
+    assert_eq!(
+        run("status:present -name:kicks"),
+        vec![
+            "kicks_old/b.wav",
+            "kicks_old/c.wav",
+            "my folder/kicks/a.wav"
+        ]
+    );
+
+    // `tags:` and `tagged` + negations
+    assert_eq!(run("tags:0"), vec!["kicks.wav", "kicks_old/c.wav"]);
+    assert_eq!(
+        run("tagged"),
+        vec![
+            "kicks_old/b.wav",
+            "missing_dup.wav",
+            "my folder/kicks/a.wav"
+        ]
+    );
+    assert_eq!(run("tags:>=2"), vec!["my folder/kicks/a.wav"]);
+    assert_eq!(run("tags:1..1"), vec!["kicks_old/b.wav", "missing_dup.wav"]);
+    assert_eq!(run("-tagged"), vec!["kicks.wav", "kicks_old/c.wav"]);
+    assert_eq!(
+        run("-tags:0"),
+        vec![
+            "kicks_old/b.wav",
+            "missing_dup.wav",
+            "my folder/kicks/a.wav"
+        ]
+    );
+    assert!(ws.parse_query("tagged").unwrap().requires_managed());
+    assert!(ws.parse_query("tags:>=1").unwrap().requires_managed());
+    assert!(!ws.parse_query("tags:0").unwrap().requires_managed());
+    assert!(ws.parse_query("-tags:0").unwrap().requires_managed());
+    assert!(!ws.parse_query("-tagged").unwrap().requires_managed());
+
+    // `is:duplicate` / `is:dup` matches only present managed files sharing content_hash >= 2
+    assert_eq!(
+        run("is:duplicate"),
+        vec!["kicks_old/b.wav", "my folder/kicks/a.wav"]
+    );
+    assert_eq!(
+        run("is:dup"),
+        vec!["kicks_old/b.wav", "my folder/kicks/a.wav"]
+    );
+    assert_eq!(
+        run("status:present -is:duplicate"),
+        vec!["kicks.wav", "kicks_old/c.wav"]
+    );
+    assert!(ws.parse_query("is:duplicate").unwrap().requires_managed());
+    assert!(!ws.parse_query("is:duplicate").unwrap().can_match_missing());
+    assert!(!ws.parse_query("-is:duplicate").unwrap().requires_managed());
+    assert!(ws.parse_query("-is:duplicate").unwrap().can_match_missing());
+}

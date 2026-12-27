@@ -4,10 +4,10 @@ use std::time::UNIX_EPOCH;
 
 use rayon::prelude::*;
 
-use crate::domain::{EntryKind, EntryStatus};
+use crate::domain::{DomainState, EntryKind, EntryStatus};
 use crate::error::Result;
 use crate::id::{EntryId, TagId};
-use crate::path::join_rel_path;
+use crate::path::{join_rel_path, rel_name, rel_parent};
 use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::{BrowseItem, Workspace, sort_browse_items};
 
@@ -96,20 +96,67 @@ pub(super) fn has_valid_duration_entry<D: MediaDimsLookup + ?Sized>(
     matches!(media_dims.get_duration_entry(rel_path), Some((cs, cm, _)) if cs == sz && cm == mt)
 }
 
+fn term_pre_lower(term: &Term) -> Option<String> {
+    match term {
+        Term::Text(s) | Term::Name(s) => Some(s.to_lowercase()),
+        Term::Path(s) => Some(s.replace('\\', "/").to_lowercase()),
+        Term::Dir(s) => Some(s.replace('\\', "/").trim_matches('/').to_lowercase()),
+        _ => None,
+    }
+}
+
+fn matches_dir_filter(rel_lower: &str, needle: &str) -> bool {
+    let Some(parent) = rel_parent(rel_lower) else {
+        return false;
+    };
+    if parent == needle {
+        return true;
+    }
+    let needle_len = needle.len();
+    if parent.len() <= needle_len {
+        return false;
+    }
+    let mut search = parent;
+    while let Some(pos) = search.find(needle) {
+        let before_ok = pos == 0 || search.as_bytes()[pos - 1] == b'/';
+        let after_pos = pos + needle_len;
+        let after_ok = after_pos == search.len() || search.as_bytes()[after_pos] == b'/';
+        if before_ok && after_ok {
+            return true;
+        }
+        let next = pos + needle.chars().next().map_or(1, char::len_utf8);
+        if next >= search.len() {
+            break;
+        }
+        search = &search[next..];
+    }
+    false
+}
+
+fn compute_duplicate_entry_ids(state: &DomainState) -> HashSet<EntryId> {
+    let mut by_hash: HashMap<&str, Vec<EntryId>> = HashMap::new();
+    for e in state.entries.values() {
+        if e.kind == EntryKind::File
+            && state.entry_status(e.id).unwrap_or(EntryStatus::Missing) == EntryStatus::Present
+            && let Some(h) = e.content_hash.as_deref()
+            && !h.is_empty()
+        {
+            by_hash.entry(h).or_default().push(e.id);
+        }
+    }
+    let mut dups = HashSet::new();
+    for ids in by_hash.into_values() {
+        if ids.len() >= 2 {
+            dups.extend(ids);
+        }
+    }
+    dups
+}
+
 pub(super) fn pre_lower_groups(groups: &[Vec<Term>]) -> Vec<Vec<(Term, Option<String>)>> {
     groups
         .iter()
-        .map(|g| {
-            g.iter()
-                .map(|t| {
-                    let lc = match t {
-                        Term::Text(s) => Some(s.to_lowercase()),
-                        _ => None,
-                    };
-                    (t.clone(), lc)
-                })
-                .collect()
-        })
+        .map(|g| g.iter().map(|t| (t.clone(), term_pre_lower(t))).collect())
         .collect()
 }
 
@@ -125,13 +172,7 @@ pub(super) fn pre_lower_expr(expr: &QueryExpr) -> LoweredExpr {
         QueryExpr::And(es) => LoweredExpr::And(es.iter().map(pre_lower_expr).collect()),
         QueryExpr::Or(es) => LoweredExpr::Or(es.iter().map(pre_lower_expr).collect()),
         QueryExpr::Not(inner) => LoweredExpr::Not(Box::new(pre_lower_expr(inner))),
-        QueryExpr::Term(t) => {
-            let lc = match t {
-                Term::Text(s) => Some(s.to_lowercase()),
-                _ => None,
-            };
-            LoweredExpr::Term(t.clone(), lc)
-        }
+        QueryExpr::Term(t) => LoweredExpr::Term(t.clone(), term_pre_lower(t)),
     }
 }
 
@@ -148,6 +189,7 @@ fn eval_term_in_mem(
     mtime_ms: Option<i64>,
     dims: Option<(u32, u32)>,
     duration_ms: Option<u64>,
+    is_duplicate: bool,
 ) -> bool {
     match term {
         Term::TagSubtree(tid) => explicit
@@ -180,7 +222,86 @@ fn eval_term_in_mem(
         }
         Term::UnknownNegatedTag(_) => true,
         Term::UnknownTag(_) => false,
-        Term::Text(_) => lower.is_some_and(|l| rel_lower.contains(l)),
+        Term::Text(_) | Term::Path(_) => lower.is_some_and(|l| rel_lower.contains(l)),
+        Term::Dir(_) => lower.is_some_and(|l| matches_dir_filter(rel_lower, l)),
+        Term::Name(_) => lower.is_some_and(|l| rel_name(rel_lower).contains(l)),
+        Term::TagCount(range) => range.matches(explicit.len()),
+        Term::Duplicate => is_duplicate,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_lowered_expr_in_mem_ctx(
+    expr: &LoweredExpr,
+    kind: EntryKind,
+    status: EntryStatus,
+    rel_lower: &str,
+    explicit: &[TagId],
+    closure: &HashMap<TagId, HashSet<TagId>>,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    dims: Option<(u32, u32)>,
+    duration_ms: Option<u64>,
+    is_duplicate: bool,
+) -> bool {
+    match expr {
+        LoweredExpr::And(es) => es.iter().all(|e| {
+            eval_lowered_expr_in_mem_ctx(
+                e,
+                kind,
+                status,
+                rel_lower,
+                explicit,
+                closure,
+                size,
+                mtime_ms,
+                dims,
+                duration_ms,
+                is_duplicate,
+            )
+        }),
+        LoweredExpr::Or(es) => es.iter().any(|e| {
+            eval_lowered_expr_in_mem_ctx(
+                e,
+                kind,
+                status,
+                rel_lower,
+                explicit,
+                closure,
+                size,
+                mtime_ms,
+                dims,
+                duration_ms,
+                is_duplicate,
+            )
+        }),
+        LoweredExpr::Not(inner) => !eval_lowered_expr_in_mem_ctx(
+            inner,
+            kind,
+            status,
+            rel_lower,
+            explicit,
+            closure,
+            size,
+            mtime_ms,
+            dims,
+            duration_ms,
+            is_duplicate,
+        ),
+        LoweredExpr::Term(term, lower) => eval_term_in_mem(
+            term,
+            lower.as_deref(),
+            kind,
+            status,
+            rel_lower,
+            explicit,
+            closure,
+            size,
+            mtime_ms,
+            dims,
+            duration_ms,
+            is_duplicate,
+        ),
     }
 }
 
@@ -197,79 +318,8 @@ pub(super) fn eval_lowered_expr_in_mem(
     dims: Option<(u32, u32)>,
     duration_ms: Option<u64>,
 ) -> bool {
-    match expr {
-        LoweredExpr::And(es) => es.iter().all(|e| {
-            eval_lowered_expr_in_mem(
-                e,
-                kind,
-                status,
-                rel_lower,
-                explicit,
-                closure,
-                size,
-                mtime_ms,
-                dims,
-                duration_ms,
-            )
-        }),
-        LoweredExpr::Or(es) => es.iter().any(|e| {
-            eval_lowered_expr_in_mem(
-                e,
-                kind,
-                status,
-                rel_lower,
-                explicit,
-                closure,
-                size,
-                mtime_ms,
-                dims,
-                duration_ms,
-            )
-        }),
-        LoweredExpr::Not(inner) => !eval_lowered_expr_in_mem(
-            inner,
-            kind,
-            status,
-            rel_lower,
-            explicit,
-            closure,
-            size,
-            mtime_ms,
-            dims,
-            duration_ms,
-        ),
-        LoweredExpr::Term(term, lower) => eval_term_in_mem(
-            term,
-            lower.as_deref(),
-            kind,
-            status,
-            rel_lower,
-            explicit,
-            closure,
-            size,
-            mtime_ms,
-            dims,
-            duration_ms,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn eval_expr_in_mem(
-    expr: &QueryExpr,
-    kind: EntryKind,
-    status: EntryStatus,
-    rel_lower: &str,
-    explicit: &[TagId],
-    closure: &HashMap<TagId, HashSet<TagId>>,
-    size: Option<u64>,
-    mtime_ms: Option<i64>,
-    dims: Option<(u32, u32)>,
-    duration_ms: Option<u64>,
-) -> bool {
-    let lowered = pre_lower_expr(expr);
-    eval_lowered_expr_in_mem(
-        &lowered,
+    eval_lowered_expr_in_mem_ctx(
+        expr,
         kind,
         status,
         rel_lower,
@@ -279,11 +329,12 @@ pub fn eval_expr_in_mem(
         mtime_ms,
         dims,
         duration_ms,
+        false,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn eval_groups_in_mem(
+fn eval_groups_in_mem_ctx(
     groups: &[Vec<(Term, Option<String>)>],
     kind: EntryKind,
     status: EntryStatus,
@@ -294,6 +345,7 @@ pub fn eval_groups_in_mem(
     mtime_ms: Option<i64>,
     dims: Option<(u32, u32)>,
     duration_ms: Option<u64>,
+    is_duplicate: bool,
 ) -> bool {
     for group in groups {
         if group.is_empty() {
@@ -312,6 +364,7 @@ pub fn eval_groups_in_mem(
                 mtime_ms,
                 dims,
                 duration_ms,
+                is_duplicate,
             )
         });
         if !ok {
@@ -319,6 +372,63 @@ pub fn eval_groups_in_mem(
         }
     }
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_expr_in_mem(
+    expr: &QueryExpr,
+    kind: EntryKind,
+    status: EntryStatus,
+    rel_lower: &str,
+    explicit: &[TagId],
+    closure: &HashMap<TagId, HashSet<TagId>>,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    dims: Option<(u32, u32)>,
+    duration_ms: Option<u64>,
+) -> bool {
+    let lowered = pre_lower_expr(expr);
+    eval_lowered_expr_in_mem_ctx(
+        &lowered,
+        kind,
+        status,
+        rel_lower,
+        explicit,
+        closure,
+        size,
+        mtime_ms,
+        dims,
+        duration_ms,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_groups_in_mem(
+    groups: &[Vec<(Term, Option<String>)>],
+    kind: EntryKind,
+    status: EntryStatus,
+    rel_lower: &str,
+    explicit: &[TagId],
+    closure: &HashMap<TagId, HashSet<TagId>>,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    dims: Option<(u32, u32)>,
+    duration_ms: Option<u64>,
+) -> bool {
+    eval_groups_in_mem_ctx(
+        groups,
+        kind,
+        status,
+        rel_lower,
+        explicit,
+        closure,
+        size,
+        mtime_ms,
+        dims,
+        duration_ms,
+        false,
+    )
 }
 
 impl Workspace {
@@ -337,6 +447,9 @@ impl Workspace {
         let scope = spec.dir_scope.as_ref();
         let need_dims = spec.needs_image_dims();
         let need_duration = spec.needs_duration();
+        let dup_ids = spec
+            .needs_duplicates()
+            .then(|| compute_duplicate_entry_ids(&self.state));
         let mut out = Vec::new();
 
         if spec.requires_managed() {
@@ -364,7 +477,8 @@ impl Workspace {
                 };
                 let explicit = self.state.active_entry_tags(e.id);
                 let rel_lower = e.rel_path.to_lowercase();
-                if eval_groups_in_mem(
+                let is_dup = dup_ids.as_ref().is_some_and(|s| s.contains(&e.id));
+                if eval_groups_in_mem_ctx(
                     &lower_groups,
                     e.kind,
                     status,
@@ -375,8 +489,9 @@ impl Workspace {
                     mtime_ms,
                     dims,
                     duration_ms,
+                    is_dup,
                 ) && lower_expr.as_ref().is_none_or(|ex| {
-                    eval_lowered_expr_in_mem(
+                    eval_lowered_expr_in_mem_ctx(
                         ex,
                         e.kind,
                         status,
@@ -387,6 +502,7 @@ impl Workspace {
                         mtime_ms,
                         dims,
                         duration_ms,
+                        is_dup,
                     )
                 }) {
                     out.push(BrowseItem {
@@ -432,7 +548,9 @@ impl Workspace {
                     None
                 };
                 let rel_lower = item.rel_path.to_lowercase();
-                if eval_groups_in_mem(
+                let is_dup = managed_id
+                    .is_some_and(|eid| dup_ids.as_ref().is_some_and(|s| s.contains(&eid)));
+                if eval_groups_in_mem_ctx(
                     &lower_groups,
                     item.kind,
                     EntryStatus::Present,
@@ -443,8 +561,9 @@ impl Workspace {
                     mtime_ms,
                     dims,
                     duration_ms,
+                    is_dup,
                 ) && lower_expr.as_ref().is_none_or(|ex| {
-                    eval_lowered_expr_in_mem(
+                    eval_lowered_expr_in_mem_ctx(
                         ex,
                         item.kind,
                         EntryStatus::Present,
@@ -455,6 +574,7 @@ impl Workspace {
                         mtime_ms,
                         dims,
                         duration_ms,
+                        is_dup,
                     )
                 }) {
                     if let Some(eid) = managed_id {
@@ -490,7 +610,10 @@ impl Workspace {
                     None
                 };
                 let rel_lower = bi.rel_path.to_lowercase();
-                if eval_groups_in_mem(
+                let is_dup = bi
+                    .entry_id
+                    .is_some_and(|eid| dup_ids.as_ref().is_some_and(|s| s.contains(&eid)));
+                if eval_groups_in_mem_ctx(
                     &lower_groups,
                     bi.kind,
                     bi.status,
@@ -501,8 +624,9 @@ impl Workspace {
                     bi.mtime_ms,
                     dims,
                     duration_ms,
+                    is_dup,
                 ) && lower_expr.as_ref().is_none_or(|ex| {
-                    eval_lowered_expr_in_mem(
+                    eval_lowered_expr_in_mem_ctx(
                         ex,
                         bi.kind,
                         bi.status,
@@ -513,6 +637,7 @@ impl Workspace {
                         bi.mtime_ms,
                         dims,
                         duration_ms,
+                        is_dup,
                     )
                 }) {
                     if let Some(eid) = bi.entry_id {
@@ -537,7 +662,7 @@ impl Workspace {
                 }
                 let explicit = self.state.active_entry_tags(e.id);
                 let rel_lower = e.rel_path.to_lowercase();
-                if eval_groups_in_mem(
+                if eval_groups_in_mem_ctx(
                     &lower_groups,
                     e.kind,
                     EntryStatus::Missing,
@@ -548,8 +673,9 @@ impl Workspace {
                     e.mtime_ms,
                     None,
                     None,
+                    false,
                 ) && lower_expr.as_ref().is_none_or(|ex| {
-                    eval_lowered_expr_in_mem(
+                    eval_lowered_expr_in_mem_ctx(
                         ex,
                         e.kind,
                         EntryStatus::Missing,
@@ -560,6 +686,7 @@ impl Workspace {
                         e.mtime_ms,
                         None,
                         None,
+                        false,
                     )
                 }) {
                     out.push(BrowseItem {
