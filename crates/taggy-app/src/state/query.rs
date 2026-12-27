@@ -1,17 +1,41 @@
+use std::collections::HashMap;
 use std::path::Path;
 
-use gpui_kit::{Context, Window};
+use gpui_kit::{App, Context, Focusable, Window};
 use rayon::prelude::*;
 use taggy_core::{
-    DirScope, MediaDimsRow, MediaMeta, QuerySpec, SortOrder, TagId, Term,
+    DirScope, EntryKind, MediaDimsRow, MediaMeta, QuerySpec, SortOrder, TagId, Term,
     list_child_dirs_with_children, path::join_rel_path, read_dir_raw,
 };
 
 use super::{MAX_NAV_HISTORY, TaggyApp};
 use crate::model::{
-    FlashSeverity, TagFilterChip, build_dir_tree_rows, build_sidebar_tag_rows,
-    build_tag_library_order, shortest_display_tag_path,
+    ActivePopover, FlashSeverity, ModalKind, TagFilterChip, build_dir_tree_rows,
+    build_sidebar_tag_rows, build_tag_library_order, shortest_display_tag_path,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchCompletionKind {
+    Value,
+    Tag,
+    Literal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchCompletion {
+    pub label: String,
+    pub insert_token: String,
+    pub kind: SearchCompletionKind,
+    pub color_tag_id: Option<TagId>,
+}
+
+pub(crate) fn active_search_trailing_token(query: &str) -> &str {
+    if query.is_empty() || query.ends_with(char::is_whitespace) {
+        ""
+    } else {
+        query.split_whitespace().last().unwrap_or("")
+    }
+}
 use crate::preview::{PreviewKind, probe_image_dimensions, probe_video_meta, tool_available};
 use crate::theme::tag_color_for;
 
@@ -47,6 +71,7 @@ impl TaggyApp {
             s.set_value(next, window, cx);
             s.focus(window, cx);
         });
+        self.search_completion_cursor = None;
         self.search_epoch += 1;
         self.refresh_items(cx);
         cx.notify();
@@ -70,9 +95,174 @@ impl TaggyApp {
             s.set_value(next, window, cx);
             s.focus(window, cx);
         });
+        self.search_completion_cursor = None;
         self.search_epoch += 1;
         self.refresh_items(cx);
         cx.notify();
+    }
+
+    pub fn search_completion_popover_open(&self, window: &Window, cx: &App) -> bool {
+        self.workspace.is_some()
+            && self.active_popover == ActivePopover::None
+            && !self.settings_open
+            && !self.lightbox.open
+            && self.modal == ModalKind::None
+            && self.context_menu.is_none()
+            && self
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    pub fn search_completions(&self, raw_query: &str) -> Vec<SearchCompletion> {
+        let trailing = active_search_trailing_token(raw_query);
+        let (neg, body) = match trailing.strip_prefix('-') {
+            Some(rest) => ("-", rest),
+            None => ("", trailing),
+        };
+        let lower_body = body.to_lowercase();
+
+        for (prefix, values) in [
+            ("orientation:", &["landscape", "portrait", "square"][..]),
+            ("type:", &["file", "dir"][..]),
+            ("status:", &["present", "missing"][..]),
+            ("is:", &["duplicate", "landscape", "portrait", "square"][..]),
+        ] {
+            if let Some(suffix) = lower_body.strip_prefix(prefix) {
+                return values
+                    .iter()
+                    .filter(|v| suffix.is_empty() || v.starts_with(suffix))
+                    .map(|v| SearchCompletion {
+                        label: format!("{neg}{prefix}{v}"),
+                        insert_token: format!("{neg}{prefix}{v} "),
+                        kind: SearchCompletionKind::Value,
+                        color_tag_id: None,
+                    })
+                    .collect();
+            }
+        }
+
+        if let Some(suffix) = lower_body.strip_prefix("ext:") {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut tally = |rel: &str, kind: EntryKind| {
+                if kind != EntryKind::File {
+                    return;
+                }
+                let name = taggy_core::path::rel_name(rel);
+                if let Some((_, ext)) = name.rsplit_once('.') {
+                    let ext_l = ext.to_lowercase();
+                    if !ext_l.is_empty() && (suffix.is_empty() || ext_l.starts_with(suffix)) {
+                        *counts.entry(ext_l).or_insert(0) += 1;
+                    }
+                }
+            };
+            #[cfg(test)]
+            let pool = if !self.path_index.is_empty() {
+                &self.path_index
+            } else {
+                self.index.items()
+            };
+            #[cfg(not(test))]
+            let pool = self.index.items();
+            if !pool.is_empty() {
+                for s in pool {
+                    tally(&s.rel_path, s.kind);
+                }
+            } else {
+                for i in &self.items {
+                    tally(&i.rel_path, i.kind);
+                }
+            }
+            let mut exts: Vec<(String, usize)> = counts.into_iter().collect();
+            exts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            return exts
+                .into_iter()
+                .take(6)
+                .map(|(ext, _)| SearchCompletion {
+                    label: format!("{neg}ext:{ext}"),
+                    insert_token: format!("{neg}ext:{ext} "),
+                    kind: SearchCompletionKind::Value,
+                    color_tag_id: None,
+                })
+                .collect();
+        }
+
+        let tag_needle = body.trim_start_matches('#').to_lowercase();
+        let aliases = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.all_tag_aliases())
+            .unwrap_or_default();
+
+        let mut out: Vec<SearchCompletion> = self
+            .tags
+            .iter()
+            .filter(|t| !t.is_divider)
+            .filter_map(|t| {
+                let path = self.tag_paths.get(&t.id)?;
+                if tag_needle.is_empty() || path.to_lowercase().contains(&tag_needle) {
+                    return Some(SearchCompletion {
+                        label: format!("{neg}#{path}"),
+                        insert_token: format!("{neg}#{path} "),
+                        kind: SearchCompletionKind::Tag,
+                        color_tag_id: Some(t.id),
+                    });
+                }
+                let matched_alias = aliases.get(&t.id).and_then(|list| {
+                    list.iter().find(|a| a.to_lowercase().contains(&tag_needle))
+                })?;
+                Some(SearchCompletion {
+                    label: format!("{neg}#{path} ({matched_alias})"),
+                    insert_token: format!("{neg}#{path} "),
+                    kind: SearchCompletionKind::Tag,
+                    color_tag_id: Some(t.id),
+                })
+            })
+            .take(6)
+            .collect();
+
+        if !tag_needle.is_empty() {
+            out.push(SearchCompletion {
+                label: format!("Filename contains \"{tag_needle}\""),
+                insert_token: format!("{neg}\"{tag_needle}\" "),
+                kind: SearchCompletionKind::Literal,
+                color_tag_id: None,
+            });
+        }
+        out
+    }
+
+    pub fn move_search_completion_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().to_string();
+        let count = self.search_completions(&query).len();
+        if count == 0 {
+            self.search_completion_cursor = None;
+            return;
+        }
+        self.search_completion_cursor = Some(match self.search_completion_cursor {
+            None if delta >= 0 => 0,
+            None => count - 1,
+            Some(i) => (i as isize + delta).rem_euclid(count as isize) as usize,
+        });
+        cx.notify();
+    }
+
+    pub fn accept_search_completion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let query = self.search_input.read(cx).value().to_string();
+        let items = self.search_completions(&query);
+        let idx = self.search_completion_cursor.unwrap_or(0);
+        let Some(chosen) = items.get(idx) else {
+            return false;
+        };
+        let token = chosen.insert_token.clone();
+        self.search_completion_cursor = None;
+        self.replace_trailing_search_token(&token, window, cx);
+        true
     }
 
     fn store_dir_children_with_flags(

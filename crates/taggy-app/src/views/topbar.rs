@@ -2,14 +2,14 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, ExternalPaths, Focusable, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement,
-    Styled, Window, deferred, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, ExternalPaths, Focusable, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    Window, deferred, div, prelude::FluentBuilder, px,
 };
 use taggy_core::{EntryKind, EntryStatus, Term};
 
 use crate::model::{ActivePopover, LauncherMode, ModalKind, ViewMode};
-use crate::state::TaggyApp;
+use crate::state::{SearchCompletionKind, TaggyApp};
 use crate::theme::{TOPBAR_H, ThemePalette, palette};
 use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
 use crate::views::icons::{COMMAND_ICON_SVG, SUBFOLDERS_ICON_SVG};
@@ -17,6 +17,8 @@ use crate::views::icons::{COMMAND_ICON_SVG, SUBFOLDERS_ICON_SVG};
 const QUICK_FILTER_CHIPS: &[(&str, &str)] = &[
     ("untagged", "untagged"),
     ("ext:", "ext:"),
+    ("type:", "type:"),
+    ("status:", "status:"),
     ("size:", "size:"),
     ("date:", "date:"),
     ("res:", "res:"),
@@ -113,27 +115,9 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
     let has_active_filters =
         !chips.is_empty() || !special_terms.is_empty() || active_dir.is_some() || !search_empty;
 
-    // Build same-width Search Completion Popover rows (disambiguated #tag vs "text").
-    let last_token = search_val
-        .split_whitespace()
-        .last()
-        .unwrap_or("")
-        .trim_start_matches('#')
-        .to_lowercase();
-    let tag_suggestions: Vec<(String, Hsla)> = app
-        .tags
-        .iter()
-        .filter(|t| !t.is_divider)
-        .filter_map(|t| {
-            let path = app.tag_paths.get(&t.id)?;
-            if !last_token.is_empty() && !path.to_lowercase().contains(&last_token) {
-                return None;
-            }
-            let col = p.tag_display_color(app.tag_colors.get(&t.id).copied().unwrap_or(p.accent));
-            Some((path.clone(), col))
-        })
-        .take(5)
-        .collect();
+    // Build same-width Search Completion Popover rows (value / #tag+alias / "text").
+    let completions = app.search_completions(&search_val);
+    let completion_cursor = app.search_completion_cursor;
 
     let popover_el = div()
         .id("search-completion-popover")
@@ -183,68 +167,57 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         }))
                 })),
         )
-        // Disambiguated #tag vs "text" rows
-        .when(!tag_suggestions.is_empty(), |el| {
-            el.child(
-                div().flex().flex_col().py_1().children(
-                    tag_suggestions
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (path, col))| {
-                            let insert_tok = format!("#{path}");
-                            div()
-                                .id(SharedString::from(format!("sc-tag-{i}")))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .h(px(26.0))
-                                .px_2()
-                                .cursor_pointer()
-                                .text_size(px(12.0))
-                                .text_color(p.text_primary)
-                                .hover(move |s| s.bg(p.control_hover))
-                                .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .flex_shrink_0()
-                                        .bg(col),
-                                )
-                                .child(div().min_w_0().truncate().child(insert_tok.clone()))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.replace_trailing_search_token(&insert_tok, window, cx);
-                                }))
-                        }),
-                ),
-            )
-        })
-        .when(!last_token.is_empty(), |el| {
-            let quoted = format!("\"{last_token}\"");
-            el.child(
-                div()
-                    .id("sc-literal-text")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(26.0))
-                    .px_2()
-                    .border_t_1()
-                    .border_color(p.border_hairline)
-                    .cursor_pointer()
-                    .text_size(px(12.0))
-                    .text_color(p.text_secondary)
-                    .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .with_size(Size::XSmall)
-                            .text_color(p.text_muted),
-                    )
-                    .child(format!("Filename contains {quoted}"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.replace_trailing_search_token(&quoted, window, cx);
-                    })),
-            )
+        .when(!completions.is_empty(), |el| {
+            el.child(div().flex().flex_col().py_1().children(
+                completions.into_iter().enumerate().map(|(i, item)| {
+                    let is_cur = completion_cursor == Some(i);
+                    let insert_tok = item.insert_token.clone();
+                    let dot_color = item.color_tag_id.map(|tid| {
+                        p.tag_display_color(app.tag_colors.get(&tid).copied().unwrap_or(p.accent))
+                    });
+                    let is_literal = item.kind == SearchCompletionKind::Literal;
+                    div()
+                        .id(SharedString::from(format!("sc-item-{i}")))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(26.0))
+                        .px_2()
+                        .when(is_literal && i > 0, |s| {
+                            s.border_t_1().border_color(p.border_hairline)
+                        })
+                        .cursor_pointer()
+                        .bg(if is_cur { p.selected } else { p.overlay })
+                        .when(!is_cur, |s| s.hover(move |h| h.bg(p.control_hover)))
+                        .text_size(px(12.0))
+                        .text_color(if is_literal {
+                            p.text_secondary
+                        } else {
+                            p.text_primary
+                        })
+                        .when_some(dot_color, |s, col| {
+                            s.child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(col),
+                            )
+                        })
+                        .when(is_literal, |s| {
+                            s.child(
+                                Icon::new(IconName::Search)
+                                    .with_size(Size::XSmall)
+                                    .text_color(p.text_muted),
+                            )
+                        })
+                        .child(div().min_w_0().truncate().child(item.label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.replace_trailing_search_token(&insert_tok, window, cx);
+                        }))
+                }),
+            ))
         })
         .into_any_element();
 

@@ -101,6 +101,28 @@ impl Render for TaggyApp {
             .id("root")
             .key_context(actions::GLOBAL_CONTEXT)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if !this.lightbox.open
+                    && this.modal == ModalKind::None
+                    && this.search_completion_popover_open(window, cx)
+                {
+                    match ev.keystroke.key.as_str() {
+                        "down" => {
+                            this.move_search_completion_cursor(1, cx);
+                            cx.stop_propagation();
+                        }
+                        "up" => {
+                            this.move_search_completion_cursor(-1, cx);
+                            cx.stop_propagation();
+                        }
+                        "tab" => {
+                            if this.accept_search_completion(window, cx) {
+                                cx.stop_propagation();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 if !this.lightbox.open || this.modal != ModalKind::None {
                     return;
                 }

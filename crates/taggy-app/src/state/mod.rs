@@ -36,6 +36,7 @@ pub use preview::PreviewState;
 pub(crate) use preview::lightbox_wheel_zoom_factor;
 #[cfg(test)]
 pub(crate) use preview::next_lightbox_scale;
+pub use query::SearchCompletionKind;
 #[cfg(test)]
 pub use selection::{MarqueeRect, marquee_intersecting_grid, marquee_intersecting_list};
 
@@ -241,6 +242,7 @@ pub struct TaggyApp {
     pub filter_chips: Vec<TagFilterChip>,
     pub special_terms: Vec<Term>,
     pub search_input: Entity<InputState>,
+    pub search_completion_cursor: Option<usize>,
     pub modal_input: Entity<InputState>,
     pub inline_edit_input: Entity<InputState>,
     pub color_hex_input: Entity<InputState>,
@@ -353,6 +355,7 @@ impl TaggyApp {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    this.search_completion_cursor = None;
                     this.search_epoch += 1;
                     let epoch = this.search_epoch;
                     cx.spawn(async move |this, cx| {
@@ -369,10 +372,20 @@ impl TaggyApp {
                     .detach();
                 }
                 InputEvent::PressEnter { .. } => {
+                    if this.search_completion_cursor.is_some()
+                        && this.accept_search_completion(window, cx)
+                    {
+                        return;
+                    }
                     this.search_epoch += 1;
                     this.refresh_items(cx);
                     this.focus_handle.focus(window, cx);
                     cx.notify();
+                }
+                InputEvent::Blur => {
+                    if this.search_completion_cursor.take().is_some() {
+                        cx.notify();
+                    }
                 }
                 _ => {}
             },
@@ -548,6 +561,7 @@ impl TaggyApp {
             filter_chips: Vec::new(),
             special_terms: Vec::new(),
             search_input,
+            search_completion_cursor: None,
             modal_input,
             inline_edit_input,
             color_hex_input,

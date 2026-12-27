@@ -3926,3 +3926,99 @@ fn a4a_relink_candidates_rank_size_name_kind_and_filter(cx: &mut TestAppContext)
         assert_eq!(filtered[0].rel_path, "moved/other.wav");
     });
 }
+
+#[gpui_kit::test]
+fn a4b_search_completions_values_aliases_and_keyboard_accept(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let drums_id = ws.create_tag(None, "drums", None).unwrap();
+    ws.set_tag_aliases(drums_id, &["perc".to_string()]).unwrap();
+    drop(ws);
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, cx_handle) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    cx_handle.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.path_index = vec![
+                taggy_core::ScannedItem {
+                    rel_path: "a.png".to_string(),
+                    kind: taggy_core::EntryKind::File,
+                    ino: None,
+                },
+                taggy_core::ScannedItem {
+                    rel_path: "b.png".to_string(),
+                    kind: taggy_core::EntryKind::File,
+                    ino: None,
+                },
+                taggy_core::ScannedItem {
+                    rel_path: "c.wav".to_string(),
+                    kind: taggy_core::EntryKind::File,
+                    ino: None,
+                },
+                taggy_core::ScannedItem {
+                    rel_path: "d.pdf".to_string(),
+                    kind: taggy_core::EntryKind::File,
+                    ino: None,
+                },
+            ];
+
+            // Value completions with and without negation
+            assert_eq!(
+                app.search_completions("orientation:l")
+                    .into_iter()
+                    .map(|c| c.insert_token)
+                    .collect::<Vec<_>>(),
+                vec!["orientation:landscape "]
+            );
+            assert_eq!(
+                app.search_completions("-type:d")
+                    .into_iter()
+                    .map(|c| c.insert_token)
+                    .collect::<Vec<_>>(),
+                vec!["-type:dir "]
+            );
+            assert_eq!(
+                app.search_completions("status:")
+                    .into_iter()
+                    .map(|c| c.insert_token)
+                    .collect::<Vec<_>>(),
+                vec!["status:present ", "status:missing "]
+            );
+            assert_eq!(
+                app.search_completions("is:du")
+                    .into_iter()
+                    .map(|c| c.insert_token)
+                    .collect::<Vec<_>>(),
+                vec!["is:duplicate "]
+            );
+            // ext: ranks by frequency and filters by suffix
+            assert_eq!(
+                app.search_completions("ext:p")
+                    .into_iter()
+                    .map(|c| c.insert_token)
+                    .collect::<Vec<_>>(),
+                vec!["ext:png ", "ext:pdf "]
+            );
+
+            // Alias matching shows canonical tag path with alias hint and inserts canonical tag
+            let alias_hits = app.search_completions("per");
+            assert_eq!(alias_hits[0].insert_token, "#drums ");
+            assert!(alias_hits[0].label.contains("perc"));
+
+            // Trailing-token cursor navigation & accept
+            app.search_input
+                .update(cx, |s, cx| s.set_value("foo ext:p", window, cx));
+            app.move_search_completion_cursor(1, cx);
+            assert_eq!(app.search_completion_cursor, Some(0));
+            app.move_search_completion_cursor(1, cx);
+            assert_eq!(app.search_completion_cursor, Some(1));
+            assert!(app.accept_search_completion(window, cx));
+            assert_eq!(app.search_input.read(cx).value().as_ref(), "foo ext:pdf ");
+            assert_eq!(app.search_completion_cursor, None);
+        });
+    });
+}
