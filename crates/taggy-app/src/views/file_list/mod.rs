@@ -12,7 +12,7 @@ use taggy_core::EntryKind;
 use crate::model::ViewMode;
 use crate::preview::PreviewKind;
 use crate::state::TaggyApp;
-use crate::theme::ThemePalette;
+use crate::theme::{GRID_GAP, ThemePalette};
 use crate::views::icons::{FILE_CODE_ICON_SVG, IMAGE_ICON_SVG, WAVEFORM_ICON_SVG};
 
 pub(super) const MAX_LIST_TAGS: usize = 3;
@@ -21,6 +21,54 @@ pub(super) const LIST_HEADER_H: f32 = 22.0;
 pub(super) const LIST_SIZE_COL_W: f32 = 58.0;
 pub(super) const LIST_MODIFIED_COL_W: f32 = 112.0;
 pub(super) const LIST_MIN_NAME_COL_W: f32 = 150.0;
+
+/// Single source of truth for grid card vertical geometry: `(thumb_h, card_h, row_h)`.
+pub(crate) fn grid_card_metrics(grid_cell_w: f32) -> (f32, f32, f32) {
+    let thumb_h = (grid_cell_w * 0.68).round().max(80.0);
+    let card_h = thumb_h + GRID_FOOTER_H;
+    let row_h = card_h + GRID_GAP;
+    (thumb_h, card_h, row_h)
+}
+
+/// Renders the translucent rubber-band selection rectangle inside the file canvas.
+pub(super) fn render_marquee_overlay(
+    app: &TaggyApp,
+    p: ThemePalette,
+) -> Option<gpui_kit::AnyElement> {
+    let m = app.marquee.as_ref()?;
+    if !m.active {
+        return None;
+    }
+    let bounds = app.file_canvas_bounds.get()?;
+    let ox: f32 = bounds.origin.x.into();
+    let oy: f32 = bounds.origin.y.into();
+    let cw: f32 = bounds.size.width.into();
+    let ch: f32 = bounds.size.height.into();
+    let x0 = (f32::from(m.start.x) - ox).clamp(0.0, cw);
+    let y0 = (f32::from(m.start.y) - oy).clamp(0.0, ch);
+    let x1 = (f32::from(m.cur.x) - ox).clamp(0.0, cw);
+    let y1 = (f32::from(m.cur.y) - oy).clamp(0.0, ch);
+    let left = x0.min(x1);
+    let top = y0.min(y1);
+    let width = (x1 - x0).abs();
+    let height = (y1 - y0).abs();
+    if width < 1.0 && height < 1.0 {
+        return None;
+    }
+    Some(
+        div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .h(px(height))
+            .rounded(px(2.0))
+            .bg(p.accent_subtle)
+            .border_1()
+            .border_color(p.accent)
+            .into_any_element(),
+    )
+}
 pub fn render_main_pane(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     if app.workspace.is_none() {
         return empty::render_empty_or_uninitialized(app, cx).into_any_element();

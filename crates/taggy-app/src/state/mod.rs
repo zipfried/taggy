@@ -31,6 +31,8 @@ pub use crate::state_modals::{QuickJumpItem, QuickTagCandidate};
 #[cfg(test)]
 pub use preview::CachedThumb;
 pub use preview::PreviewState;
+#[cfg(test)]
+pub use selection::{MarqueeRect, marquee_intersecting_grid, marquee_intersecting_list};
 
 use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs};
 use crate::model::{
@@ -92,6 +94,17 @@ impl Default for LightboxState {
 pub const MAX_THUMB_CACHE: usize = 1_500;
 pub const MAX_FAILED_THUMBS: usize = 512;
 pub(super) const MAX_QUEUED_THUMBS: usize = 256;
+pub const MAX_NAV_HISTORY: usize = 64;
+pub const MARQUEE_DRAG_THRESHOLD: f32 = 4.0;
+
+#[derive(Debug, Clone)]
+pub struct MarqueeState {
+    pub start: gpui_kit::Point<gpui_kit::Pixels>,
+    pub cur: gpui_kit::Point<gpui_kit::Pixels>,
+    pub active: bool,
+    pub additive: bool,
+    pub base_selection: HashSet<ItemKey>,
+}
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 pub const WATCHER_RESCAN_COOLDOWN: Duration = Duration::from_secs(4);
 pub const FLASH_INFO_DURATION: Duration = Duration::from_millis(3500);
@@ -180,6 +193,8 @@ pub struct TaggyApp {
     pub expanded_dirs: HashSet<String>,
     pub active_dir: Option<String>,
     pub dir_recursive: bool,
+    pub nav_back: Vec<Option<String>>,
+    pub nav_forward: Vec<Option<String>>,
 
     pub index: IndexStore,
     /// Test-compatibility mirror for existing unit tests that write `app.path_index = vec![...]`.
@@ -216,6 +231,12 @@ pub struct TaggyApp {
     pub focused_index: Option<usize>,
     pub anchor_index: Option<usize>,
     pub selection_anchor: Option<String>,
+    pub marquee: Option<MarqueeState>,
+    pub file_canvas_bounds:
+        std::rc::Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
+    pub item_mouse_down_pos:
+        std::rc::Rc<std::cell::Cell<Option<gpui_kit::Point<gpui_kit::Pixels>>>>,
+    pub quick_tag_dir_target: Option<String>,
     pub missing_count: usize,
 
     pub sidebar_visible: bool,
@@ -480,6 +501,8 @@ impl TaggyApp {
             expanded_dirs: HashSet::new(),
             active_dir: None,
             dir_recursive: true,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
 
             index: IndexStore::default(),
             #[cfg(test)]
@@ -522,6 +545,10 @@ impl TaggyApp {
             focused_index: None,
             anchor_index: None,
             selection_anchor: None,
+            marquee: None,
+            file_canvas_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            item_mouse_down_pos: std::rc::Rc::new(std::cell::Cell::new(None)),
+            quick_tag_dir_target: None,
             missing_count: 0,
 
             sidebar_visible: ui_prefs.sidebar_visible,
@@ -900,6 +927,7 @@ impl TaggyApp {
         if self.view_mode != mode {
             self.view_mode = mode;
             self.zoom_dragging = false;
+            self.marquee = None;
             self.save_ui_prefs();
             cx.notify();
         }

@@ -56,6 +56,7 @@ impl TaggyApp {
         let placeholder = modal_placeholder(&kind);
         self.modal = kind;
         self.context_menu = None;
+        self.quick_tag_dir_target = None;
         self.modal_cursor = 0;
         self.modal_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
@@ -80,6 +81,7 @@ impl TaggyApp {
             return;
         }
         self.modal = ModalKind::None;
+        self.quick_tag_dir_target = None;
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -264,7 +266,7 @@ impl TaggyApp {
         match item {
             QuickJumpItem::Path { rel_path, .. } => {
                 let parent = taggy_core::path::rel_parent(&rel_path).map(ToString::to_string);
-                self.active_dir = parent;
+                self.record_nav_transition(parent);
                 self.preview.cancel_pending_thumbs();
                 self.refresh_items(cx);
 

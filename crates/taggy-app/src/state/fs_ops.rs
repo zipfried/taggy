@@ -20,11 +20,7 @@ impl TaggyApp {
             return;
         }
         if item.kind == EntryKind::Dir {
-            self.active_dir = Some(item.rel_path);
-            self.preview.cancel_pending_thumbs();
-            self.refresh_items(cx);
-            self.sync_watcher_dirs(cx);
-            cx.notify();
+            self.set_active_dir(Some(item.rel_path), cx);
             return;
         }
         let abs = crate::platform::display_path(&join_rel_path(ws.root(), &item.rel_path));
@@ -180,11 +176,26 @@ impl TaggyApp {
                 let failed = purge_failed + trash_failed;
                 let last_err = last_trash_err.or(last_purge_err);
                 if trashed > 0 || purged > 0 {
+                    let mut reset_active_dir = None;
                     for rel in &removed_paths {
                         app.index.remove(rel);
                         app.index.invalidate_media_caches(rel);
                         app.preview.invalidate_path(rel);
+                        if let Some(cur) = app.active_dir.as_deref() {
+                            let prefix = format!("{rel}/");
+                            if cur == rel || cur.starts_with(&prefix) {
+                                reset_active_dir = Some(
+                                    taggy_core::path::rel_parent(rel).map(ToString::to_string),
+                                );
+                            }
+                        }
                     }
+                    if let Some(next_dir) = reset_active_dir {
+                        app.record_nav_transition(next_dir);
+                        app.preview.cancel_pending_thumbs();
+                        app.reload_root_dirs(cx);
+                    }
+                    app.reload_active_dir_children(cx);
                     app.reconcile_now(cx);
                     app.refresh_all(cx);
                 }

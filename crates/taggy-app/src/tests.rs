@@ -3432,3 +3432,222 @@ fn wp5_detect_external_tools_reports_expected_entries() {
     assert!(status.tools.iter().any(|t| t.name == "ffprobe"));
     assert!(status.available_count() <= status.total_count());
 }
+
+#[gpui_kit::test]
+fn a1_escape_clears_selection_and_respects_overlay_priority(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+    std::fs::write(dir.path().join("c.txt"), b"c").unwrap();
+    taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, cx_handle) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    cx_handle.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            assert_eq!(app.items.len(), 3);
+            app.select_all(cx);
+            assert_eq!(app.selected_keys.len(), 3);
+
+            // Context menu takes precedence over clearing selection.
+            app.open_context_menu(
+                crate::model::ContextMenuTarget::CanvasEmpty,
+                gpui_kit::point(gpui_kit::px(10.0), gpui_kit::px(10.0)),
+                cx,
+            );
+            app.handle_escape(window, cx);
+            assert!(app.context_menu.is_none());
+            assert_eq!(app.selected_keys.len(), 3);
+
+            // Next Escape clears selection cleanly.
+            app.handle_escape(window, cx);
+            assert!(app.selected_keys.is_empty());
+            assert_eq!(app.focused_index, None);
+            assert_eq!(app.anchor_index, None);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn a1_extend_horizontal_in_grid_and_noop_in_list(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        std::fs::write(dir.path().join(name), name.as_bytes()).unwrap();
+    }
+    taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        app.grid_cols = 3;
+        app.set_view_mode(crate::model::ViewMode::Grid, cx);
+        app.select_row(1, false, false, cx);
+        assert_eq!(app.selected_keys.len(), 1);
+
+        // Extend right twice: indices 1..=3
+        app.extend_horizontal(1, cx);
+        app.extend_horizontal(1, cx);
+        assert_eq!(app.focused_index, Some(3));
+        assert_eq!(app.selected_keys.len(), 3);
+
+        // Extend left shrinks back toward anchor (1..=2)
+        app.extend_horizontal(-1, cx);
+        assert_eq!(app.focused_index, Some(2));
+        assert_eq!(app.selected_keys.len(), 2);
+
+        // Extend left past anchor flips selection range (0..=1)
+        app.extend_horizontal(-1, cx);
+        app.extend_horizontal(-1, cx);
+        assert_eq!(app.focused_index, Some(0));
+        assert_eq!(app.selected_keys.len(), 2);
+
+        // List mode: extend_horizontal is a no-op
+        app.set_view_mode(crate::model::ViewMode::List, cx);
+        app.extend_horizontal(1, cx);
+        assert_eq!(app.focused_index, Some(0));
+        assert_eq!(app.selected_keys.len(), 2);
+    });
+}
+
+#[gpui_kit::test]
+fn a1_nav_history_back_forward_cap_and_reset(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let dir2 = tempdir().unwrap();
+    for sub in ["a", "a/sub", "b", "c"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    taggy_core::Workspace::init_and_open(dir2.path()).unwrap();
+
+    let app = setup(cx, Some(dir.path().to_path_buf()));
+    app.update(cx, |app, cx| {
+        assert_eq!(app.active_dir, None);
+        assert!(app.nav_back.is_empty());
+        assert!(app.nav_forward.is_empty());
+
+        app.set_active_dir(Some("a".to_string()), cx);
+        app.set_active_dir(Some("a".to_string()), cx); // duplicate skipped
+        assert_eq!(app.nav_back, vec![None]);
+
+        app.set_active_dir(Some("a/sub".to_string()), cx);
+        assert_eq!(app.nav_back, vec![None, Some("a".to_string())]);
+
+        // Back twice
+        app.nav_back(cx);
+        assert_eq!(app.active_dir.as_deref(), Some("a"));
+        assert_eq!(app.nav_forward, vec![Some("a/sub".to_string())]);
+
+        app.nav_back(cx);
+        assert_eq!(app.active_dir, None);
+        assert_eq!(
+            app.nav_forward,
+            vec![Some("a/sub".to_string()), Some("a".to_string())]
+        );
+
+        // Forward once
+        app.nav_forward(cx);
+        assert_eq!(app.active_dir.as_deref(), Some("a"));
+
+        // Fresh navigation clears forward stack
+        app.set_active_dir(Some("b".to_string()), cx);
+        assert!(app.nav_forward.is_empty());
+        assert_eq!(app.nav_back, vec![None, Some("a".to_string())]);
+
+        // Bounded history cap
+        for i in 0..(crate::state::MAX_NAV_HISTORY + 10) {
+            app.record_nav_transition(Some(format!("d{i}")));
+        }
+        assert_eq!(app.nav_back.len(), crate::state::MAX_NAV_HISTORY);
+
+        // Workspace switch resets history cleanly
+        app.open_workspace_path(dir2.path(), cx);
+        assert!(app.nav_back.is_empty());
+        assert!(app.nav_forward.is_empty());
+    });
+}
+
+#[test]
+fn a1_marquee_intersection_list_and_grid() {
+    use crate::state::{MarqueeRect, marquee_intersecting_grid, marquee_intersecting_list};
+
+    // List: rows of 28px height, unscrolled
+    let r = MarqueeRect::from_points((10.0, 60.0), (50.0, 30.0)); // reversed drag
+    assert_eq!(marquee_intersecting_list(r, 10, 28.0, 0.0), vec![1, 2]);
+
+    // List scrolled down by 56px (2 rows)
+    assert_eq!(marquee_intersecting_list(r, 10, 28.0, 56.0), vec![3, 4]);
+
+    // List drag entirely below last row
+    let below = MarqueeRect::from_points((0.0, 400.0), (100.0, 500.0));
+    assert!(marquee_intersecting_list(below, 5, 28.0, 0.0).is_empty());
+
+    // Zero-size rect returns nothing
+    let empty = MarqueeRect::from_points((10.0, 10.0), (10.0, 50.0));
+    assert!(marquee_intersecting_list(empty, 10, 28.0, 0.0).is_empty());
+
+    // Grid: 3 cols, inner_w = 316 (3 cells of 100px + 2 gaps of 8px), card_h = 120, pad = 8
+    // Row 0 y=[8..128], Row 1 y=[136..256]; Col 0 x=[8..108], Col 1 x=[116..216], Col 2 x=[224..324]
+    let g_rect = MarqueeRect::from_points((120.0, 100.0), (260.0, 180.0));
+    assert_eq!(
+        marquee_intersecting_grid(g_rect, 5, 3, 316.0, 120.0, 8.0, 8.0, 8.0, 0.0),
+        vec![1, 2, 4]
+    );
+
+    // Drag only inside the gap between row 0 (ends at 128) and row 1 (starts at 136)
+    let gap_rect = MarqueeRect::from_points((10.0, 129.0), (300.0, 135.0));
+    assert!(marquee_intersecting_grid(gap_rect, 6, 3, 316.0, 120.0, 8.0, 8.0, 8.0, 0.0).is_empty());
+}
+
+#[gpui_kit::test]
+fn a1_quick_tag_for_dir_does_not_clobber_file_selection(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), b"note").unwrap();
+    std::fs::create_dir_all(dir.path().join("photos")).unwrap();
+    taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, cx_handle) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    cx_handle.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let note_idx = app
+                .items
+                .iter()
+                .position(|i| i.rel_path == "note.txt")
+                .unwrap();
+            app.select_row(note_idx, false, false, cx);
+            assert_eq!(app.selected_keys.len(), 1);
+
+            app.open_quick_tag_for_dir("photos".to_string(), window, cx);
+            assert_eq!(
+                app.quick_tag_targets()
+                    .iter()
+                    .map(|(_, r, _)| r.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["photos"]
+            );
+
+            app.apply_quick_tag_text("album", cx);
+            let ws = app.workspace.as_ref().unwrap();
+            assert!(ws.state().present_path_to_entry.contains_key("photos"));
+            assert!(!ws.state().present_path_to_entry.contains_key("note.txt"));
+
+            app.close_modal(window, cx);
+            assert!(app.quick_tag_dir_target.is_none());
+            assert_eq!(app.selected_keys.len(), 1);
+            assert_eq!(
+                app.quick_tag_targets()
+                    .iter()
+                    .map(|(_, r, _)| r.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["note.txt"]
+            );
+        });
+    });
+}

@@ -1,11 +1,13 @@
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
-    Context, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, uniform_list,
+    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    uniform_list,
 };
 
-use crate::model::{ContextMenuTarget, DragEntries};
+use crate::model::{ContextMenuTarget, DragEntries, InlineEditState};
 use crate::state::TaggyApp;
 use crate::theme::{ROW_H, ThemePalette};
 use crate::views::components::empty_state;
@@ -215,17 +217,45 @@ pub(super) fn render_folders_section(
                                                 }),
                                             )
                                             .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(px(12.5))
-                                                    .text_color(if is_active {
-                                                        p.text_primary
-                                                    } else {
-                                                        p.text_secondary
-                                                    })
-                                                    .truncate()
-                                                    .child(row.name),
+                                                if matches!(
+                                                    &this.inline_edit,
+                                                    Some(InlineEditState::RenamePath(r)) if r == &rel
+                                                ) {
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px_1()
+                                                        .rounded(px(3.0))
+                                                        .bg(p.canvas)
+                                                        .border_1()
+                                                        .border_color(p.accent)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                            },
+                                                        )
+                                                        .child(
+                                                            Input::new(&this.inline_edit_input)
+                                                                .appearance(false)
+                                                                .small()
+                                                                .text_size(px(12.5)),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(12.5))
+                                                        .text_color(if is_active {
+                                                            p.text_primary
+                                                        } else {
+                                                            p.text_secondary
+                                                        })
+                                                        .truncate()
+                                                        .child(row.name)
+                                                        .into_any_element()
+                                                },
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.set_active_dir(Some(rel.clone()), cx);

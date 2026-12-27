@@ -101,6 +101,7 @@ pub enum ContextMenuTarget {
     TagSidebarEmpty,
     Dir(String),
     Entry(taggy_core::BrowseItem),
+    CanvasEmpty,
 }
 
 #[derive(Debug, Clone)]

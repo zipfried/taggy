@@ -17,8 +17,8 @@ mod views;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, ParentElement, Render, Styled, TaskExt, Window, WindowBounds, WindowOptions,
-    bounds, div, point, prelude::FluentBuilder, px, size,
+    MouseMoveEvent, NavigationDirection, ParentElement, Render, Styled, TaskExt, Window,
+    WindowBounds, WindowOptions, bounds, div, point, prelude::FluentBuilder, px, size,
 };
 use model::ModalKind;
 use state::{ResizeSide, TaggyApp};
@@ -264,20 +264,24 @@ impl Render for TaggyApp {
                 this.reconcile_now(cx);
             }))
             .on_action(cx.listener(|this, _: &actions::CloseModal, window, cx| {
-                if this.modal != ModalKind::None {
-                    this.close_modal(window, cx);
-                } else if this.inline_edit.is_some() {
-                    this.cancel_inline_edit(window, cx);
-                } else if this.active_popover != model::ActivePopover::None {
-                    this.close_active_popover(window, cx);
-                } else if this.settings_open {
-                    this.close_settings(window, cx);
-                } else if this.lightbox.open {
-                    this.close_lightbox(cx);
-                } else {
-                    this.close_modal(window, cx);
-                }
+                this.handle_escape(window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| {
+                    if this.modal == ModalKind::None && this.workspace.is_some() {
+                        this.nav_back(cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| {
+                    if this.modal == ModalKind::None && this.workspace.is_some() {
+                        this.nav_forward(cx);
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.active_resize.is_some() {
                     this.update_resize(ev.position.x.into(), cx);
@@ -287,6 +291,12 @@ impl Render for TaggyApp {
                     } else {
                         this.finish_zoom_drag(cx);
                     }
+                } else if this.marquee.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.update_marquee(ev.position, cx);
+                    } else {
+                        this.finish_marquee(cx);
+                    }
                 }
             }))
             .on_mouse_up(
@@ -294,6 +304,7 @@ impl Render for TaggyApp {
                 cx.listener(|this, _, _, cx| {
                     this.finish_resize(cx);
                     this.finish_zoom_drag(cx);
+                    this.finish_marquee(cx);
                 }),
             )
             .on_mouse_up_out(
@@ -301,6 +312,7 @@ impl Render for TaggyApp {
                 cx.listener(|this, _, _, cx| {
                     this.finish_resize(cx);
                     this.finish_zoom_drag(cx);
+                    this.finish_marquee(cx);
                 }),
             )
             .relative()
@@ -338,6 +350,24 @@ impl Render for TaggyApp {
                     }))
                     .on_action(cx.listener(|this, _: &actions::ExtendDown, _, cx| {
                         this.extend_vertical(1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::ExtendLeft, _, cx| {
+                        this.extend_horizontal(-1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::ExtendRight, _, cx| {
+                        this.extend_horizontal(1, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::NavBack, _, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
+                        this.nav_back(cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &actions::NavForward, _, cx| {
+                        if this.inline_edit.is_some() {
+                            return;
+                        }
+                        this.nav_forward(cx);
                     }))
                     .on_action(cx.listener(|this, _: &actions::MoveHome, _, cx| {
                         this.move_to_edge(false, cx);

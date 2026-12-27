@@ -63,6 +63,10 @@ impl TaggyApp {
         self.tag_colors.clear();
         self.recent_tags.clear();
         self.active_dir = None;
+        self.nav_back.clear();
+        self.nav_forward.clear();
+        self.marquee = None;
+        self.quick_tag_dir_target = None;
         self.selected_keys.clear();
         self.focused_index = None;
         self.anchor_index = None;

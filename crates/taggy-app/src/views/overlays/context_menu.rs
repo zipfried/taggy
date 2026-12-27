@@ -189,8 +189,12 @@ pub fn render_context_menu(
         ContextMenuTarget::Dir(rel_path) => {
             let rel_open = rel_path.clone();
             let rel_new = rel_path.clone();
+            let rel_tag = rel_path.clone();
+            let rel_rename = rel_path.clone();
+            let dir_name = taggy_core::path::rel_name(&rel_path).to_string();
             let rel_reveal = rel_path.clone();
-            let rel_copy = rel_path;
+            let rel_copy = rel_path.clone();
+            let rel_trash = rel_path;
             let el = div()
                 .flex()
                 .flex_col()
@@ -223,6 +227,32 @@ pub fn render_context_menu(
                                 parent_dir: rel_new.clone(),
                             },
                             "",
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-dir-tag",
+                    "Tag…",
+                    None,
+                    false,
+                    p,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_quick_tag_for_dir(rel_tag.clone(), window, cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-dir-rename",
+                    "Rename",
+                    None,
+                    false,
+                    p,
+                    cx.listener(move |this, _, window, cx| {
+                        this.start_inline_edit(
+                            InlineEditState::RenamePath(rel_rename.clone()),
+                            &dir_name,
                             window,
                             cx,
                         );
@@ -264,8 +294,56 @@ pub fn render_context_menu(
                         }
                     }),
                 ))
+                .child(menu_separator(p))
+                .child(menu_item(
+                    "cm-dir-trash",
+                    "Trash",
+                    None,
+                    true,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.execute_trash_and_purge(vec![rel_trash.clone()], Vec::new(), cx);
+                    }),
+                ))
                 .into_any_element();
-            (4, 1, el)
+            (7, 2, el)
+        }
+        ContextMenuTarget::CanvasEmpty => {
+            let new_folder_kbd = format!("{MOD}Shift+N");
+            let refresh_kbd = format!("{MOD}R");
+            let el = div()
+                .flex()
+                .flex_col()
+                .child(menu_item(
+                    "cm-canvas-new-folder",
+                    "New Folder",
+                    Some((new_folder_kbd, mono_font.clone())),
+                    false,
+                    p,
+                    cx.listener(|this, _, window, cx| {
+                        let parent_dir = this.active_dir.clone().unwrap_or_default();
+                        this.start_inline_edit(
+                            InlineEditState::NewFolder { parent_dir },
+                            "",
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(menu_item(
+                    "cm-canvas-refresh",
+                    "Refresh",
+                    Some((refresh_kbd, mono_font)),
+                    false,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.reconcile_now(cx);
+                    }),
+                ))
+                .into_any_element();
+            (2, 0, el)
         }
         ContextMenuTarget::Entry(entry) => {
             let rel = entry.rel_path.clone();
@@ -364,9 +442,13 @@ pub fn render_context_menu(
                     .into_any_element();
                 (4, 1, el)
             } else {
+                let show_open = !multi && !is_missing;
                 let show_rename = !multi;
                 let show_reveal = !multi && !is_missing;
                 let mut item_count = 4usize;
+                if show_open {
+                    item_count += 1;
+                }
                 if show_rename {
                     item_count += 1;
                 }
@@ -377,6 +459,19 @@ pub fn render_context_menu(
                 let el = div()
                     .flex()
                     .flex_col()
+                    .when(show_open, |el| {
+                        el.child(menu_item(
+                            "cm-ent-open",
+                            "Open",
+                            Some(("Enter".to_string(), mono_font.clone())),
+                            false,
+                            p,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_context_menu(cx);
+                                this.open_selected_entry(cx);
+                            }),
+                        ))
+                    })
                     .child(menu_item(
                         "cm-ent-tag",
                         tag_label,

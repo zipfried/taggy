@@ -7,7 +7,8 @@ use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
     AppContext, ClickEvent, Context, ExternalDragPayload, FileDragPaths, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, rgba, uniform_list,
+    StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px, rgba,
+    uniform_list,
 };
 use taggy_core::{EntryKind, EntryStatus, SortOrder, path::join_rel_path};
 
@@ -22,7 +23,7 @@ use crate::views::components::{tag_pill, text_tooltip};
 use super::empty::render_no_items_state;
 use super::{
     LIST_HEADER_H, LIST_MIN_NAME_COL_W, LIST_MODIFIED_COL_W, LIST_SIZE_COL_W, MAX_LIST_TAGS,
-    entry_icon,
+    entry_icon, render_marquee_overlay,
 };
 #[derive(Clone, Copy, Debug)]
 struct ListColumns {
@@ -260,17 +261,74 @@ pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -
             )
         })
         .when(is_empty && !new_folder_inline, |el| {
-            el.child(render_no_items_state(browse_mode, cx))
+            el.child(
+                div()
+                    .id("file-list-empty-canvas")
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::CanvasEmpty,
+                                ev.position,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(render_no_items_state(browse_mode, cx)),
+            )
         })
         .when(!is_empty, |el| {
             let root_for_rows = ws_root.clone();
             let mono_for_rows = mono_font.clone();
+            let canvas_bounds = app.file_canvas_bounds.clone();
+            let marquee_overlay = render_marquee_overlay(app, p);
             el.child(
                 div()
+                    .id("file-list-canvas")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            if this.item_mouse_down_pos.take() == Some(ev.position) {
+                                return;
+                            }
+                            let additive = ev.modifiers.shift
+                                || ev.modifiers.control
+                                || ev.modifiers.platform;
+                            this.start_marquee(ev.position, additive, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::CanvasEmpty,
+                                ev.position,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                canvas_bounds.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(
                         uniform_list(
                             "file-list",
@@ -404,6 +462,15 @@ pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -
                                                     s.bg(p.control_hover)
                                                 }
                                             })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    |this, ev: &MouseDownEvent, _, _| {
+                                                        this.item_mouse_down_pos
+                                                            .set(Some(ev.position));
+                                                    },
+                                                ),
+                                            )
                                             .on_mouse_down(
                                                 MouseButton::Right,
                                                 cx.listener(
@@ -741,6 +808,7 @@ pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -
                         .size_full()
                         .track_scroll(&app.list_scroll),
                     )
+                    .when_some(marquee_overlay, |el, ov| el.child(ov))
                     .vertical_scrollbar(&app.list_scroll),
             )
         })

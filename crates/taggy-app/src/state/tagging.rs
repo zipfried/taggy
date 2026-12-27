@@ -1,15 +1,63 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{Context, Pixels, Window};
-use taggy_core::{DeleteTagMode, EntryId, EntryKind, EntryStatus, TagId, TagRecord};
+use taggy_core::{BrowseItem, DeleteTagMode, EntryId, EntryKind, EntryStatus, TagId, TagRecord};
 
 use super::TaggyApp;
 use crate::model::{
-    ActivePopover, ContextMenuState, ContextMenuTarget, FlashSeverity, InlineEditState,
+    ActivePopover, ContextMenuState, ContextMenuTarget, FlashSeverity, InlineEditState, ModalKind,
     SidebarMode, SidebarTagRow, ViewMode,
 };
 
 impl TaggyApp {
+    pub fn open_quick_tag_for_dir(
+        &mut self,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_modal(ModalKind::QuickTag, "", window, cx);
+        self.quick_tag_dir_target = Some(rel_path);
+        cx.notify();
+    }
+
+    fn quick_tag_dir_browse_item(&self, rel_path: &str) -> BrowseItem {
+        let entry_id = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.state().present_path_to_entry.get(rel_path).copied());
+        let explicit_tags = entry_id
+            .zip(self.workspace.as_ref())
+            .map(|(eid, ws)| ws.entry_explicit_tags(eid))
+            .unwrap_or_default();
+        BrowseItem {
+            entry_id,
+            rel_path: rel_path.to_string(),
+            kind: EntryKind::Dir,
+            status: EntryStatus::Present,
+            size: None,
+            mtime_ms: None,
+            explicit_tags,
+        }
+    }
+
+    pub fn quick_tag_targets(&self) -> Vec<(Option<EntryId>, String, EntryKind)> {
+        if let Some(rel) = self.quick_tag_dir_target.as_deref() {
+            let entry_id = self
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.state().present_path_to_entry.get(rel).copied());
+            return vec![(entry_id, rel.to_string(), EntryKind::Dir)];
+        }
+        self.selected_or_focused_targets()
+    }
+
+    fn quick_tag_browse_items(&self) -> Vec<BrowseItem> {
+        if let Some(rel) = self.quick_tag_dir_target.as_deref() {
+            return vec![self.quick_tag_dir_browse_item(rel)];
+        }
+        self.selected_or_focused_browse_items()
+    }
     pub fn open_color_popover(
         &mut self,
         tag_id: TagId,
@@ -69,6 +117,10 @@ impl TaggyApp {
             InlineEditState::RenamePath(rel) => {
                 if let Some(idx) = self.items.iter().position(|i| &i.rel_path == rel) {
                     self.scroll_to_item_index(idx, cx);
+                }
+                if let Some(dir_idx) = self.dir_rows.iter().position(|r| &r.rel_path == rel) {
+                    self.dir_scroll
+                        .scroll_to_item(dir_idx, gpui_kit::ScrollStrategy::Nearest);
                 }
             }
             InlineEditState::NewFolder { .. } => {
@@ -148,6 +200,27 @@ impl TaggyApp {
                             self.preview.invalidate_path(&old_rel);
                             self.preview.invalidate_path(&new_rel);
                             let old_prefix = format!("{old_rel}/");
+                            if let Some(cur) = self.active_dir.clone() {
+                                if cur == old_rel {
+                                    self.active_dir = Some(new_rel.clone());
+                                } else if let Some(rest) = cur.strip_prefix(&old_prefix) {
+                                    self.active_dir = Some(format!("{new_rel}/{rest}"));
+                                }
+                            }
+                            let updated_expanded: HashSet<String> = self
+                                .expanded_dirs
+                                .drain()
+                                .map(|d| {
+                                    if d == old_rel {
+                                        new_rel.clone()
+                                    } else if let Some(rest) = d.strip_prefix(&old_prefix) {
+                                        format!("{new_rel}/{rest}")
+                                    } else {
+                                        d
+                                    }
+                                })
+                                .collect();
+                            self.expanded_dirs = updated_expanded;
                             if self
                                 .preview
                                 .rel_path
@@ -156,6 +229,7 @@ impl TaggyApp {
                             {
                                 self.preview.rel_path = None;
                             }
+                            self.reload_root_dirs(cx);
                             self.reload_active_dir_children(cx);
                             self.refresh_all(cx);
                         }
@@ -336,7 +410,7 @@ impl TaggyApp {
         if parts.is_empty() {
             return;
         }
-        let targets = self.selected_or_focused_targets();
+        let targets = self.quick_tag_targets();
         let Some(ws) = &mut self.workspace else {
             return;
         };
@@ -614,7 +688,7 @@ impl TaggyApp {
     /// Returns `(tag_record, count_on_targets, total_targets)` in library order
     /// for all explicit tags present on at least one selected/focused entry.
     pub fn quick_tag_selection_tags(&self) -> Vec<(TagRecord, usize, usize)> {
-        let targets = self.selected_or_focused_browse_items();
+        let targets = self.quick_tag_browse_items();
         let total = targets.len();
         if total == 0 {
             return Vec::new();
@@ -640,7 +714,7 @@ impl TaggyApp {
     }
 
     pub fn apply_tag_to_selected(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
-        let targets = self.selected_or_focused_targets();
+        let targets = self.quick_tag_targets();
         if targets.is_empty() {
             return;
         }
@@ -707,7 +781,7 @@ impl TaggyApp {
 
     pub fn untag_selected_entries(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
         let targets: Vec<EntryId> = self
-            .selected_or_focused_browse_items()
+            .quick_tag_browse_items()
             .into_iter()
             .filter_map(|item| {
                 item.explicit_tags
@@ -751,7 +825,7 @@ impl TaggyApp {
 
     pub fn promote_selected_entries_tag(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
         let targets: Vec<EntryId> = self
-            .selected_or_focused_browse_items()
+            .quick_tag_browse_items()
             .into_iter()
             .filter_map(|item| {
                 item.explicit_tags

@@ -7,7 +7,7 @@ use taggy_core::{
     list_child_dirs_with_children, path::join_rel_path, read_dir_raw,
 };
 
-use super::TaggyApp;
+use super::{MAX_NAV_HISTORY, TaggyApp};
 use crate::model::{
     FlashSeverity, TagFilterChip, build_dir_tree_rows, build_sidebar_tag_rows,
     build_tag_library_order, shortest_display_tag_path,
@@ -552,7 +552,7 @@ impl TaggyApp {
     pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_chips.clear();
         self.special_terms.clear();
-        self.active_dir = None;
+        self.record_nav_transition(None);
         self.last_query_warning = None;
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -561,11 +561,24 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub(crate) fn record_nav_transition(&mut self, next: Option<String>) {
+        if self.active_dir == next {
+            return;
+        }
+        if self.nav_back.len() >= MAX_NAV_HISTORY {
+            self.nav_back.remove(0);
+        }
+        self.nav_back.push(self.active_dir.clone());
+        self.nav_forward.clear();
+        self.active_dir = next;
+        self.marquee = None;
+    }
+
     pub fn set_active_dir(&mut self, dir: Option<String>, cx: &mut Context<Self>) {
         if self.active_dir == dir {
             return;
         }
-        self.active_dir = dir;
+        self.record_nav_transition(dir);
         self.preview.cancel_pending_thumbs();
         self.refresh_items(cx);
         self.sync_watcher_dirs(cx);
@@ -578,7 +591,35 @@ impl TaggyApp {
             .as_deref()
             .and_then(taggy_core::path::rel_parent)
             .map(ToString::to_string);
-        self.active_dir = next;
+        self.set_active_dir(next, cx);
+    }
+
+    pub fn nav_back(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.nav_back.pop() else {
+            return;
+        };
+        if self.nav_forward.len() >= MAX_NAV_HISTORY {
+            self.nav_forward.remove(0);
+        }
+        self.nav_forward.push(self.active_dir.clone());
+        self.active_dir = target;
+        self.marquee = None;
+        self.preview.cancel_pending_thumbs();
+        self.refresh_items(cx);
+        self.sync_watcher_dirs(cx);
+        cx.notify();
+    }
+
+    pub fn nav_forward(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.nav_forward.pop() else {
+            return;
+        };
+        if self.nav_back.len() >= MAX_NAV_HISTORY {
+            self.nav_back.remove(0);
+        }
+        self.nav_back.push(self.active_dir.clone());
+        self.active_dir = target;
+        self.marquee = None;
         self.preview.cancel_pending_thumbs();
         self.refresh_items(cx);
         self.sync_watcher_dirs(cx);

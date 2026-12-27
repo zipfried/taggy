@@ -8,7 +8,7 @@ use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::{
     AppContext, ClickEvent, Context, ExternalDragPayload, FileDragPaths, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, StyledImage, canvas, div, img, prelude::FluentBuilder, px,
     uniform_list,
 };
 use taggy_core::{EntryKind, EntryStatus, path::join_rel_path};
@@ -22,7 +22,7 @@ use crate::theme::{GRID_GAP, ROW_H, palette, tag_color_for};
 use crate::views::components::text_tooltip;
 
 use super::empty::render_no_items_state;
-use super::{GRID_FOOTER_H, entry_icon, mini_waveform_glyph};
+use super::{entry_icon, grid_card_metrics, mini_waveform_glyph, render_marquee_overlay};
 pub(super) fn render_thumbnail_grid(
     app: &mut TaggyApp,
     cx: &mut Context<TaggyApp>,
@@ -37,9 +37,7 @@ pub(super) fn render_thumbnail_grid(
     } else {
         5
     };
-    let thumb_h = (cell_w * 0.68).round().max(80.0);
-    let card_h = thumb_h + GRID_FOOTER_H;
-    let row_h = card_h + GRID_GAP;
+    let (thumb_h, card_h, row_h) = grid_card_metrics(cell_w);
     let grid_cover = app.grid_cover;
     let mono_font = cx.theme().mono_font_family.clone();
     let browse_mode = app.is_browse_mode(cx);
@@ -88,15 +86,72 @@ pub(super) fn render_thumbnail_grid(
             )
         })
         .when(is_empty && !new_folder_inline, |el| {
-            el.child(render_no_items_state(browse_mode, cx))
-        })
-        .when(!is_empty, |el| {
             el.child(
                 div()
+                    .id("file-grid-empty-canvas")
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::CanvasEmpty,
+                                ev.position,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(render_no_items_state(browse_mode, cx)),
+            )
+        })
+        .when(!is_empty, |el| {
+            let canvas_bounds = app.file_canvas_bounds.clone();
+            let marquee_overlay = render_marquee_overlay(app, p);
+            el.child(
+                div()
+                    .id("file-grid-canvas")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            if this.item_mouse_down_pos.take() == Some(ev.position) {
+                                return;
+                            }
+                            let additive = ev.modifiers.shift
+                                || ev.modifiers.control
+                                || ev.modifiers.platform;
+                            this.start_marquee(ev.position, additive, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::CanvasEmpty,
+                                ev.position,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                canvas_bounds.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(
                         div()
                             .size_full()
@@ -300,6 +355,15 @@ pub(super) fn render_thumbnail_grid(
                                                                     s.bg(p.control_hover)
                                                                 }
                                                             })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    |this, ev: &MouseDownEvent, _, _| {
+                                                                        this.item_mouse_down_pos
+                                                                            .set(Some(ev.position));
+                                                                    },
+                                                                ),
+                                                            )
                                                             .on_mouse_down(
                                                                 MouseButton::Right,
                                                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -683,6 +747,7 @@ pub(super) fn render_thumbnail_grid(
                                 .track_scroll(&app.grid_scroll),
                             ),
                     )
+                    .when_some(marquee_overlay, |el, ov| el.child(ov))
                     .vertical_scrollbar(&app.grid_scroll),
             )
         })

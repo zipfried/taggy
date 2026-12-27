@@ -36,7 +36,7 @@ pub fn render_overlay(
         bool,
     ) = match &modal {
         ModalKind::QuickTag => {
-            let targets = app.selected_or_focused_targets();
+            let targets = app.quick_tag_targets();
             let count = targets.len();
             let (title, item_badge) = if count == 1 {
                 let name = taggy_core::path::rel_name(&targets[0].1).to_string();
