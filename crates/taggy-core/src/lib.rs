@@ -38,7 +38,8 @@ pub use reconciler::{
 };
 pub use scanner::{
     ScanReport, ScanStats, ScannedItem, scan_workspace_parallel,
-    scan_workspace_parallel_with_progress, scan_workspace_parallel_with_stats,
+    scan_workspace_parallel_with_controls, scan_workspace_parallel_with_progress,
+    scan_workspace_parallel_with_stats,
 };
 pub use undo::MAX_UNDO_STEPS;
 pub use watcher::{WatchEvent, WorkspaceWatcher};

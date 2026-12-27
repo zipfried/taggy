@@ -68,13 +68,26 @@ pub fn scan_workspace_parallel_with_progress(
     config: &WorkspaceConfig,
     progress: Option<&AtomicUsize>,
 ) -> Result<Vec<ScannedItem>> {
+    scan_workspace_parallel_with_controls(root, config, progress, None)
+}
+
+/// Same as [`scan_workspace_parallel`], optionally reporting live discovered item counts via
+/// `progress` and supporting cooperative cancellation via `cancel`.
+pub fn scan_workspace_parallel_with_controls(
+    root: &Path,
+    config: &WorkspaceConfig,
+    progress: Option<&AtomicUsize>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ScannedItem>> {
     if !root.is_dir() {
         return Err(TaggyError::InvalidPath(format!(
             "workspace root is not a directory: {}",
             root.display()
         )));
     }
-    Ok(scan_dir_rec(root, root, "", config, &AtomicBool::new(false), progress).items)
+    let fallback_cancel = AtomicBool::new(false);
+    let cancel_flag = cancel.unwrap_or(&fallback_cancel);
+    Ok(scan_dir_rec(root, root, "", config, cancel_flag, progress).items)
 }
 
 fn scan_dir_rec(
@@ -278,5 +291,17 @@ mod tests {
 
         let missing = root.join("does_not_exist");
         assert!(scan_workspace_parallel_with_progress(&missing, &cfg, None).is_err());
+
+        let progress_cancelled = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(true);
+        let aborted = scan_workspace_parallel_with_controls(
+            root,
+            &cfg,
+            Some(&progress_cancelled),
+            Some(&cancelled),
+        )
+        .unwrap();
+        assert!(aborted.is_empty());
+        assert_eq!(progress_cancelled.load(Ordering::Relaxed), 0);
     }
 }
