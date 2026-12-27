@@ -5,16 +5,16 @@ use crate::error::Result;
 use crate::id::TagId;
 use crate::workspace::Workspace;
 
-use super::{ImageOrientation, QuerySpec, RangeFilter, SortOrder, Term};
+use super::{ImageOrientation, QueryExpr, QuerySpec, RangeFilter, SortOrder, Term};
 
 struct QueryToken {
     text: String,
     /// True when the token began with an opening quote (`"..."`), forcing literal text search
-    /// and disabling `OR` / `|` / tag / prefix operator interpretation.
+    /// and disabling `OR` / `|` / parens / tag / prefix operator interpretation.
     quoted: bool,
 }
 
-/// Tokenize a query string preserving quoted phrases and `|` OR separators.
+/// Tokenize a query string preserving quoted phrases, `|` OR separators, and `(` / `-( ` / `)`.
 fn tokenize_query(input: &str) -> Vec<QueryToken> {
     let mut tokens = Vec::new();
     let mut buf = String::new();
@@ -39,7 +39,15 @@ fn tokenize_query(input: &str) -> Vec<QueryToken> {
             quoted = false;
             continue;
         }
-        if !in_quotes && ch == '|' {
+        if !in_quotes && (ch == '|' || ch == '(' || ch == ')') {
+            if ch == '(' && buf == "-" && !quoted {
+                buf.clear();
+                tokens.push(QueryToken {
+                    text: "-(".into(),
+                    quoted: false,
+                });
+                continue;
+            }
             if !buf.is_empty() {
                 tokens.push(QueryToken {
                     text: std::mem::take(&mut buf),
@@ -48,7 +56,7 @@ fn tokenize_query(input: &str) -> Vec<QueryToken> {
             }
             quoted = false;
             tokens.push(QueryToken {
-                text: "|".into(),
+                text: ch.to_string(),
                 quoted: false,
             });
             continue;
@@ -61,38 +69,209 @@ fn tokenize_query(input: &str) -> Vec<QueryToken> {
     tokens
 }
 
+fn is_or_tok(tok: &QueryToken) -> bool {
+    !tok.quoted && (tok.text == "|" || tok.text == "OR")
+}
+
+fn combine_and(mut parts: Vec<QueryExpr>) -> Option<QueryExpr> {
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(QueryExpr::And(parts)),
+    }
+}
+
+fn combine_or(mut parts: Vec<QueryExpr>) -> Option<QueryExpr> {
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(QueryExpr::Or(parts)),
+    }
+}
+
+fn flatten_or(expr: QueryExpr, out: &mut Vec<QueryExpr>) {
+    match expr {
+        QueryExpr::Or(children) => {
+            for c in children {
+                flatten_or(c, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn expr_to_cnf_groups(expr: &QueryExpr) -> Option<Vec<Vec<Term>>> {
+    match expr {
+        QueryExpr::Term(t) => Some(vec![vec![t.clone()]]),
+        QueryExpr::Not(_) => None,
+        QueryExpr::Or(es) => {
+            let mut terms = Vec::with_capacity(es.len());
+            for e in es {
+                match e {
+                    QueryExpr::Term(t) => terms.push(t.clone()),
+                    _ => return None,
+                }
+            }
+            Some(vec![terms])
+        }
+        QueryExpr::And(es) => {
+            let mut groups = Vec::with_capacity(es.len());
+            for e in es {
+                match e {
+                    QueryExpr::Term(t) => groups.push(vec![t.clone()]),
+                    QueryExpr::Or(inner) => {
+                        let mut terms = Vec::with_capacity(inner.len());
+                        for ie in inner {
+                            match ie {
+                                QueryExpr::Term(t) => terms.push(t.clone()),
+                                _ => return None,
+                            }
+                        }
+                        groups.push(terms);
+                    }
+                    _ => return None,
+                }
+            }
+            Some(groups)
+        }
+    }
+}
+
+struct QueryParser<'a> {
+    ws: &'a Workspace,
+    tokens: Vec<QueryToken>,
+    pos: usize,
+    warnings: Vec<String>,
+}
+
+impl<'a> QueryParser<'a> {
+    fn peek(&self) -> Option<&QueryToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next_tok(&mut self) -> Option<QueryToken> {
+        if self.pos < self.tokens.len() {
+            let idx = self.pos;
+            self.pos += 1;
+            Some(std::mem::replace(
+                &mut self.tokens[idx],
+                QueryToken {
+                    text: String::new(),
+                    quoted: false,
+                },
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn parse_expr(&mut self, stop_at_rparen: bool) -> Result<Option<QueryExpr>> {
+        let mut and_parts = Vec::new();
+        while let Some(tok) = self.peek() {
+            if !tok.quoted && tok.text == ")" {
+                if stop_at_rparen {
+                    break;
+                }
+                self.warnings.push("Unmatched ')' in query".into());
+                self.next_tok();
+                continue;
+            }
+            if is_or_tok(tok) {
+                self.next_tok();
+                continue;
+            }
+            if let Some(group) = self.parse_or_group()? {
+                and_parts.push(group);
+            }
+        }
+        Ok(combine_and(and_parts))
+    }
+
+    fn parse_or_group(&mut self) -> Result<Option<QueryExpr>> {
+        let Some(first) = self.parse_primary()? else {
+            return Ok(None);
+        };
+        let mut parts = Vec::new();
+        flatten_or(first, &mut parts);
+        while let Some(tok) = self.peek() {
+            if !is_or_tok(tok) {
+                break;
+            }
+            self.next_tok();
+            let Some(next) = self.parse_primary()? else {
+                break;
+            };
+            flatten_or(next, &mut parts);
+        }
+        Ok(combine_or(parts))
+    }
+
+    fn parse_primary(&mut self) -> Result<Option<QueryExpr>> {
+        let Some(tok) = self.peek() else {
+            return Ok(None);
+        };
+        if !tok.quoted && tok.text == ")" {
+            return Ok(None);
+        }
+        if !tok.quoted && is_or_tok(tok) {
+            return Ok(None);
+        }
+        let tok = self.next_tok().unwrap();
+        if !tok.quoted && tok.text == "(" {
+            let inner = self.parse_expr(true)?;
+            if let Some(close) = self.peek()
+                && !close.quoted
+                && close.text == ")"
+            {
+                self.next_tok();
+            } else {
+                self.warnings.push("Unmatched '(' in query".into());
+            }
+            return Ok(inner);
+        }
+        if !tok.quoted && tok.text == "-(" {
+            let inner = self.parse_expr(true)?;
+            if let Some(close) = self.peek()
+                && !close.quoted
+                && close.text == ")"
+            {
+                self.next_tok();
+            } else {
+                self.warnings.push("Unmatched '(' in query".into());
+            }
+            return Ok(inner.map(|e| QueryExpr::Not(Box::new(e))));
+        }
+        if tok.quoted {
+            return Ok(Some(QueryExpr::Term(Term::Text(tok.text))));
+        }
+        self.ws
+            .parse_single_token_expr(&tok.text, &mut self.warnings)
+    }
+}
+
 impl Workspace {
     /// Parse a user query string into a `QuerySpec` plus any non-fatal warnings.
     pub fn parse_query_with_warnings(&self, input: &str) -> Result<(QuerySpec, Vec<String>)> {
         let tokens = tokenize_query(input);
-        let mut groups: Vec<Vec<Term>> = Vec::new();
-        let mut warnings: Vec<String> = Vec::new();
-        let mut pending_or = false;
-
-        for tok in tokens {
-            if !tok.quoted && (tok.text == "|" || tok.text == "OR") {
-                pending_or = true;
-                continue;
-            }
-            let terms = if tok.quoted {
-                vec![Term::Text(tok.text)]
-            } else {
-                self.parse_single_token(&tok.text, &mut warnings)?
-            };
-            if terms.is_empty() {
-                pending_or = false;
-                continue;
-            }
-            if pending_or && let Some(last) = groups.last_mut() {
-                last.extend(terms);
-            } else {
-                groups.push(terms);
-            }
-            pending_or = false;
-        }
+        let mut parser = QueryParser {
+            ws: self,
+            tokens,
+            pos: 0,
+            warnings: Vec::new(),
+        };
+        let parsed = parser.parse_expr(false)?;
+        let warnings = parser.warnings;
+        let (groups, expr) = match parsed {
+            None => (Vec::new(), None),
+            Some(e) => match expr_to_cnf_groups(&e) {
+                Some(g) => (g, None),
+                None => (Vec::new(), Some(e)),
+            },
+        };
 
         let spec = QuerySpec {
             groups,
+            expr,
             dir_scope: None,
             sort: SortOrder::default(),
             warnings: warnings.clone(),
@@ -106,43 +285,35 @@ impl Workspace {
         self.parse_query_with_warnings(input).map(|(spec, _)| spec)
     }
 
-    fn parse_single_token(&self, tok: &str, warnings: &mut Vec<String>) -> Result<Vec<Term>> {
+    fn parse_positive_filter(
+        &self,
+        tok: &str,
+        raw_for_warn: &str,
+        warnings: &mut Vec<String>,
+    ) -> Option<Term> {
         let lower = tok.to_lowercase();
         match lower.as_str() {
-            "type:file" => return Ok(vec![Term::Kind(EntryKind::File)]),
-            "type:dir" | "type:folder" => return Ok(vec![Term::Kind(EntryKind::Dir)]),
-            "untagged" => return Ok(vec![Term::Untagged]),
-            "status:missing" => return Ok(vec![Term::Status(EntryStatus::Missing)]),
-            "status:present" => return Ok(vec![Term::Status(EntryStatus::Present)]),
+            "type:file" => return Some(Term::Kind(EntryKind::File)),
+            "type:dir" | "type:folder" => return Some(Term::Kind(EntryKind::Dir)),
+            "untagged" => return Some(Term::Untagged),
+            "status:missing" => return Some(Term::Status(EntryStatus::Missing)),
+            "status:present" => return Some(Term::Status(EntryStatus::Present)),
             _ => {}
         }
 
-        if let Some(rest) = strip_prefix_ci(tok, "-ext:") {
-            let exts = parse_ext_list(rest);
-            if exts.is_empty() {
-                if !rest.trim().is_empty() {
-                    warnings.push(format!("Invalid filter '{tok}'"));
-                }
-                return Ok(vec![]);
-            }
-            return Ok(vec![Term::NotExt(exts)]);
-        }
         if let Some(rest) = strip_prefix_ci(tok, "ext:") {
             let exts = parse_ext_list(rest);
-            if exts.is_empty() {
-                if !rest.trim().is_empty() {
-                    warnings.push(format!("Invalid filter '{tok}'"));
-                }
-                return Ok(vec![]);
+            if exts.is_empty() && !rest.trim().is_empty() {
+                warnings.push(format!("Invalid filter '{raw_for_warn}'"));
             }
-            return Ok(vec![Term::Ext(exts)]);
+            return (!exts.is_empty()).then_some(Term::Ext(exts));
         }
         if let Some(rest) = strip_prefix_ci(tok, "size:") {
             let parsed = parse_range(rest, parse_byte_size).map(Term::Size);
             if parsed.is_none() && !is_incomplete_filter_value(rest) {
-                warnings.push(format!("Invalid size filter '{tok}'"));
+                warnings.push(format!("Invalid size filter '{raw_for_warn}'"));
             }
-            return Ok(parsed.into_iter().collect());
+            return parsed;
         }
         if let Some(rest) = strip_prefix_ci(tok, "date:")
             .or_else(|| strip_prefix_ci(tok, "modified:"))
@@ -150,18 +321,18 @@ impl Workspace {
         {
             let parsed = parse_date_filter(rest).map(Term::ModifiedMs);
             if parsed.is_none() && !is_incomplete_filter_value(rest) {
-                warnings.push(format!("Invalid date filter '{tok}'"));
+                warnings.push(format!("Invalid date filter '{raw_for_warn}'"));
             }
-            return Ok(parsed.into_iter().collect());
+            return parsed;
         }
         if let Some(rest) =
             strip_prefix_ci(tok, "dur:").or_else(|| strip_prefix_ci(tok, "duration:"))
         {
             let parsed = parse_duration_filter(rest).map(Term::Duration);
             if parsed.is_none() && !is_incomplete_filter_value(rest) {
-                warnings.push(format!("Invalid duration filter '{tok}'"));
+                warnings.push(format!("Invalid duration filter '{raw_for_warn}'"));
             }
-            return Ok(parsed.into_iter().collect());
+            return parsed;
         }
         if let Some(rest) = strip_prefix_ci(tok, "res:")
             .or_else(|| strip_prefix_ci(tok, "resolution:"))
@@ -169,9 +340,9 @@ impl Workspace {
         {
             let parsed = parse_resolution_filter(rest);
             if parsed.is_none() && !is_incomplete_filter_value(rest) {
-                warnings.push(format!("Invalid resolution filter '{tok}'"));
+                warnings.push(format!("Invalid resolution filter '{raw_for_warn}'"));
             }
-            return Ok(parsed.into_iter().collect());
+            return parsed;
         }
         if let Some(rest) = strip_prefix_ci(tok, "width:").or_else(|| strip_prefix_ci(tok, "w:")) {
             let parsed = parse_range(rest, parse_u32).map(|width| Term::ImageResolution {
@@ -179,9 +350,9 @@ impl Workspace {
                 height: RangeFilter::any(),
             });
             if parsed.is_none() && !is_incomplete_filter_value(rest) {
-                warnings.push(format!("Invalid width filter '{tok}'"));
+                warnings.push(format!("Invalid width filter '{raw_for_warn}'"));
             }
-            return Ok(parsed.into_iter().collect());
+            return parsed;
         }
         if let Some(rest) = strip_prefix_ci(tok, "height:").or_else(|| strip_prefix_ci(tok, "h:")) {
             let parsed = parse_range(rest, parse_u32).map(|height| Term::ImageResolution {
@@ -189,9 +360,73 @@ impl Workspace {
                 height,
             });
             if parsed.is_none() && !is_incomplete_filter_value(rest) {
-                warnings.push(format!("Invalid height filter '{tok}'"));
+                warnings.push(format!("Invalid height filter '{raw_for_warn}'"));
             }
-            return Ok(parsed.into_iter().collect());
+            return parsed;
+        }
+        for pfx in ["orientation:", "aspect:", "ratio:", "is:"] {
+            if let Some(rest) = strip_prefix_ci(tok, pfx) {
+                let parsed = parse_orientation(rest).map(Term::ImageOrientation);
+                if parsed.is_none() && !rest.trim().is_empty() {
+                    warnings.push(format!("Invalid orientation filter '{raw_for_warn}'"));
+                }
+                return parsed;
+            }
+        }
+        None
+    }
+
+    fn is_structured_filter_token(tok: &str) -> bool {
+        let lower = tok.to_lowercase();
+        if matches!(
+            lower.as_str(),
+            "type:file"
+                | "type:dir"
+                | "type:folder"
+                | "untagged"
+                | "status:missing"
+                | "status:present"
+        ) {
+            return true;
+        }
+        [
+            "ext:",
+            "size:",
+            "date:",
+            "modified:",
+            "mtime:",
+            "dur:",
+            "duration:",
+            "res:",
+            "resolution:",
+            "dim:",
+            "width:",
+            "w:",
+            "height:",
+            "h:",
+            "orientation:",
+            "aspect:",
+            "ratio:",
+            "is:",
+        ]
+        .iter()
+        .any(|pfx| strip_prefix_ci(tok, pfx).is_some())
+    }
+
+    fn parse_single_token_expr(
+        &self,
+        tok: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<QueryExpr>> {
+        if let Some(rest) = strip_prefix_ci(tok, "-ext:") {
+            let exts = parse_ext_list(rest);
+            if exts.is_empty() {
+                if !rest.trim().is_empty() {
+                    warnings.push(format!("Invalid filter '{tok}'"));
+                }
+                return Ok(None);
+            }
+            return Ok(Some(QueryExpr::Term(Term::NotExt(exts))));
         }
         for pfx in ["-orientation:", "-aspect:", "-ratio:", "-is:"] {
             if let Some(rest) = strip_prefix_ci(tok, pfx) {
@@ -199,19 +434,32 @@ impl Workspace {
                 if parsed.is_none() && !rest.trim().is_empty() {
                     warnings.push(format!("Invalid orientation filter '{tok}'"));
                 }
-                return Ok(parsed.into_iter().collect());
+                return Ok(parsed.map(QueryExpr::Term));
             }
         }
-        for pfx in ["orientation:", "aspect:", "ratio:", "is:"] {
-            if let Some(rest) = strip_prefix_ci(tok, pfx) {
-                let parsed = parse_orientation(rest).map(Term::ImageOrientation);
-                if parsed.is_none() && !rest.trim().is_empty() {
-                    warnings.push(format!("Invalid orientation filter '{tok}'"));
-                }
-                return Ok(parsed.into_iter().collect());
-            }
+        if Self::is_structured_filter_token(tok) {
+            return Ok(self
+                .parse_positive_filter(tok, tok, warnings)
+                .map(QueryExpr::Term));
+        }
+        if let Some(rest) = tok.strip_prefix('-')
+            && Self::is_structured_filter_token(rest)
+        {
+            return Ok(self
+                .parse_positive_filter(rest, tok, warnings)
+                .map(|t| QueryExpr::Not(Box::new(QueryExpr::Term(t)))));
         }
 
+        let terms = self.parse_tag_or_text_token(tok, warnings)?;
+        let mut exprs: Vec<QueryExpr> = terms.into_iter().map(QueryExpr::Term).collect();
+        Ok(match exprs.len() {
+            0 => None,
+            1 => exprs.pop(),
+            _ => Some(QueryExpr::Or(exprs)),
+        })
+    }
+
+    fn parse_tag_or_text_token(&self, tok: &str, warnings: &mut Vec<String>) -> Result<Vec<Term>> {
         let (negated, direct, explicit_tag, rest) = if let Some(r) = tok
             .strip_prefix("-=#")
             .or_else(|| tok.strip_prefix("=-#"))

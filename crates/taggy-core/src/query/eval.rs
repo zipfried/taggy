@@ -12,7 +12,8 @@ use crate::scanner::{ScannedItem, scan_workspace_parallel};
 use crate::workspace::{BrowseItem, Workspace, sort_browse_items};
 
 use super::{
-    DirScope, MAX_QUERY_RESULTS, MediaDimsLookup, QueryOutput, QuerySpec, SortOrder, Term,
+    DirScope, MAX_QUERY_RESULTS, MediaDimsLookup, QueryExpr, QueryOutput, QuerySpec, SortOrder,
+    Term,
 };
 
 pub fn matches_dir_scope(rel_path: &str, scope: Option<&DirScope>) -> bool {
@@ -112,6 +113,175 @@ pub(super) fn pre_lower_groups(groups: &[Vec<Term>]) -> Vec<Vec<(Term, Option<St
         .collect()
 }
 
+pub(super) enum LoweredExpr {
+    And(Vec<LoweredExpr>),
+    Or(Vec<LoweredExpr>),
+    Not(Box<LoweredExpr>),
+    Term(Term, Option<String>),
+}
+
+pub(super) fn pre_lower_expr(expr: &QueryExpr) -> LoweredExpr {
+    match expr {
+        QueryExpr::And(es) => LoweredExpr::And(es.iter().map(pre_lower_expr).collect()),
+        QueryExpr::Or(es) => LoweredExpr::Or(es.iter().map(pre_lower_expr).collect()),
+        QueryExpr::Not(inner) => LoweredExpr::Not(Box::new(pre_lower_expr(inner))),
+        QueryExpr::Term(t) => {
+            let lc = match t {
+                Term::Text(s) => Some(s.to_lowercase()),
+                _ => None,
+            };
+            LoweredExpr::Term(t.clone(), lc)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_term_in_mem(
+    term: &Term,
+    lower: Option<&str>,
+    kind: EntryKind,
+    status: EntryStatus,
+    rel_lower: &str,
+    explicit: &[TagId],
+    closure: &HashMap<TagId, HashSet<TagId>>,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    dims: Option<(u32, u32)>,
+    duration_ms: Option<u64>,
+) -> bool {
+    match term {
+        Term::TagSubtree(tid) => explicit
+            .iter()
+            .any(|et| closure.get(et).is_some_and(|ancs| ancs.contains(tid))),
+        Term::TagDirect(tid) => explicit.contains(tid),
+        Term::NotTagSubtree(tid) => !explicit
+            .iter()
+            .any(|et| closure.get(et).is_some_and(|ancs| ancs.contains(tid))),
+        Term::NotTagDirect(tid) => !explicit.contains(tid),
+        Term::Kind(k) => kind == *k,
+        Term::Untagged => explicit.is_empty(),
+        Term::Status(s) => status == *s,
+        Term::Ext(exts) => kind == EntryKind::File && matches_any_ext(rel_lower, exts),
+        Term::NotExt(exts) => !(kind == EntryKind::File && matches_any_ext(rel_lower, exts)),
+        Term::Size(range) => kind == EntryKind::File && size.is_some_and(|s| range.matches(s)),
+        Term::ModifiedMs(range) => mtime_ms.is_some_and(|m| range.matches(m)),
+        Term::Duration(range) => {
+            kind == EntryKind::File && duration_ms.is_some_and(|d| range.matches(d))
+        }
+        Term::ImageResolution { width, height } => {
+            kind == EntryKind::File
+                && dims.is_some_and(|(w, h)| width.matches(w) && height.matches(h))
+        }
+        Term::ImageOrientation(ori) => {
+            kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h))
+        }
+        Term::NotImageOrientation(ori) => {
+            !(kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h)))
+        }
+        Term::UnknownNegatedTag(_) => true,
+        Term::UnknownTag(_) => false,
+        Term::Text(_) => lower.is_some_and(|l| rel_lower.contains(l)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_lowered_expr_in_mem(
+    expr: &LoweredExpr,
+    kind: EntryKind,
+    status: EntryStatus,
+    rel_lower: &str,
+    explicit: &[TagId],
+    closure: &HashMap<TagId, HashSet<TagId>>,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    dims: Option<(u32, u32)>,
+    duration_ms: Option<u64>,
+) -> bool {
+    match expr {
+        LoweredExpr::And(es) => es.iter().all(|e| {
+            eval_lowered_expr_in_mem(
+                e,
+                kind,
+                status,
+                rel_lower,
+                explicit,
+                closure,
+                size,
+                mtime_ms,
+                dims,
+                duration_ms,
+            )
+        }),
+        LoweredExpr::Or(es) => es.iter().any(|e| {
+            eval_lowered_expr_in_mem(
+                e,
+                kind,
+                status,
+                rel_lower,
+                explicit,
+                closure,
+                size,
+                mtime_ms,
+                dims,
+                duration_ms,
+            )
+        }),
+        LoweredExpr::Not(inner) => !eval_lowered_expr_in_mem(
+            inner,
+            kind,
+            status,
+            rel_lower,
+            explicit,
+            closure,
+            size,
+            mtime_ms,
+            dims,
+            duration_ms,
+        ),
+        LoweredExpr::Term(term, lower) => eval_term_in_mem(
+            term,
+            lower.as_deref(),
+            kind,
+            status,
+            rel_lower,
+            explicit,
+            closure,
+            size,
+            mtime_ms,
+            dims,
+            duration_ms,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_expr_in_mem(
+    expr: &QueryExpr,
+    kind: EntryKind,
+    status: EntryStatus,
+    rel_lower: &str,
+    explicit: &[TagId],
+    closure: &HashMap<TagId, HashSet<TagId>>,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
+    dims: Option<(u32, u32)>,
+    duration_ms: Option<u64>,
+) -> bool {
+    let lowered = pre_lower_expr(expr);
+    eval_lowered_expr_in_mem(
+        &lowered,
+        kind,
+        status,
+        rel_lower,
+        explicit,
+        closure,
+        size,
+        mtime_ms,
+        dims,
+        duration_ms,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn eval_groups_in_mem(
     groups: &[Vec<(Term, Option<String>)>],
@@ -129,38 +299,20 @@ pub fn eval_groups_in_mem(
         if group.is_empty() {
             continue;
         }
-        let ok = group.iter().any(|(term, lower)| match term {
-            Term::TagSubtree(tid) => explicit
-                .iter()
-                .any(|et| closure.get(et).is_some_and(|ancs| ancs.contains(tid))),
-            Term::TagDirect(tid) => explicit.contains(tid),
-            Term::NotTagSubtree(tid) => !explicit
-                .iter()
-                .any(|et| closure.get(et).is_some_and(|ancs| ancs.contains(tid))),
-            Term::NotTagDirect(tid) => !explicit.contains(tid),
-            Term::Kind(k) => kind == *k,
-            Term::Untagged => explicit.is_empty(),
-            Term::Status(s) => status == *s,
-            Term::Ext(exts) => kind == EntryKind::File && matches_any_ext(rel_lower, exts),
-            Term::NotExt(exts) => !(kind == EntryKind::File && matches_any_ext(rel_lower, exts)),
-            Term::Size(range) => kind == EntryKind::File && size.is_some_and(|s| range.matches(s)),
-            Term::ModifiedMs(range) => mtime_ms.is_some_and(|m| range.matches(m)),
-            Term::Duration(range) => {
-                kind == EntryKind::File && duration_ms.is_some_and(|d| range.matches(d))
-            }
-            Term::ImageResolution { width, height } => {
-                kind == EntryKind::File
-                    && dims.is_some_and(|(w, h)| width.matches(w) && height.matches(h))
-            }
-            Term::ImageOrientation(ori) => {
-                kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h))
-            }
-            Term::NotImageOrientation(ori) => {
-                !(kind == EntryKind::File && dims.is_some_and(|(w, h)| ori.matches(w, h)))
-            }
-            Term::UnknownNegatedTag(_) => true,
-            Term::UnknownTag(_) => false,
-            Term::Text(_) => lower.as_deref().is_some_and(|l| rel_lower.contains(l)),
+        let ok = group.iter().any(|(term, lower)| {
+            eval_term_in_mem(
+                term,
+                lower.as_deref(),
+                kind,
+                status,
+                rel_lower,
+                explicit,
+                closure,
+                size,
+                mtime_ms,
+                dims,
+                duration_ms,
+            )
         });
         if !ok {
             return false;
@@ -180,6 +332,7 @@ impl Workspace {
         media_dims: &D,
     ) -> QueryOutput {
         let lower_groups = pre_lower_groups(&spec.groups);
+        let lower_expr = spec.expr.as_ref().map(pre_lower_expr);
         let closure = self.tag_closure_ancestors();
         let scope = spec.dir_scope.as_ref();
         let need_dims = spec.needs_image_dims();
@@ -222,7 +375,20 @@ impl Workspace {
                     mtime_ms,
                     dims,
                     duration_ms,
-                ) {
+                ) && lower_expr.as_ref().is_none_or(|ex| {
+                    eval_lowered_expr_in_mem(
+                        ex,
+                        e.kind,
+                        status,
+                        &rel_lower,
+                        explicit,
+                        closure,
+                        size,
+                        mtime_ms,
+                        dims,
+                        duration_ms,
+                    )
+                }) {
                     out.push(BrowseItem {
                         entry_id: Some(e.id),
                         kind: e.kind,
@@ -277,7 +443,20 @@ impl Workspace {
                     mtime_ms,
                     dims,
                     duration_ms,
-                ) {
+                ) && lower_expr.as_ref().is_none_or(|ex| {
+                    eval_lowered_expr_in_mem(
+                        ex,
+                        item.kind,
+                        EntryStatus::Present,
+                        &rel_lower,
+                        explicit,
+                        closure,
+                        size,
+                        mtime_ms,
+                        dims,
+                        duration_ms,
+                    )
+                }) {
                     if let Some(eid) = managed_id {
                         seen_entry_ids.insert(eid);
                     }
@@ -322,7 +501,20 @@ impl Workspace {
                     bi.mtime_ms,
                     dims,
                     duration_ms,
-                ) {
+                ) && lower_expr.as_ref().is_none_or(|ex| {
+                    eval_lowered_expr_in_mem(
+                        ex,
+                        bi.kind,
+                        bi.status,
+                        &rel_lower,
+                        &bi.explicit_tags,
+                        closure,
+                        bi.size,
+                        bi.mtime_ms,
+                        dims,
+                        duration_ms,
+                    )
+                }) {
                     if let Some(eid) = bi.entry_id {
                         seen_entry_ids.insert(eid);
                     }
@@ -356,7 +548,20 @@ impl Workspace {
                     e.mtime_ms,
                     None,
                     None,
-                ) {
+                ) && lower_expr.as_ref().is_none_or(|ex| {
+                    eval_lowered_expr_in_mem(
+                        ex,
+                        e.kind,
+                        EntryStatus::Missing,
+                        &rel_lower,
+                        explicit,
+                        closure,
+                        e.size,
+                        e.mtime_ms,
+                        None,
+                        None,
+                    )
+                }) {
                     out.push(BrowseItem {
                         entry_id: Some(e.id),
                         kind: e.kind,

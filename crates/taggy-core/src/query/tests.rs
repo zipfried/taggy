@@ -872,3 +872,227 @@ fn query_resolves_tag_aliases_with_exact_name_precedence() {
     assert_eq!(run(&ws, "bd"), vec!["exact_bd.wav"]);
     assert_eq!(run(&ws, "#bd"), vec!["exact_bd.wav"]);
 }
+
+#[test]
+fn query_expr_parens_negated_groups_and_uniform_filter_negation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("kick.wav"), b"k").unwrap();
+    std::fs::write(root.join("kick.flac"), b"k").unwrap();
+    std::fs::write(root.join("snare.flac"), b"s").unwrap();
+    std::fs::write(root.join("snare.wav"), b"s").unwrap();
+    std::fs::write(root.join("bass.mp3"), b"b").unwrap();
+
+    let mut ws = Workspace::init_and_open(root).unwrap();
+    let kick = ws.ensure_tag_path("kick").unwrap();
+    let snare = ws.ensure_tag_path("snare").unwrap();
+    let bass = ws.ensure_tag_path("bass").unwrap();
+    ws.tag_path("kick.wav", EntryKind::File, kick).unwrap();
+    ws.tag_path("kick.flac", EntryKind::File, kick).unwrap();
+    ws.tag_path("snare.flac", EntryKind::File, snare).unwrap();
+    ws.tag_path("snare.wav", EntryKind::File, snare).unwrap();
+    ws.tag_path("bass.mp3", EntryKind::File, bass).unwrap();
+
+    let disk = vec![
+        ScannedItem {
+            rel_path: "sub".into(),
+            kind: EntryKind::Dir,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "kick.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "kick.flac".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "snare.flac".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "snare.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "bass.mp3".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+    ];
+    let mut meta = HashMap::new();
+    meta.insert("kick.wav".into(), (100_u64, 1_000_i64));
+    meta.insert("kick.flac".into(), (2_000_000_u64, 1_700_000_000_000_i64));
+    meta.insert("snare.flac".into(), (500_u64, 1_000_i64));
+    meta.insert("snare.wav".into(), (500_u64, 1_000_i64));
+    meta.insert("bass.mp3".into(), (500_u64, 1_700_000_000_000_i64));
+    let mut media = MediaMetaCache::new();
+    media.insert(
+        "kick.wav".into(),
+        crate::db::MediaMeta {
+            size: 100,
+            mtime_ms: 1_000,
+            width: Some(1920),
+            height: Some(1080),
+            duration_ms: Some(15_000),
+        },
+    );
+    media.insert(
+        "snare.flac".into(),
+        crate::db::MediaMeta {
+            size: 500,
+            mtime_ms: 1_000,
+            width: Some(640),
+            height: Some(480),
+            duration_ms: Some(2_000),
+        },
+    );
+
+    let run = |q: &str| -> Vec<String> {
+        let spec = ws.parse_query(q).unwrap();
+        assert!(
+            spec.warnings.is_empty(),
+            "unexpected warnings for {q}: {:?}",
+            spec.warnings
+        );
+        let mut out: Vec<String> = ws
+            .eval_query(&spec, &disk, &meta, &media)
+            .into_iter()
+            .map(|b| b.rel_path)
+            .collect();
+        out.sort();
+        out
+    };
+
+    // Parentheses & nested grouping
+    assert_eq!(
+        run("(kick ext:wav) OR (snare ext:flac)"),
+        vec!["kick.wav", "snare.flac"]
+    );
+    assert_eq!(
+        run("((kick OR snare) ext:wav) OR (bass ext:mp3)"),
+        vec!["bass.mp3", "kick.wav", "snare.wav"]
+    );
+
+    // Negated groups
+    assert_eq!(run("-(kick OR snare) type:file"), vec!["bass.mp3"]);
+    assert_eq!(
+        run("-(kick ext:flac) type:file"),
+        vec!["bass.mp3", "kick.wav", "snare.flac", "snare.wav"]
+    );
+
+    // Uniform `-` negation on structured filters
+    assert_eq!(
+        run("-type:dir -size:>1m"),
+        vec!["bass.mp3", "kick.wav", "snare.flac", "snare.wav"]
+    );
+    assert_eq!(
+        run("-type:dir -date:2023"),
+        vec!["kick.wav", "snare.flac", "snare.wav"]
+    );
+    assert_eq!(
+        run("type:file -res:>=1920x1080"),
+        vec!["bass.mp3", "kick.flac", "snare.flac", "snare.wav"]
+    );
+    assert_eq!(
+        run("type:file -dur:>=10s"),
+        vec!["bass.mp3", "kick.flac", "snare.flac", "snare.wav"]
+    );
+    assert_eq!(run("-type:file"), vec!["sub"]);
+    assert_eq!(
+        run("-untagged"),
+        vec![
+            "bass.mp3",
+            "kick.flac",
+            "kick.wav",
+            "snare.flac",
+            "snare.wav"
+        ]
+    );
+
+    // Unmatched parens warn and recover gracefully without panicking
+    let (u1, w1) = ws.parse_query_with_warnings("(kick ext:wav").unwrap();
+    assert_eq!(w1, vec!["Unmatched '(' in query"]);
+    assert_eq!(
+        ws.eval_query(&u1, &disk, &meta, &media)
+            .into_iter()
+            .map(|b| b.rel_path)
+            .collect::<Vec<_>>(),
+        vec!["kick.wav"]
+    );
+    let (u2, w2) = ws.parse_query_with_warnings("bass )").unwrap();
+    assert_eq!(w2, vec!["Unmatched ')' in query"]);
+    assert_eq!(
+        ws.eval_query(&u2, &disk, &meta, &media)
+            .into_iter()
+            .map(|b| b.rel_path)
+            .collect::<Vec<_>>(),
+        vec!["bass.mp3"]
+    );
+
+    // Soundness of `requires_managed` and `can_match_missing` under Not / Or / And
+    assert!(ws.parse_query("-untagged").unwrap().requires_managed());
+    assert!(
+        ws.parse_query("-status:present")
+            .unwrap()
+            .requires_managed()
+    );
+    assert!(!ws.parse_query("-kick").unwrap().requires_managed());
+    assert!(
+        !ws.parse_query("kick OR ext:wav")
+            .unwrap()
+            .requires_managed()
+    );
+    assert!(
+        ws.parse_query("(kick OR snare)")
+            .unwrap()
+            .requires_managed()
+    );
+    assert!(
+        ws.parse_query("-(kick OR untagged)")
+            .unwrap()
+            .requires_managed()
+    );
+    assert!(
+        !ws.parse_query("-(kick ext:wav)")
+            .unwrap()
+            .requires_managed()
+    );
+
+    assert!(
+        !ws.parse_query("status:present")
+            .unwrap()
+            .can_match_missing()
+    );
+    assert!(
+        !ws.parse_query("-status:missing")
+            .unwrap()
+            .can_match_missing()
+    );
+    assert!(
+        ws.parse_query("-status:present")
+            .unwrap()
+            .can_match_missing()
+    );
+    assert!(
+        ws.parse_query("status:present OR status:missing")
+            .unwrap()
+            .can_match_missing()
+    );
+    assert!(
+        ws.parse_query("-(status:present OR kick)")
+            .unwrap()
+            .can_match_missing()
+    );
+    assert!(
+        !ws.parse_query("-(status:missing OR kick)")
+            .unwrap()
+            .can_match_missing()
+    );
+}

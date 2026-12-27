@@ -7,7 +7,7 @@ mod eval;
 mod parse;
 mod probe;
 
-pub use eval::{eval_groups_in_mem, matches_dir_scope};
+pub use eval::{eval_expr_in_mem, eval_groups_in_mem, matches_dir_scope};
 #[cfg(test)]
 pub(crate) use parse::parse_date_bounds_in_tz;
 
@@ -202,10 +202,123 @@ impl Term {
     }
 }
 
+/// Recursive boolean query AST supporting grouping, `OR`, and uniform `-` negation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryExpr {
+    And(Vec<QueryExpr>),
+    Or(Vec<QueryExpr>),
+    Not(Box<QueryExpr>),
+    Term(Term),
+}
+
+impl QueryExpr {
+    pub fn needs_meta(&self) -> bool {
+        match self {
+            QueryExpr::Term(t) => t.needs_meta(),
+            QueryExpr::Not(inner) => inner.needs_meta(),
+            QueryExpr::And(es) | QueryExpr::Or(es) => es.iter().any(QueryExpr::needs_meta),
+        }
+    }
+
+    pub fn needs_image_dims(&self) -> bool {
+        match self {
+            QueryExpr::Term(t) => t.needs_image_dims(),
+            QueryExpr::Not(inner) => inner.needs_image_dims(),
+            QueryExpr::And(es) | QueryExpr::Or(es) => es.iter().any(QueryExpr::needs_image_dims),
+        }
+    }
+
+    pub fn needs_duration(&self) -> bool {
+        match self {
+            QueryExpr::Term(t) => t.needs_duration(),
+            QueryExpr::Not(inner) => inner.needs_duration(),
+            QueryExpr::And(es) | QueryExpr::Or(es) => es.iter().any(QueryExpr::needs_duration),
+        }
+    }
+
+    pub fn requires_managed(&self) -> bool {
+        self.requires_managed_inner(false)
+    }
+
+    fn requires_managed_inner(&self, negated: bool) -> bool {
+        match (self, negated) {
+            (QueryExpr::Not(inner), neg) => inner.requires_managed_inner(!neg),
+            (QueryExpr::Term(t), false) => matches!(
+                t,
+                Term::TagSubtree(_)
+                    | Term::TagDirect(_)
+                    | Term::Status(EntryStatus::Missing)
+                    | Term::UnknownTag(_)
+            ),
+            (QueryExpr::Term(t), true) => matches!(
+                t,
+                Term::Untagged
+                    | Term::Status(EntryStatus::Present)
+                    | Term::NotTagSubtree(_)
+                    | Term::NotTagDirect(_)
+                    | Term::UnknownNegatedTag(_)
+            ),
+            (QueryExpr::And(es), false) | (QueryExpr::Or(es), true) => {
+                es.iter().any(|e| e.requires_managed_inner(negated))
+            }
+            (QueryExpr::Or(es), false) | (QueryExpr::And(es), true) => {
+                !es.is_empty() && es.iter().all(|e| e.requires_managed_inner(negated))
+            }
+        }
+    }
+
+    pub fn can_match_missing(&self) -> bool {
+        !self.forbids_missing_inner(false)
+    }
+
+    fn forbids_missing_inner(&self, negated: bool) -> bool {
+        match (self, negated) {
+            (QueryExpr::Not(inner), neg) => inner.forbids_missing_inner(!neg),
+            (QueryExpr::Term(t), false) => matches!(t, Term::Status(EntryStatus::Present)),
+            (QueryExpr::Term(t), true) => matches!(t, Term::Status(EntryStatus::Missing)),
+            (QueryExpr::And(es), false) | (QueryExpr::Or(es), true) => {
+                es.iter().any(|e| e.forbids_missing_inner(negated))
+            }
+            (QueryExpr::Or(es), false) | (QueryExpr::And(es), true) => {
+                !es.is_empty() && es.iter().all(|e| e.forbids_missing_inner(negated))
+            }
+        }
+    }
+
+    /// Soundly relax metadata-dependent subexpressions so non-matching disk items can be
+    /// skipped before stat/image/video probing.
+    pub(super) fn strip_meta_for_prefilter(&self) -> Option<QueryExpr> {
+        match self {
+            QueryExpr::Term(t) => (!t.needs_meta()).then(|| self.clone()),
+            QueryExpr::Not(inner) => (!inner.needs_meta()).then(|| self.clone()),
+            QueryExpr::And(es) => {
+                let kept: Vec<QueryExpr> = es
+                    .iter()
+                    .filter_map(Self::strip_meta_for_prefilter)
+                    .collect();
+                match kept.len() {
+                    0 => None,
+                    1 => kept.into_iter().next(),
+                    _ => Some(QueryExpr::And(kept)),
+                }
+            }
+            QueryExpr::Or(es) => {
+                if es.iter().any(QueryExpr::needs_meta) {
+                    None
+                } else {
+                    Some(self.clone())
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct QuerySpec {
-    /// Conjunction (AND) of disjunctions (OR).
+    /// Conjunction (AND) of disjunctions (OR). Kept for direct programmatic filters and simple queries.
     pub groups: Vec<Vec<Term>>,
+    /// Optional recursive boolean AST (ANDed with `groups` when both are present).
+    pub expr: Option<QueryExpr>,
     pub dir_scope: Option<DirScope>,
     pub sort: SortOrder,
     /// Non-fatal warnings produced while parsing the query.
@@ -234,38 +347,44 @@ impl QuerySpec {
 
     pub fn needs_meta(&self) -> bool {
         self.groups.iter().flatten().any(Term::needs_meta)
+            || self.expr.as_ref().is_some_and(QueryExpr::needs_meta)
     }
 
     pub fn needs_image_dims(&self) -> bool {
         self.groups.iter().flatten().any(Term::needs_image_dims)
+            || self.expr.as_ref().is_some_and(QueryExpr::needs_image_dims)
     }
 
     pub fn needs_duration(&self) -> bool {
         self.groups.iter().flatten().any(Term::needs_duration)
+            || self.expr.as_ref().is_some_and(QueryExpr::needs_duration)
     }
 
     /// True if every matching item must be a managed entry in `DomainState`.
     pub fn requires_managed(&self) -> bool {
-        self.groups.iter().any(|g| {
-            !g.is_empty()
-                && g.iter().all(|t| {
-                    matches!(
-                        t,
-                        Term::TagSubtree(_)
-                            | Term::TagDirect(_)
-                            | Term::Status(EntryStatus::Missing)
-                            | Term::UnknownTag(_)
-                    )
-                })
-        })
+        self.expr.as_ref().is_some_and(QueryExpr::requires_managed)
+            || self.groups.iter().any(|g| {
+                !g.is_empty()
+                    && g.iter().all(|t| {
+                        matches!(
+                            t,
+                            Term::TagSubtree(_)
+                                | Term::TagDirect(_)
+                                | Term::Status(EntryStatus::Missing)
+                                | Term::UnknownTag(_)
+                        )
+                    })
+            })
     }
 
     /// True if the query does not explicitly restrict to `status:present`.
     pub fn can_match_missing(&self) -> bool {
-        self.groups.iter().all(|g| {
-            g.iter()
-                .all(|t| !matches!(t, Term::Status(EntryStatus::Present)))
-        })
+        self.expr.as_ref().is_none_or(QueryExpr::can_match_missing)
+            && self.groups.iter().all(|g| {
+                g.is_empty()
+                    || g.iter()
+                        .any(|t| !matches!(t, Term::Status(EntryStatus::Present)))
+            })
     }
 }
 

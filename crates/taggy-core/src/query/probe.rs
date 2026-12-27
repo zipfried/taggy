@@ -5,8 +5,8 @@ use crate::scanner::ScannedItem;
 use crate::workspace::Workspace;
 
 use super::eval::{
-    eval_groups_in_mem, has_valid_dims_entry, has_valid_duration_entry, matches_dir_scope,
-    pre_lower_groups,
+    eval_groups_in_mem, eval_lowered_expr_in_mem, has_valid_dims_entry, has_valid_duration_entry,
+    matches_dir_scope, pre_lower_expr, pre_lower_groups,
 };
 use super::{MediaDimsLookup, QuerySpec, SortOrder, Term};
 
@@ -62,6 +62,11 @@ impl Workspace {
             .into_iter()
             .filter(|g| g.iter().all(|(t, _)| !t.needs_meta()))
             .collect();
+        let cheap_expr = spec
+            .expr
+            .as_ref()
+            .and_then(|e| e.strip_meta_for_prefilter())
+            .map(|e| pre_lower_expr(&e));
         let scope = spec.dir_scope.as_ref();
 
         if spec.requires_managed() {
@@ -107,7 +112,7 @@ impl Workspace {
                 .get(rel)
                 .map(|&eid| self.state.active_entry_tags(eid))
                 .unwrap_or(&[]);
-            if !cheap_groups.is_empty() {
+            if !cheap_groups.is_empty() || cheap_expr.is_some() {
                 let rel_lower = rel.to_lowercase();
                 if !eval_groups_in_mem(
                     &cheap_groups,
@@ -120,7 +125,20 @@ impl Workspace {
                     None,
                     None,
                     None,
-                ) {
+                ) || cheap_expr.as_ref().is_some_and(|ex| {
+                    !eval_lowered_expr_in_mem(
+                        ex,
+                        kind,
+                        EntryStatus::Present,
+                        &rel_lower,
+                        explicit,
+                        closure,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }) {
                     return false;
                 }
             }

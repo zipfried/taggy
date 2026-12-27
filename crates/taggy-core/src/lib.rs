@@ -28,8 +28,8 @@ pub use id::{EntryId, SavedViewId, TagId};
 pub use os_id::OsFileId;
 pub use query::{
     DirScope, ImageOrientation, MAX_QUERY_RESULTS, MediaDimsEntry, MediaDimsLookup,
-    MediaDurationEntry, QueryOutput, QuerySpec, RangeFilter, SortOrder, Term, eval_groups_in_mem,
-    matches_dir_scope,
+    MediaDurationEntry, QueryExpr, QueryOutput, QuerySpec, RangeFilter, SortOrder, Term,
+    eval_expr_in_mem, eval_groups_in_mem, matches_dir_scope,
 };
 pub use reconciler::{
     ComputedFingerprint, MissingReconcileInput, ReconcilePlan, ReconcileReport, VerifyInput,
