@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-27
+
+Bundled cross-platform CFF/OTF typography for softer, consistent font rendering across Windows, macOS, and Linux. Stays on SQLite schema v6 (fully compatible with `0.5.0` workspaces).
+
+### Added
+
+- **Bundled cross-platform CFF/OTF UI & monospace fonts**: Bundled `Taggy Sans` (Regular + Medium, merged from official GitHub releases of IBM Plex Sans `1.3.6` and Source Han Sans SC `2.005R` GB2312/CJK punctuation subset) and `IBM Plex Mono` (`2.5.0` Regular Latin/UI subset) as zero-copy embedded OTFs (~3.58 MiB total, SIL OFL 1.1), along with the reproducible `scripts/build_fonts.py` build script and official license files. Delivers consistent, softer font rendering on Windows DirectWrite, macOS, and Linux without requiring local font installation, while falling back to system fonts for rare characters outside the subset.
+
 ## [0.5.0] - 2026-12-27
 
 Saved views, tag aliases, recursive query AST, desktop selection/navigation/drag-in upgrades, lightbox zoom/pan, smart relink candidates, search completion, persisted workspace UI state, folded `Ctrl+K` power tools, and `en`/`zh-CN` localization.

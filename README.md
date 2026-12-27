@@ -15,7 +15,7 @@
 ---
 
 > [!CAUTION]
-> **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.5.0`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
+> **Early-stage, vibe-coded project**: Taggy is being built through rapid AI-assisted iteration and is currently at `0.5.1`. Although all workspace metadata is stored separately inside `.taggy/` (Taggy does not move or modify your files unless you explicitly rename or trash them), **please be cautious when using it on important files and keep backups**.
 
 ## Overview
 
@@ -141,3 +141,5 @@ On macOS, replace `Ctrl` with `Cmd`.
 ## License
 
 Released under the [MIT License](LICENSE).
+
+Bundled fonts (`IBM Plex Sans`, `IBM Plex Mono`, and `Source Han Sans SC`) are licensed under the SIL Open Font License 1.1; see [OFL-IBM-Plex.txt](assets/fonts/OFL-IBM-Plex.txt) and [OFL-Source-Han-Sans.txt](assets/fonts/OFL-Source-Han-Sans.txt).

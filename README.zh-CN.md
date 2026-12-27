@@ -15,7 +15,7 @@
 ---
 
 > [!CAUTION]
-> **开发阶段声明**：这是一个 Vibe Coding 项目，目前正处于高速迭代期（`0.5.0`）。尽管 Taggy 的所有元数据均保存在独立的 `.taggy/` 目录中、不会主动移动或修改你的文件，**依然强烈建议谨慎用于重要文件，并做好备份**。
+> **开发阶段声明**：这是一个 Vibe Coding 项目，目前正处于高速迭代期（`0.5.1`）。尽管 Taggy 的所有元数据均保存在独立的 `.taggy/` 目录中、不会主动移动或修改你的文件，**依然强烈建议谨慎用于重要文件，并做好备份**。
 
 ## 简介
 
@@ -141,3 +141,5 @@ macOS 下请将 `Ctrl` 替换为 `Cmd`。
 ## 开源协议
 
 基于 [MIT License](LICENSE) 发布。
+
+内置字体（`IBM Plex Sans`、`IBM Plex Mono` 与 `Source Han Sans SC`）基于 SIL Open Font License 1.1 协议分发，详见 [OFL-IBM-Plex.txt](assets/fonts/OFL-IBM-Plex.txt) 与 [OFL-Source-Han-Sans.txt](assets/fonts/OFL-Source-Han-Sans.txt)。
