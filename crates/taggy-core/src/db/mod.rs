@@ -29,6 +29,7 @@ pub struct LoadDiagnostics {
     pub invalid_entry_kinds: usize,
     pub invalid_entry_statuses: usize,
     pub skipped_entry_tags: usize,
+    pub skipped_saved_views: usize,
 }
 
 impl LoadDiagnostics {
@@ -39,6 +40,7 @@ impl LoadDiagnostics {
             + self.invalid_entry_kinds
             + self.invalid_entry_statuses
             + self.skipped_entry_tags
+            + self.skipped_saved_views
     }
 
     pub fn is_clean(&self) -> bool {
@@ -46,7 +48,7 @@ impl LoadDiagnostics {
     }
 }
 
-pub const DB_VERSION: i32 = 5;
+pub const DB_VERSION: i32 = 6;
 pub const MAX_RECENT_TAGS: usize = 50;
 
 /// Unified local media metadata cache row for both images (dimensions) and videos (dimensions + duration).

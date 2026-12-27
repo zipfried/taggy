@@ -1145,3 +1145,102 @@ fn sort_browse_items_orders_folders_mixed_case_unicode_size_and_mtime() {
         ]
     );
 }
+
+#[test]
+fn saved_views_crud_persists_and_supports_undo_redo() {
+    let dir = tempdir().unwrap();
+    let (v1_id, v2_id) = {
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+
+        // Validation
+        assert!(matches!(
+            ws.create_saved_view("   ", "tag:fav", None, None, false),
+            Err(TaggyError::InvalidSavedView(_))
+        ));
+        assert!(matches!(
+            ws.create_saved_view("Empty", "   ", None, Some("  ".into()), false),
+            Err(TaggyError::InvalidSavedView(_))
+        ));
+        let bogus = SavedViewId::new_v7();
+        assert!(matches!(
+            ws.rename_saved_view(bogus, "Nope"),
+            Err(TaggyError::SavedViewNotFound(id)) if id == bogus
+        ));
+        assert!(matches!(
+            ws.delete_saved_view(bogus),
+            Err(TaggyError::SavedViewNotFound(id)) if id == bogus
+        ));
+
+        // Create query-only and dir-scoped views
+        let v1 = ws
+            .create_saved_view(
+                "  Favorites  ",
+                " tag:fav ",
+                Some("modified_desc".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(v1.name, "Favorites");
+        assert_eq!(v1.query, "tag:fav");
+        assert_eq!(v1.sort_order.as_deref(), Some("modified_desc"));
+        assert_eq!(v1.dir_scope, None);
+        assert!(!v1.dir_recursive);
+        assert_eq!(v1.sort_idx, 0);
+
+        let v2 = ws
+            .create_saved_view("Drum Loops", "", None, Some("samples\\drums".into()), true)
+            .unwrap();
+        assert_eq!(v2.dir_scope.as_deref(), Some("samples/drums"));
+        assert!(v2.dir_recursive);
+        assert_eq!(v2.sort_idx, 1);
+
+        let listed = ws.list_saved_views();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, v1.id);
+        assert_eq!(listed[1].id, v2.id);
+
+        // Undo/redo create
+        ws.undo().unwrap();
+        assert_eq!(ws.list_saved_views().len(), 1);
+        ws.redo().unwrap();
+        assert_eq!(ws.list_saved_views().len(), 2);
+
+        // Rename + undo/redo
+        assert!(matches!(
+            ws.rename_saved_view(v1.id, "  "),
+            Err(TaggyError::InvalidSavedView(_))
+        ));
+        ws.rename_saved_view(v1.id, "Top Picks").unwrap();
+        assert_eq!(ws.list_saved_views()[0].name, "Top Picks");
+        ws.undo().unwrap();
+        assert_eq!(ws.list_saved_views()[0].name, "Favorites");
+        ws.redo().unwrap();
+        assert_eq!(ws.list_saved_views()[0].name, "Top Picks");
+
+        // Delete + undo/redo (leave v2 deleted? undo delete so both persist!)
+        ws.delete_saved_view(v2.id).unwrap();
+        assert_eq!(ws.list_saved_views().len(), 1);
+        ws.undo().unwrap();
+        assert_eq!(ws.list_saved_views().len(), 2);
+        ws.redo().unwrap();
+        assert_eq!(ws.list_saved_views().len(), 1);
+        ws.undo().unwrap();
+        assert_eq!(ws.list_saved_views().len(), 2);
+
+        (v1.id, v2.id)
+    };
+
+    // Reopen from disk and verify persistence
+    let ws = Workspace::open(dir.path()).unwrap();
+    let listed = ws.list_saved_views();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, v1_id);
+    assert_eq!(listed[0].name, "Top Picks");
+    assert_eq!(listed[0].query, "tag:fav");
+    assert_eq!(listed[0].sort_order.as_deref(), Some("modified_desc"));
+    assert_eq!(listed[1].id, v2_id);
+    assert_eq!(listed[1].name, "Drum Loops");
+    assert_eq!(listed[1].dir_scope.as_deref(), Some("samples/drums"));
+    assert!(listed[1].dir_recursive);
+}

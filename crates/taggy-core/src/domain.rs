@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::id::{EntryId, TagId};
+use crate::id::{EntryId, SavedViewId, TagId};
 use crate::os_id::OsFileId;
 use crate::workspace::TagCounts;
 
@@ -92,6 +92,17 @@ pub struct EntryState {
     pub status: EntryStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedViewState {
+    pub id: SavedViewId,
+    pub name: String,
+    pub query: String,
+    pub sort_order: Option<String>,
+    pub dir_scope: Option<String>,
+    pub dir_recursive: bool,
+    pub sort_idx: i64,
+}
+
 /// Authoritative in-memory domain state backed by `.taggy/taggy.sqlite`.
 #[derive(Debug, Clone, Default)]
 pub struct DomainState {
@@ -99,6 +110,7 @@ pub struct DomainState {
     pub tags: HashMap<TagId, TagState>,
     pub entries: HashMap<EntryId, EntryState>,
     pub entry_tags: HashSet<(EntryId, TagId)>,
+    pub saved_views: HashMap<SavedViewId, SavedViewState>,
 
     // Derived materialized views (recomputed by `finalize`)
     pub effective_parent: HashMap<TagId, Option<TagId>>,
@@ -131,6 +143,7 @@ pub struct DomainPatch {
     pub tags: HashMap<TagId, (Option<TagState>, Option<TagState>)>,
     pub entries: HashMap<EntryId, (Option<EntryState>, Option<EntryState>)>,
     pub entry_tags: HashMap<(EntryId, TagId), (bool, bool)>,
+    pub saved_views: HashMap<SavedViewId, (Option<SavedViewState>, Option<SavedViewState>)>,
     pub file_ids: HashMap<EntryId, (FileIdSnapshot, FileIdSnapshot)>,
     pub media_meta_ops: Vec<MediaMetaOp>,
 }
@@ -140,6 +153,7 @@ impl DomainPatch {
         self.tags.is_empty()
             && self.entries.is_empty()
             && self.entry_tags.is_empty()
+            && self.saved_views.is_empty()
             && self.file_ids.is_empty()
             && self.media_meta_ops.is_empty()
     }
@@ -190,6 +204,24 @@ impl DomainPatch {
         }
     }
 
+    pub fn record_saved_view(
+        &mut self,
+        state: &DomainState,
+        id: SavedViewId,
+        after: Option<SavedViewState>,
+    ) {
+        let before = self
+            .saved_views
+            .get(&id)
+            .map(|(b, _)| b.clone())
+            .unwrap_or_else(|| state.saved_views.get(&id).cloned());
+        if before == after {
+            self.saved_views.remove(&id);
+        } else {
+            self.saved_views.insert(id, (before, after));
+        }
+    }
+
     pub fn record_file_id(
         &mut self,
         entry_id: EntryId,
@@ -214,6 +246,7 @@ impl DomainState {
     /// and update derived indexes. Uses an O(K) incremental fast path when `patch.tags.is_empty()`
     /// and derived tag tables are already materialized; falls back to full `finalize()` otherwise.
     pub fn apply_patch(&mut self, patch: &DomainPatch, forward: bool) {
+        self.apply_saved_views_patch(patch, forward);
         if patch.tags.is_empty() && (self.tags.is_empty() || !self.effective_parent.is_empty()) {
             self.apply_patch_incremental(patch, forward);
             return;
@@ -252,6 +285,20 @@ impl DomainState {
         self.entry_tags
             .retain(|(eid, tid)| self.entries.contains_key(eid) && self.tags.contains_key(tid));
         self.finalize();
+    }
+
+    fn apply_saved_views_patch(&mut self, patch: &DomainPatch, forward: bool) {
+        for (&id, (before, after)) in &patch.saved_views {
+            let target = if forward { after } else { before };
+            match target {
+                Some(v) => {
+                    self.saved_views.insert(id, v.clone());
+                }
+                None => {
+                    self.saved_views.remove(&id);
+                }
+            }
+        }
     }
 
     fn compute_entry_antichain(&self, raw_tids: impl IntoIterator<Item = TagId>) -> Vec<TagId> {

@@ -44,3 +44,4 @@ macro_rules! define_id {
 
 define_id!(TagId);
 define_id!(EntryId);
+define_id!(SavedViewId);

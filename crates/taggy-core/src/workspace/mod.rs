@@ -12,15 +12,16 @@ use crate::db::{
     prune_orphan_media_meta, query_data_version, upsert_media_dims, upsert_media_meta,
     upsert_recent_tag,
 };
-use crate::domain::{DomainState, EntryKind, EntryStatus};
+use crate::domain::{DomainState, EntryKind, EntryStatus, SavedViewState};
 use crate::error::{Result, TaggyError};
-use crate::id::{EntryId, TagId};
+use crate::id::{EntryId, SavedViewId, TagId};
 use crate::migrate::{has_legacy_local_db, has_legacy_oplogs, migrate_legacy_workspace};
 use crate::undo::{MAX_UNDO_STEPS, UndoStack};
 use crate::workspace_fs::{db_path, init_workspace, load_workspace_config, local_dir, lock_path};
 
 mod browse;
 mod entries;
+mod saved_views;
 mod tags;
 mod undo;
 
@@ -37,6 +38,31 @@ pub struct TagRecord {
     pub name: String,
     pub color: Option<String>,
     pub sort_order: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedViewRecord {
+    pub id: SavedViewId,
+    pub name: String,
+    pub query: String,
+    pub sort_order: Option<String>,
+    pub dir_scope: Option<String>,
+    pub dir_recursive: bool,
+    pub sort_idx: i64,
+}
+
+impl From<&SavedViewState> for SavedViewRecord {
+    fn from(s: &SavedViewState) -> Self {
+        Self {
+            id: s.id,
+            name: s.name.clone(),
+            query: s.query.clone(),
+            sort_order: s.sort_order.clone(),
+            dir_scope: s.dir_scope.clone(),
+            dir_recursive: s.dir_recursive,
+            sort_idx: s.sort_idx,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

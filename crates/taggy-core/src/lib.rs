@@ -19,10 +19,12 @@ pub mod workspace_fs;
 
 pub use config::{WorkspaceConfig, atomic_write};
 pub use db::{LoadDiagnostics, MAX_RECENT_TAGS, MediaMeta, MediaMetaCache};
-pub use domain::{DeleteTagMode, DomainState, EntryKind, EntryState, EntryStatus, TagState};
+pub use domain::{
+    DeleteTagMode, DomainState, EntryKind, EntryState, EntryStatus, SavedViewState, TagState,
+};
 pub use error::{Result, TaggyError};
 pub use hash::{DirSignature, compute_full_hash, compute_quick_hash};
-pub use id::{EntryId, TagId};
+pub use id::{EntryId, SavedViewId, TagId};
 pub use os_id::OsFileId;
 pub use query::{
     DirScope, ImageOrientation, MAX_QUERY_RESULTS, MediaDimsEntry, MediaDimsLookup,
@@ -40,6 +42,6 @@ pub use scanner::{
 pub use undo::MAX_UNDO_STEPS;
 pub use watcher::{WatchEvent, WorkspaceWatcher};
 pub use workspace::{
-    BrowseItem, EntryRecord, MediaDimsCache, MediaDimsRow, RawDirEntry, TagCounts, TagRecord,
-    Workspace, list_child_dirs_with_children, read_dir_raw,
+    BrowseItem, EntryRecord, MediaDimsCache, MediaDimsRow, RawDirEntry, SavedViewRecord, TagCounts,
+    TagRecord, Workspace, list_child_dirs_with_children, read_dir_raw,
 };

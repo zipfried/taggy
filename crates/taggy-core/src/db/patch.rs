@@ -132,6 +132,41 @@ pub fn apply_domain_patch(conn: &mut Connection, patch: &DomainPatch, forward: b
         }
     }
 
+    // 6b. Delete removed saved_views and upsert active saved_views.
+    if !patch.saved_views.is_empty() {
+        let mut del_sv = tx.prepare_cached("DELETE FROM saved_views WHERE id = ?1")?;
+        let mut upsert_sv = tx.prepare_cached(
+            "INSERT INTO saved_views (id, name, query, sort_order, dir_scope, dir_recursive, sort_idx)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 query = excluded.query,
+                 sort_order = excluded.sort_order,
+                 dir_scope = excluded.dir_scope,
+                 dir_recursive = excluded.dir_recursive,
+                 sort_idx = excluded.sort_idx",
+        )?;
+        for (&id, (before, after)) in &patch.saved_views {
+            let target = if forward { after } else { before };
+            match target {
+                None => {
+                    del_sv.execute(params![id.to_string()])?;
+                }
+                Some(v) => {
+                    upsert_sv.execute(params![
+                        v.id.to_string(),
+                        v.name,
+                        v.query,
+                        v.sort_order,
+                        v.dir_scope,
+                        i64::from(v.dir_recursive),
+                        v.sort_idx,
+                    ])?;
+                }
+            }
+        }
+    }
+
     // 7. Apply local_file_ids patch atomically.
     if !patch.file_ids.is_empty() {
         let mut del_by_entry =

@@ -6,7 +6,7 @@ use super::schema::init_connection;
 use super::*;
 use crate::domain::{DomainPatch, EntryKind, EntryStatus, TagState};
 use crate::error::TaggyError;
-use crate::id::{EntryId, TagId};
+use crate::id::{EntryId, SavedViewId, TagId};
 use crate::os_id::OsFileId;
 
 #[test]
@@ -564,7 +564,7 @@ fn upgrades_v4_to_v5_drops_unused_indexes_cascades_file_ids_and_creates_backup()
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, DB_VERSION);
 
     // Orphan row was filtered out during migration; valid row preserved.
     let file_ids = load_local_file_ids(&conn).unwrap();
@@ -572,7 +572,7 @@ fn upgrades_v4_to_v5_drops_unused_indexes_cascades_file_ids_and_creates_backup()
     assert!(file_ids.contains_key(&e1));
     assert!(!file_ids.contains_key(&orphan));
 
-    // Exactly the 4 retained explicit indexes exist in sqlite_master.
+    // Exactly the 5 retained explicit indexes exist in sqlite_master.
     let mut stmt = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -592,6 +592,7 @@ fn upgrades_v4_to_v5_drops_unused_indexes_cascades_file_ids_and_creates_backup()
             "idx_entries_present_rel_path",
             "idx_entry_tags_tag",
             "idx_local_recent_tags_used",
+            "idx_tag_aliases_lower",
             "idx_tags_parent",
         ]
     );
@@ -612,6 +613,103 @@ fn upgrades_v4_to_v5_drops_unused_indexes_cascades_file_ids_and_creates_backup()
         200,
     );
     assert!(orphan_insert.is_err());
+}
+
+#[test]
+fn upgrades_v5_to_v6_creates_saved_views_and_tag_aliases_with_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_file = dir.path().join("v5.sqlite");
+    let t1 = TagId::new_v7();
+    let missing_tag = TagId::new_v7();
+    {
+        let conn = Connection::open(&db_file).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE tags (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT,
+                 color TEXT, is_divider INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX idx_tags_parent ON tags(parent_id);
+             CREATE TABLE entries (
+                 id TEXT PRIMARY KEY, rel_path TEXT NOT NULL, kind TEXT NOT NULL,
+                 status TEXT NOT NULL, size INTEGER, mtime_ms INTEGER,
+                 quick_hash TEXT, content_hash TEXT, dir_sig_json TEXT
+             );
+             CREATE UNIQUE INDEX idx_entries_present_rel_path ON entries(rel_path) WHERE status = 'present';
+             CREATE TABLE entry_tags (
+                 entry_id TEXT NOT NULL, tag_id TEXT NOT NULL,
+                 PRIMARY KEY (entry_id, tag_id),
+                 FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE,
+                 FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+             );
+             CREATE INDEX idx_entry_tags_tag ON entry_tags(tag_id);
+             CREATE TABLE local_file_ids (
+                 entry_id TEXT PRIMARY KEY, volume_id TEXT NOT NULL,
+                 file_id TEXT NOT NULL, updated_at INTEGER NOT NULL,
+                 UNIQUE (volume_id, file_id),
+                 FOREIGN KEY (entry_id) REFERENCES entries(id) ON DELETE CASCADE
+             );
+             CREATE TABLE local_media_meta (
+                 rel_path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL,
+                 width INTEGER, height INTEGER, duration_ms INTEGER
+             );
+             CREATE TABLE local_recent_tags (
+                 tag_id TEXT PRIMARY KEY, last_used_at INTEGER NOT NULL,
+                 FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+             );
+             CREATE INDEX idx_local_recent_tags_used ON local_recent_tags(last_used_at DESC);
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tags (id, name) VALUES (?1, 'drums')",
+            params![t1.to_string()],
+        )
+        .unwrap();
+    }
+
+    let conn = open_db(&db_file).unwrap();
+    let bak_file = dir.path().join("v5.sqlite.v5.bak");
+    assert!(bak_file.is_file(), "expected v5 pre-migration backup");
+
+    let version: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+
+    // Both new tables are usable and FK-enforced.
+    let sv_id = SavedViewId::new_v7();
+    conn.execute(
+        "INSERT INTO saved_views (id, name, query, sort_order, dir_scope, dir_recursive, sort_idx)
+         VALUES (?1, 'Drums', 'tag:drums', 'name_asc', 'samples', 1, 0)",
+        params![sv_id.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tag_aliases (tag_id, alias, alias_lower) VALUES (?1, 'Perc', 'perc')",
+        params![t1.to_string()],
+    )
+    .unwrap();
+    let orphan_alias = conn.execute(
+        "INSERT INTO tag_aliases (tag_id, alias, alias_lower) VALUES (?1, 'Bad', 'bad')",
+        params![missing_tag.to_string()],
+    );
+    assert!(orphan_alias.is_err());
+
+    // Deleting tag cascades into tag_aliases.
+    conn.execute("DELETE FROM tags WHERE id = ?1", params![t1.to_string()])
+        .unwrap();
+    let alias_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tag_aliases", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(alias_count, 0);
+
+    // Saved view survives and loads cleanly via load_domain_state.
+    let (state, diag) = load_domain_state_with_diagnostics(&conn).unwrap();
+    assert!(diag.is_clean());
+    assert_eq!(state.saved_views.len(), 1);
+    assert_eq!(state.saved_views[&sv_id].name, "Drums");
+    assert!(state.saved_views[&sv_id].dir_recursive);
 }
 
 #[test]

@@ -3,9 +3,9 @@ use std::str::FromStr;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::domain::{DomainState, EntryKind, EntryState, EntryStatus, TagState};
+use crate::domain::{DomainState, EntryKind, EntryState, EntryStatus, SavedViewState, TagState};
 use crate::error::Result;
-use crate::id::{EntryId, TagId};
+use crate::id::{EntryId, SavedViewId, TagId};
 
 use super::LoadDiagnostics;
 
@@ -19,7 +19,11 @@ pub fn is_domain_empty(conn: &Connection) -> Result<bool> {
         return Ok(false);
     }
     let link_count: i64 = conn.query_row("SELECT COUNT(*) FROM entry_tags", [], |r| r.get(0))?;
-    Ok(link_count == 0)
+    if link_count > 0 {
+        return Ok(false);
+    }
+    let view_count: i64 = conn.query_row("SELECT COUNT(*) FROM saved_views", [], |r| r.get(0))?;
+    Ok(view_count == 0)
 }
 
 pub fn load_domain_state_with_diagnostics(
@@ -153,10 +157,49 @@ pub fn load_domain_state_with_diagnostics(
         }
     }
 
+    let mut saved_views: HashMap<SavedViewId, SavedViewState> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, query, sort_order, dir_scope, dir_recursive, sort_idx
+             FROM saved_views",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (id_s, name, query, sort_order, dir_scope, dir_recursive, sort_idx) = row?;
+            let Ok(id) = SavedViewId::from_str(&id_s) else {
+                diag.skipped_saved_views += 1;
+                continue;
+            };
+            saved_views.insert(
+                id,
+                SavedViewState {
+                    id,
+                    name,
+                    query,
+                    sort_order,
+                    dir_scope,
+                    dir_recursive: dir_recursive != 0,
+                    sort_idx,
+                },
+            );
+        }
+    }
+
     let mut state = DomainState {
         tags,
         entries,
         entry_tags,
+        saved_views,
         ..Default::default()
     };
     state.finalize();
@@ -176,7 +219,8 @@ pub fn replace_domain_state(conn: &mut Connection, state: &DomainState) -> Resul
     tx.execute_batch(
         "DELETE FROM entry_tags;
          DELETE FROM entries;
-         DELETE FROM tags;",
+         DELETE FROM tags;
+         DELETE FROM saved_views;",
     )?;
     {
         let mut stmt = tx.prepare_cached(
@@ -221,6 +265,23 @@ pub fn replace_domain_state(conn: &mut Connection, state: &DomainState) -> Resul
             if state.entries.contains_key(&eid) && state.tags.contains_key(&tid) {
                 stmt.execute(params![eid.to_string(), tid.to_string()])?;
             }
+        }
+    }
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO saved_views (id, name, query, sort_order, dir_scope, dir_recursive, sort_idx)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for v in state.saved_views.values() {
+            stmt.execute(params![
+                v.id.to_string(),
+                v.name,
+                v.query,
+                v.sort_order,
+                v.dir_scope,
+                i64::from(v.dir_recursive),
+                v.sort_idx,
+            ])?;
         }
     }
     tx.commit()?;

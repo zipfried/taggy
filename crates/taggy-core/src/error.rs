@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::id::{EntryId, TagId};
+use crate::id::{EntryId, SavedViewId, TagId};
 
 #[derive(Debug, Error)]
 pub enum TaggyError {
@@ -29,6 +29,12 @@ pub enum TaggyError {
 
     #[error("entry path not found: {0}")]
     EntryPathNotFound(String),
+
+    #[error("saved view not found: {0}")]
+    SavedViewNotFound(SavedViewId),
+
+    #[error("invalid saved view: {0}")]
+    InvalidSavedView(String),
 
     #[error("cycle detected when moving tag")]
     CycleDetected,

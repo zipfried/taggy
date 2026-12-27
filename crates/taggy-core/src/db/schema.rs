@@ -66,6 +66,25 @@ CREATE TABLE IF NOT EXISTS local_recent_tags (
     FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_local_recent_tags_used ON local_recent_tags(last_used_at DESC);
+
+CREATE TABLE IF NOT EXISTS saved_views (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    query         TEXT NOT NULL,
+    sort_order    TEXT,
+    dir_scope     TEXT,
+    dir_recursive INTEGER NOT NULL DEFAULT 0,
+    sort_idx      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS tag_aliases (
+    tag_id      TEXT NOT NULL,
+    alias       TEXT NOT NULL,
+    alias_lower TEXT NOT NULL,
+    PRIMARY KEY (tag_id, alias_lower),
+    FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_tag_aliases_lower ON tag_aliases(alias_lower);
 "#;
 
 pub fn open_db(path: &Path) -> Result<Connection> {
@@ -183,7 +202,7 @@ fn check_foreign_keys(conn: &Connection) -> Result<()> {
 /// Incremental schema upgrade hook for older database versions (`0 < version < DB_VERSION`).
 fn upgrade_schema(conn: &Connection, from_version: i32) -> Result<()> {
     match from_version {
-        3 | 4 => {
+        3..=5 => {
             backup_db_before_upgrade(conn, from_version)?;
             let mut ver = from_version;
             if ver == 3 {
@@ -192,6 +211,10 @@ fn upgrade_schema(conn: &Connection, from_version: i32) -> Result<()> {
             }
             if ver == 4 {
                 migrate_v4_to_v5(conn)?;
+                ver = 5;
+            }
+            if ver == 5 {
+                migrate_v5_to_v6(conn)?;
             }
             check_foreign_keys(conn)?;
             Ok(())
@@ -278,4 +301,13 @@ fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
     })();
     let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
     res
+}
+
+/// Migrate schema v5 -> v6: add `saved_views` and `tag_aliases` tables (with `idx_tag_aliases_lower`).
+fn migrate_v5_to_v6(conn: &Connection) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA_SQL)?;
+    tx.execute_batch("PRAGMA user_version = 6;")?;
+    tx.commit()?;
+    Ok(())
 }
