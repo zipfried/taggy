@@ -222,6 +222,8 @@ impl TaggyApp {
                                 .collect();
                             self.expanded_dirs = updated_expanded;
                             self.save_workspace_ui_state();
+                            self.rebase_nav_history_on_rename(&old_rel, &new_rel);
+                            self.reload_dir_parent_children(&old_rel, cx);
                             if self
                                 .preview
                                 .rel_path

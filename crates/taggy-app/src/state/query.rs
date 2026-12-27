@@ -29,12 +29,52 @@ pub struct SearchCompletion {
     pub color_tag_id: Option<TagId>,
 }
 
-pub(crate) fn active_search_trailing_token(query: &str) -> &str {
-    if query.is_empty() || query.ends_with(char::is_whitespace) {
-        ""
+pub(crate) fn format_tag_token(prefix: &str, path: &str) -> String {
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '|' | '"'))
+    {
+        format!("{prefix}\"{}\"", path.replace('"', "\\\""))
     } else {
-        query.split_whitespace().last().unwrap_or("")
+        format!("{prefix}{path}")
     }
+}
+
+pub(crate) fn trailing_token_start(query: &str) -> usize {
+    if query.is_empty() || query.ends_with(char::is_whitespace) {
+        return query.len();
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut token_start = 0usize;
+    let mut quote_token_start = 0usize;
+    for (idx, ch) in query.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+            quote_token_start = token_start;
+        } else if ch.is_whitespace() || ch == '(' {
+            token_start = idx + ch.len_utf8();
+        }
+    }
+    if in_quotes {
+        quote_token_start
+    } else {
+        token_start
+    }
+}
+
+pub(crate) fn active_search_trailing_token(query: &str) -> &str {
+    &query[trailing_token_start(query)..]
 }
 use crate::preview::{PreviewKind, probe_image_dimensions, probe_video_meta, tool_available};
 use crate::theme::tag_color_for;
@@ -85,13 +125,9 @@ impl TaggyApp {
         cx: &mut Context<Self>,
     ) {
         let cur = self.search_input.read(cx).value().to_string();
-        let next = if cur.is_empty() || cur.ends_with(char::is_whitespace) {
-            format!("{cur}{token}")
-        } else if let Some(idx) = cur.rfind(char::is_whitespace) {
-            format!("{}{token}", &cur[..=idx])
-        } else {
-            token.to_string()
-        };
+        let start = trailing_token_start(&cur);
+        let next = format!("{}{token}", &cur[..start]);
+        self.search_has_text = !next.trim().is_empty();
         self.search_input.update(cx, |s, cx| {
             s.set_value(next, window, cx);
             s.focus(window, cx);
@@ -199,9 +235,11 @@ impl TaggyApp {
             .filter_map(|t| {
                 let path = self.tag_paths.get(&t.id)?;
                 if tag_needle.is_empty() || path.to_lowercase().contains(&tag_needle) {
+                    let prefix = format!("{neg}#");
+                    let tok = format_tag_token(&prefix, path);
                     return Some(SearchCompletion {
-                        label: format!("{neg}#{path}"),
-                        insert_token: format!("{neg}#{path} "),
+                        label: tok.clone(),
+                        insert_token: format!("{tok} "),
                         kind: SearchCompletionKind::Tag,
                         color_tag_id: Some(t.id),
                     });
@@ -209,9 +247,11 @@ impl TaggyApp {
                 let matched_alias = aliases.get(&t.id).and_then(|list| {
                     list.iter().find(|a| a.to_lowercase().contains(&tag_needle))
                 })?;
+                let prefix = format!("{neg}#");
+                let tok = format_tag_token(&prefix, path);
                 Some(SearchCompletion {
-                    label: format!("{neg}#{path} ({matched_alias})"),
-                    insert_token: format!("{neg}#{path} "),
+                    label: format!("{tok} ({matched_alias})"),
+                    insert_token: format!("{tok} "),
                     kind: SearchCompletionKind::Tag,
                     color_tag_id: Some(t.id),
                 })
@@ -220,9 +260,15 @@ impl TaggyApp {
             .collect();
 
         if !tag_needle.is_empty() {
+            let escaped = tag_needle.replace('"', "\\\"");
+            let insert_token = if neg.is_empty() {
+                format!("\"{escaped}\" ")
+            } else {
+                format!("-(\"{escaped}\") ")
+            };
             out.push(SearchCompletion {
                 label: format!("Filename contains \"{tag_needle}\""),
-                insert_token: format!("{neg}\"{tag_needle}\" "),
+                insert_token,
                 kind: SearchCompletionKind::Literal,
                 color_tag_id: None,
             });
@@ -320,6 +366,11 @@ impl TaggyApp {
     pub(crate) fn reload_active_dir_children(&mut self, cx: &mut Context<Self>) {
         let key = self.active_dir.clone().unwrap_or_default();
         self.spawn_load_dir_children(key, cx);
+    }
+
+    pub(crate) fn reload_dir_parent_children(&mut self, rel: &str, cx: &mut Context<Self>) {
+        let parent = taggy_core::path::rel_parent(rel).unwrap_or("").to_string();
+        self.spawn_load_dir_children(parent, cx);
     }
 
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
@@ -554,7 +605,19 @@ impl TaggyApp {
         if !self.preview.open && !self.lightbox.open {
             return;
         }
-        let focused_rel = self.focused_item().map(|i| i.rel_path.as_str());
+        let focused_item = self.focused_item().cloned();
+        let focused_rel = focused_item.as_ref().map(|i| i.rel_path.as_str());
+        if self.lightbox.open {
+            match focused_item.as_ref() {
+                None => {
+                    self.close_lightbox(cx);
+                }
+                Some(item) if self.lightbox.rel_path.as_deref() != Some(item.rel_path.as_str()) => {
+                    self.sync_lightbox_to_item(item, cx);
+                }
+                _ => {}
+            }
+        }
         if self.preview.rel_path.as_deref() != focused_rel || self.preview.data.is_none() {
             self.refresh_preview(cx);
         }
@@ -713,7 +776,7 @@ impl TaggyApp {
                 (true, false) => "-#",
                 (true, true) => "-=#",
             };
-            parts.push(format!("{prefix}{}", chip.full_path));
+            parts.push(format_tag_token(prefix, &chip.full_path));
         }
         for term in &self.special_terms {
             match term {
@@ -776,6 +839,8 @@ impl TaggyApp {
             self.sort_order = Self::parse_sort_order_key(sort_key);
         }
         self.record_nav_transition(view.dir_scope);
+        self.suppress_saved_view_clear = true;
+        self.search_has_text = !view.query.trim().is_empty();
         self.search_input
             .update(cx, |s, cx| s.set_value(view.query, window, cx));
         self.active_saved_view = Some(view.id);
@@ -858,6 +923,7 @@ impl TaggyApp {
 
     pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_saved_view = None;
+        self.search_has_text = false;
         self.filter_chips.clear();
         self.special_terms.clear();
         self.record_nav_transition(None);
@@ -903,14 +969,61 @@ impl TaggyApp {
         self.set_active_dir(next, cx);
     }
 
-    pub fn nav_back(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.nav_back.pop() else {
-            return;
-        };
-        if self.nav_forward.len() >= MAX_NAV_HISTORY {
-            self.nav_forward.remove(0);
+    fn nav_dir_exists(&self, dir: &Option<String>) -> bool {
+        match dir {
+            None => true,
+            Some(rel) => self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| join_rel_path(ws.root(), rel).is_dir()),
         }
-        self.nav_forward.push(self.active_dir.clone());
+    }
+
+    pub(crate) fn rebase_nav_history_on_rename(&mut self, old_rel: &str, new_rel: &str) {
+        let old_prefix = format!("{old_rel}/");
+        let rebase = |entry: &mut Option<String>| {
+            if let Some(cur) = entry.as_deref() {
+                if cur == old_rel {
+                    *entry = Some(new_rel.to_string());
+                } else if let Some(rest) = cur.strip_prefix(&old_prefix) {
+                    *entry = Some(format!("{new_rel}/{rest}"));
+                }
+            }
+        };
+        for entry in &mut self.nav_back {
+            rebase(entry);
+        }
+        for entry in &mut self.nav_forward {
+            rebase(entry);
+        }
+    }
+
+    pub(crate) fn prune_nav_history_on_remove(&mut self, rel: &str) {
+        let prefix = format!("{rel}/");
+        let keep = |entry: &Option<String>| match entry.as_deref() {
+            None => true,
+            Some(cur) => cur != rel && !cur.starts_with(&prefix),
+        };
+        self.nav_back.retain(keep);
+        self.nav_forward.retain(keep);
+    }
+
+    pub fn nav_back(&mut self, cx: &mut Context<Self>) {
+        let target = loop {
+            let Some(cand) = self.nav_back.pop() else {
+                return;
+            };
+            if self.nav_dir_exists(&cand) {
+                break cand;
+            }
+        };
+        if self.nav_dir_exists(&self.active_dir) {
+            if self.nav_forward.len() >= MAX_NAV_HISTORY {
+                self.nav_forward.remove(0);
+            }
+            self.nav_forward.push(self.active_dir.clone());
+        }
+        self.active_saved_view = None;
         self.active_dir = target;
         self.marquee = None;
         self.preview.cancel_pending_thumbs();
@@ -920,13 +1033,21 @@ impl TaggyApp {
     }
 
     pub fn nav_forward(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.nav_forward.pop() else {
-            return;
+        let target = loop {
+            let Some(cand) = self.nav_forward.pop() else {
+                return;
+            };
+            if self.nav_dir_exists(&cand) {
+                break cand;
+            }
         };
-        if self.nav_back.len() >= MAX_NAV_HISTORY {
-            self.nav_back.remove(0);
+        if self.nav_dir_exists(&self.active_dir) {
+            if self.nav_back.len() >= MAX_NAV_HISTORY {
+                self.nav_back.remove(0);
+            }
+            self.nav_back.push(self.active_dir.clone());
         }
-        self.nav_back.push(self.active_dir.clone());
+        self.active_saved_view = None;
         self.active_dir = target;
         self.marquee = None;
         self.preview.cancel_pending_thumbs();

@@ -52,7 +52,10 @@ pub fn render_sidebar(
         .active_resize
         .is_some_and(|r| r.side == ResizeSide::Sidebar);
 
-    let is_all_active = app.filter_chips.is_empty() && app.special_terms.is_empty();
+    let is_all_active = app.filter_chips.is_empty()
+        && app.special_terms.is_empty()
+        && !app.search_has_text
+        && app.active_saved_view.is_none();
     let is_untagged_active = app.special_terms.contains(&Term::Untagged);
     let is_missing_active = app
         .special_terms
@@ -102,15 +105,8 @@ pub fn render_sidebar(
                             mono_font: mono_font.clone(),
                             p,
                         },
-                        cx.listener(|this, _, _, cx| {
-                            this.filter_chips.clear();
-                            this.special_terms.clear();
-                            if this.active_dir.is_some() {
-                                this.set_active_dir(None, cx);
-                            } else {
-                                this.refresh_items(cx);
-                                cx.notify();
-                            }
+                        cx.listener(|this, _, window, cx| {
+                            this.clear_all_filters(window, cx);
                         }),
                     ))
                     .child(smart_filter_row(

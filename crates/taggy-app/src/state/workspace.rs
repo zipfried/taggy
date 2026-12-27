@@ -9,7 +9,7 @@ use taggy_core::{
     EntryId, EntryKind, ScannedItem, TaggyError, VerifyReport, WatchEvent, Workspace,
     WorkspaceWatcher, compute_entry_fingerprints,
     path::join_rel_path,
-    plan_reconcile_missing, plan_verify_managed, scan_workspace_parallel_with_progress,
+    plan_reconcile_missing, plan_verify_managed, scan_workspace_parallel_with_controls,
     workspace_fs::{is_workspace_root, thumbs_dir},
 };
 
@@ -738,15 +738,21 @@ impl TaggyApp {
         })
         .detach();
 
+        let cancel = self.scan_cancel.clone();
+        let cancel_check = cancel.clone();
         let root = ws.root().to_path_buf();
         let cfg = ws.config().clone();
         cx.spawn(async move |this, cx| {
             let (scanned, pos, live_paths) = cx
                 .background_executor()
                 .spawn(async move {
-                    let scanned =
-                        scan_workspace_parallel_with_progress(&root, &cfg, Some(&progress_bg))
-                            .unwrap_or_default();
+                    let scanned = scan_workspace_parallel_with_controls(
+                        &root,
+                        &cfg,
+                        Some(&progress_bg),
+                        Some(&cancel),
+                    )
+                    .unwrap_or_default();
                     let mut pos: HashMap<String, usize> = HashMap::with_capacity(scanned.len());
                     let mut live_paths: HashSet<String> = HashSet::with_capacity(scanned.len());
                     for (i, s) in scanned.iter().enumerate() {
@@ -765,7 +771,8 @@ impl TaggyApp {
                 app.index_ready = true;
                 app.recompute_smart_counts();
 
-                if app.open_epoch == open_epoch
+                if !cancel_check.load(Ordering::Relaxed)
+                    && app.open_epoch == open_epoch
                     && let Some(ws) = &mut app.workspace
                 {
                     match ws.prune_orphan_media_meta(&live_paths) {

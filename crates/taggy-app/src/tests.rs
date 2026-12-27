@@ -3717,7 +3717,8 @@ fn a2_copy_external_entries_collision_skip_and_reject_self() {
     ];
     let res = copy_external_entries(ws.path(), None, &sources);
     assert_eq!(res.skipped, 1);
-    assert_eq!(res.imported.len(), 2);
+    assert_eq!(res.tag_targets.len(), 2);
+    assert_eq!(res.imported.len(), 3);
     assert_eq!(res.errors.len(), 0);
     assert_eq!(
         std::fs::read(ws.path().join("photo.png")).unwrap(),
@@ -4464,4 +4465,82 @@ fn a8b_command_palette_bilingual_search_and_modal_placeholders(cx: &mut TestAppC
     );
     assert!(modal_placeholder(&ModalKind::SaveView, Locale::ZhCn).contains("视图"));
     assert!(modal_placeholder(&ModalKind::QuickTag, Locale::En).contains("tag"));
+}
+
+#[gpui_kit::test]
+fn reviewer_fixes_saved_view_highlight_quoting_drag_in_and_lightbox_sync(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let ext = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.png"), b"png").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"txt").unwrap();
+    let ext_folder = ext.path().join("pack");
+    std::fs::create_dir_all(&ext_folder).unwrap();
+    std::fs::write(ext_folder.join("c.wav"), b"wav").unwrap();
+
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let spaced_tag = ws.create_tag(None, "Drum Loops", None).unwrap();
+    ws.tag_paths(&[("a.png", taggy_core::EntryKind::File)], spaced_tag)
+        .unwrap();
+    drop(ws);
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, cx_handle) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    cx_handle.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            // #1 + #2: quoted tag path with spaces round-trips and keeps active_saved_view
+            app.set_tag_filter(spaced_tag, false, false, cx);
+            let q = app.compose_saved_view_query("");
+            assert_eq!(q, "#\"Drum Loops\"");
+            app.open_modal(crate::model::ModalKind::SaveView, "Loops", window, cx);
+            app.submit_modal_inner(false, window, cx);
+            let sv_id = app.saved_views[0].id;
+            app.clear_all_filters(window, cx);
+            app.apply_saved_view(sv_id, window, cx);
+            assert_eq!(app.active_saved_view, Some(sv_id));
+            assert!(app.search_has_text);
+            assert!(!app.suppress_saved_view_clear || app.active_saved_view == Some(sv_id));
+
+            // #2: negated literal completion emits -("...") and trailing paren token splits cleanly
+            let neg_hits = app.search_completions("-ki");
+            assert_eq!(neg_hits.last().unwrap().insert_token, "-(\"ki\") ");
+            assert_eq!(
+                crate::state::active_search_trailing_token("(ext:p"),
+                "ext:p"
+            );
+
+            // #4: non-existent descendant path is still detected as inside src_dir
+            let self_dir = dir.path().join("self_test");
+            std::fs::create_dir_all(&self_dir).unwrap();
+            let future_nested = self_dir.join("new_sub/deep");
+            assert!(crate::state::is_same_or_descendant_dir(
+                &self_dir,
+                &future_nested
+            ));
+
+            // #4: dropped folder indexes descendant files too
+            let res = crate::state::copy_external_entries(dir.path(), None, &[ext_folder]);
+            assert_eq!(res.tag_targets.len(), 1);
+            assert!(
+                res.imported
+                    .iter()
+                    .any(|(r, k)| r == "pack/c.wav" && *k == taggy_core::EntryKind::File)
+            );
+
+            // #5: Lightbox closes cleanly when focused item disappears from filtered list
+            app.clear_all_filters(window, cx);
+            app.set_tag_filter(spaced_tag, false, false, cx);
+            assert_eq!(app.items.len(), 1);
+            let a_eid = app.items[0].entry_id.unwrap();
+            app.select_row(0, false, false, cx);
+            app.open_lightbox(cx);
+            assert!(app.lightbox.open);
+            app.untag_entry(a_eid, spaced_tag, cx);
+            assert!(app.items.is_empty());
+            assert!(!app.lightbox.open);
+        });
+    });
 }

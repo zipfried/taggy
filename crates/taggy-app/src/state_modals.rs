@@ -1156,6 +1156,7 @@ impl TaggyApp {
     }
 
     pub fn pick_relink_target(&mut self, entry_id: EntryId, cx: &mut Context<Self>) {
+        let open_epoch = self.open_epoch;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: true,
@@ -1170,6 +1171,9 @@ impl TaggyApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
+                if app.open_epoch != open_epoch {
+                    return;
+                }
                 let rel_opt = app
                     .workspace
                     .as_ref()

@@ -38,6 +38,8 @@ pub(crate) use preview::lightbox_wheel_zoom_factor;
 pub(crate) use preview::next_lightbox_scale;
 pub use query::SearchCompletionKind;
 #[cfg(test)]
+pub(crate) use query::active_search_trailing_token;
+#[cfg(test)]
 pub use selection::{MarqueeRect, marquee_intersecting_grid, marquee_intersecting_list};
 
 use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs, WorkspaceUiState};
@@ -217,6 +219,7 @@ pub struct TaggyApp {
     pub tag_aliases: HashMap<TagId, Vec<String>>,
     pub saved_views: Vec<taggy_core::SavedViewRecord>,
     pub active_saved_view: Option<taggy_core::SavedViewId>,
+    pub(super) suppress_saved_view_clear: bool,
     pub tag_rows: Vec<SidebarTagRow>,
     pub expanded_tags: HashSet<TagId>,
 
@@ -374,7 +377,11 @@ impl TaggyApp {
                 InputEvent::Change => {
                     this.search_has_text = !this.search_input.read(cx).value().trim().is_empty();
                     this.search_completion_cursor = None;
-                    this.active_saved_view = None;
+                    if this.suppress_saved_view_clear {
+                        this.suppress_saved_view_clear = false;
+                    } else {
+                        this.active_saved_view = None;
+                    }
                     this.search_epoch += 1;
                     let epoch = this.search_epoch;
                     cx.spawn(async move |this, cx| {
@@ -555,6 +562,7 @@ impl TaggyApp {
             tag_aliases: HashMap::new(),
             saved_views: Vec::new(),
             active_saved_view: None,
+            suppress_saved_view_clear: false,
             tag_rows: Vec::new(),
             expanded_tags: HashSet::new(),
 

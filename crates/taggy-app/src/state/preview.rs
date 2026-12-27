@@ -242,10 +242,21 @@ impl TaggyApp {
         }
         let dx = pos.x - drag.start_mouse.x;
         let dy = pos.y - drag.start_mouse.y;
-        self.lightbox
-            .scroll
-            .set_offset(point(drag.start_offset.x + dx, drag.start_offset.y + dy));
+        let max_off = self.lightbox.scroll.max_offset();
+        let next_x = (drag.start_offset.x + dx).clamp(-max_off.x, px(0.0));
+        let next_y = (drag.start_offset.y + dy).clamp(-max_off.y, px(0.0));
+        self.lightbox.scroll.set_offset(point(next_x, next_y));
         cx.notify();
+    }
+
+    pub(crate) fn sync_lightbox_to_item(&mut self, item: &BrowseItem, cx: &mut Context<Self>) {
+        self.lightbox.rel_path = Some(item.rel_path.clone());
+        self.lightbox.image_path = None;
+        self.lightbox.dimensions = None;
+        self.lightbox.zoom = LightboxZoom::Fit;
+        self.lightbox.pan_drag = None;
+        self.lightbox.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.load_lightbox_asset(item, cx);
     }
 
     pub fn finish_lightbox_pan(&mut self) {
