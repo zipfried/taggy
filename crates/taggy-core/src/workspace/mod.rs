@@ -21,11 +21,13 @@ use crate::workspace_fs::{db_path, init_workspace, load_workspace_config, local_
 
 mod browse;
 mod entries;
+mod export;
 mod saved_views;
 mod tags;
 mod undo;
 
 pub use browse::{RawDirEntry, list_child_dirs_with_children, read_dir_raw, sort_browse_items};
+pub use export::{ExportTagNode, TAG_TREE_EXPORT_VERSION, TagImportSummary, TagTreeExport};
 
 pub type MediaDimsCache = HashMap<String, (u64, i64, Option<(u32, u32)>)>;
 pub type MediaDimsRow = (String, u64, i64, Option<(u32, u32)>);

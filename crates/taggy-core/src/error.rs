@@ -36,6 +36,9 @@ pub enum TaggyError {
     #[error("invalid saved view: {0}")]
     InvalidSavedView(String),
 
+    #[error("invalid tag export: {0}")]
+    InvalidTagExport(String),
+
     #[error("cycle detected when moving tag")]
     CycleDetected,
 

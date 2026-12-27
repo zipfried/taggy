@@ -1,10 +1,11 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
 use crate::config::WorkspaceConfig;
 use crate::domain::EntryKind;
+use crate::error::{Result, TaggyError};
 use crate::path::{TAGGY_DIR, normalize_rel_str};
 use crate::workspace_fs::is_nested_workspace_dir;
 
@@ -57,7 +58,23 @@ pub fn scan_workspace_parallel_with_stats(
     config: &WorkspaceConfig,
     cancel: &AtomicBool,
 ) -> ScanReport {
-    scan_dir_rec(root, root, "", config, cancel)
+    scan_dir_rec(root, root, "", config, cancel, None)
+}
+
+/// Same as [`scan_workspace_parallel`], optionally incrementing `progress` (relaxed) as each
+/// discovered item is recorded so callers can render live scan counts.
+pub fn scan_workspace_parallel_with_progress(
+    root: &Path,
+    config: &WorkspaceConfig,
+    progress: Option<&AtomicUsize>,
+) -> Result<Vec<ScannedItem>> {
+    if !root.is_dir() {
+        return Err(TaggyError::InvalidPath(format!(
+            "workspace root is not a directory: {}",
+            root.display()
+        )));
+    }
+    Ok(scan_dir_rec(root, root, "", config, &AtomicBool::new(false), progress).items)
 }
 
 fn scan_dir_rec(
@@ -66,6 +83,7 @@ fn scan_dir_rec(
     rel_prefix: &str,
     config: &WorkspaceConfig,
     cancel: &AtomicBool,
+    progress: Option<&AtomicUsize>,
 ) -> ScanReport {
     let mut report = ScanReport::default();
     if cancel.load(Ordering::Relaxed) {
@@ -141,6 +159,9 @@ fn scan_dir_rec(
             kind,
             ino,
         });
+        if let Some(counter) = progress {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     if cancel.load(Ordering::Relaxed) || subdirs.is_empty() {
@@ -149,7 +170,7 @@ fn scan_dir_rec(
 
     let child_reports: Vec<ScanReport> = subdirs
         .into_par_iter()
-        .map(|(abs, rel)| scan_dir_rec(root, &abs, &rel, config, cancel))
+        .map(|(abs, rel)| scan_dir_rec(root, &abs, &rel, config, cancel, progress))
         .collect();
 
     let total_extra: usize = child_reports.iter().map(|r| r.items.len()).sum();
@@ -237,5 +258,25 @@ mod tests {
                 "proj/source.wav",
             ]
         );
+    }
+
+    #[test]
+    fn parallel_scanner_reports_live_progress_count() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let cfg = init_workspace(root).unwrap();
+
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("one.wav"), b"1").unwrap();
+        std::fs::write(root.join("a/two.wav"), b"2").unwrap();
+        std::fs::write(root.join("a/b/three.wav"), b"3").unwrap();
+
+        let progress = AtomicUsize::new(0);
+        let items = scan_workspace_parallel_with_progress(root, &cfg, Some(&progress)).unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(progress.load(Ordering::Relaxed), items.len());
+
+        let missing = root.join("does_not_exist");
+        assert!(scan_workspace_parallel_with_progress(&missing, &cfg, None).is_err());
     }
 }

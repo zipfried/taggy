@@ -1335,3 +1335,79 @@ fn tag_aliases_crud_merge_delete_persist_and_undo_redo() {
     assert_eq!(ws.find_tags_by_leaf_or_alias("SUB"), vec![bass_id]);
     assert_eq!(ws.all_tag_aliases().len(), 3);
 }
+
+#[test]
+fn tag_tree_json_export_import_roundtrip_idempotent_and_undoable() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let exported = {
+        let mut ws = Workspace::init_and_open(src_dir.path()).unwrap();
+        let _div = ws.create_divider(None, "Instruments").unwrap();
+        let drums = ws
+            .create_tag(None, "drums", Some("#ef4444".into()))
+            .unwrap();
+        let kick = ws
+            .create_tag(Some(drums), "kick", Some("#22c55e".into()))
+            .unwrap();
+        ws.set_tag_aliases(kick, &["bd".into(), "bassdrum".into()])
+            .unwrap();
+        let _snare = ws.create_tag(Some(drums), "snare", None).unwrap();
+        ws.export_tag_tree_json().unwrap()
+    };
+
+    // Malformed JSON and unsupported version fail cleanly.
+    let mut dst = Workspace::init_and_open(dst_dir.path()).unwrap();
+    assert!(dst.import_tag_tree_json("{not json").is_err());
+    assert!(matches!(
+        dst.import_tag_tree_json(r#"{"version": 99, "tags": []}"#),
+        Err(TaggyError::InvalidTagExport(_))
+    ));
+
+    // Pre-populate `drums` with its own color to verify existing colors are NOT clobbered.
+    let existing_drums = dst
+        .create_tag(None, "DRUMS", Some("#3b82f6".into()))
+        .unwrap();
+    let summary = dst.import_tag_tree_json(&exported).unwrap();
+    assert_eq!(
+        summary,
+        TagImportSummary {
+            created_tags: 2,
+            reused_tags: 1,
+            added_aliases: 2,
+            created_dividers: 1,
+        }
+    );
+    assert_eq!(
+        dst.get_tag(existing_drums).unwrap().color.as_deref(),
+        Some("#3b82f6")
+    );
+    let imported_kick = dst.resolve_tag_path("drums/kick").unwrap().unwrap();
+    assert_eq!(
+        dst.get_tag(imported_kick).unwrap().color.as_deref(),
+        Some("#22c55e")
+    );
+    assert_eq!(dst.tag_aliases(imported_kick), vec!["bd", "bassdrum"]);
+    assert_eq!(dst.find_tags_by_leaf_or_alias("BD"), vec![imported_kick]);
+
+    // Idempotent re-import changes nothing.
+    let reimport = dst.import_tag_tree_json(&exported).unwrap();
+    assert_eq!(
+        reimport,
+        TagImportSummary {
+            created_tags: 0,
+            reused_tags: 3,
+            added_aliases: 0,
+            created_dividers: 0,
+        }
+    );
+
+    // Single Undo reverts entire import; Redo restores it.
+    dst.undo().unwrap();
+    assert!(dst.resolve_tag_path("drums/kick").unwrap().is_none());
+    assert!(dst.resolve_tag_path("drums/snare").unwrap().is_none());
+    assert_eq!(dst.list_tags().len(), 1);
+    dst.redo().unwrap();
+    assert!(dst.resolve_tag_path("drums/kick").unwrap().is_some());
+    assert_eq!(dst.find_tags_by_leaf_or_alias("bassdrum").len(), 1);
+}

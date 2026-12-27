@@ -37,11 +37,13 @@ pub use reconciler::{
     plan_verify_managed,
 };
 pub use scanner::{
-    ScanReport, ScanStats, ScannedItem, scan_workspace_parallel, scan_workspace_parallel_with_stats,
+    ScanReport, ScanStats, ScannedItem, scan_workspace_parallel,
+    scan_workspace_parallel_with_progress, scan_workspace_parallel_with_stats,
 };
 pub use undo::MAX_UNDO_STEPS;
 pub use watcher::{WatchEvent, WorkspaceWatcher};
 pub use workspace::{
-    BrowseItem, EntryRecord, MediaDimsCache, MediaDimsRow, RawDirEntry, SavedViewRecord, TagCounts,
-    TagRecord, Workspace, list_child_dirs_with_children, read_dir_raw,
+    BrowseItem, EntryRecord, ExportTagNode, MediaDimsCache, MediaDimsRow, RawDirEntry,
+    SavedViewRecord, TAG_TREE_EXPORT_VERSION, TagCounts, TagImportSummary, TagRecord,
+    TagTreeExport, Workspace, list_child_dirs_with_children, read_dir_raw,
 };
