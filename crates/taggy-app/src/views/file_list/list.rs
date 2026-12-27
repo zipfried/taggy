@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use taggy_core::{EntryKind, EntryStatus, SortOrder, path::join_rel_path};
 
+use crate::i18n::{Locale, t};
 use crate::model::{
     ContextMenuTarget, DragEntries, InlineEditState, ItemKey, ModalKind, format_bytes,
     format_mtime_local,
@@ -78,6 +79,7 @@ impl ListColumns {
 fn render_list_header(
     sort_order: SortOrder,
     cols: ListColumns,
+    loc: Locale,
     p: ThemePalette,
     cx: &mut Context<TaggyApp>,
 ) -> impl IntoElement {
@@ -127,7 +129,7 @@ fn render_list_header(
                     p.text_muted
                 })
                 .hover(move |s| s.text_color(p.text_primary))
-                .child(format!("Name{name_ind}"))
+                .child(format!("{}{name_ind}", t(loc, "Name", "名称")))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let next = toggle_name_sort(this.sort_order);
                     this.set_sort_order(next, cx);
@@ -139,7 +141,7 @@ fn render_list_header(
                     .w(px(cols.tags_width))
                     .flex_shrink_0()
                     .text_color(p.text_muted)
-                    .child("Tags"),
+                    .child(t(loc, "Tags", "标签")),
             )
         })
         .when(cols.show_size, |el| {
@@ -157,7 +159,7 @@ fn render_list_header(
                         p.text_muted
                     })
                     .hover(move |s| s.text_color(p.text_primary))
-                    .child(format!("Size{size_ind}"))
+                    .child(format!("{}{size_ind}", t(loc, "Size", "大小")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next = toggle_size_sort(this.sort_order);
                         this.set_sort_order(next, cx);
@@ -179,7 +181,7 @@ fn render_list_header(
                         p.text_muted
                     })
                     .hover(move |s| s.text_color(p.text_primary))
-                    .child(format!("Modified{date_ind}"))
+                    .child(format!("{}{date_ind}", t(loc, "Modified", "修改时间")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next = toggle_modified_sort(this.sort_order);
                         this.set_sort_order(next, cx);
@@ -211,6 +213,7 @@ pub(crate) fn toggle_modified_sort(current: SortOrder) -> SortOrder {
 
 pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let p = palette(cx);
+    let loc = app.locale();
     let browse_mode = app.is_browse_mode(cx);
     let is_empty = app.items.is_empty();
     let count = app.items.len();
@@ -229,7 +232,7 @@ pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -
         .min_w_0()
         .h_full()
         .bg(p.canvas)
-        .child(render_list_header(sort_order, cols, p, cx))
+        .child(render_list_header(sort_order, cols, loc, p, cx))
         .when(new_folder_inline, |el| {
             el.child(
                 div()
@@ -285,7 +288,7 @@ pub(super) fn render_file_list(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -
                             );
                         }),
                     )
-                    .child(render_no_items_state(browse_mode, cx)),
+                    .child(render_no_items_state(browse_mode, loc, cx)),
             )
         })
         .when(!is_empty, |el| {

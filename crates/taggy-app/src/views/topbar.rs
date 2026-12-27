@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use taggy_core::{EntryKind, EntryStatus, Term};
 
+use crate::i18n::t;
 use crate::model::{ActivePopover, LauncherMode, ModalKind, ViewMode};
 use crate::state::{SearchCompletionKind, TaggyApp};
 use crate::theme::{TOPBAR_H, ThemePalette, palette};
@@ -82,6 +83,7 @@ impl RenderOnce for SearchBarFrame {
 
 pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let p = palette(cx);
+    let loc = app.locale();
     let has_ws = app.workspace.is_some();
 
     if !has_ws {
@@ -307,9 +309,17 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         })
                         .hover(move |s| s.bg(p.control_hover).text_color(p.accent))
                         .tooltip(text_tooltip(if dir_recursive {
-                            "Recursive subfolders (click for direct folder only)"
+                            t(
+                                loc,
+                                "Recursive subfolders (click for direct folder only)",
+                                "包含子文件夹（点击仅看当前文件夹）",
+                            )
                         } else {
-                            "Direct folder only (click to include subfolders)"
+                            t(
+                                loc,
+                                "Direct folder only (click to include subfolders)",
+                                "仅当前文件夹（点击包含子文件夹）",
+                            )
                         }))
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
@@ -332,7 +342,11 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         .cursor_pointer()
                         .text_color(p.text_muted)
                         .hover(move |s| s.text_color(p.text_primary))
-                        .tooltip(text_tooltip("Return to workspace root"))
+                        .tooltip(text_tooltip(t(
+                            loc,
+                            "Return to workspace root",
+                            "返回工作区根目录",
+                        )))
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
                             cx.stop_propagation();
@@ -383,7 +397,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .text_size(px(11.5))
                 .text_color(fg)
                 .cursor_pointer()
-                .tooltip(text_tooltip("Change filter mode"))
+                .tooltip(text_tooltip(t(loc, "Change filter mode", "切换筛选模式")))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -415,7 +429,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                         .px(px(1.0))
                         .text_color(p.text_muted)
                         .hover(move |s| s.text_color(p.text_primary))
-                        .tooltip(text_tooltip("Remove tag filter"))
+                        .tooltip(text_tooltip(t(loc, "Remove tag filter", "移除标签筛选")))
                         .child("×")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -512,7 +526,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .cursor_pointer()
                 .text_color(p.text_muted)
                 .hover(move |s| s.bg(p.control_hover).text_color(p.accent))
-                .tooltip(text_tooltip("Save current view…"))
+                .tooltip(text_tooltip(t(loc, "Save current view…", "保存当前视图…")))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -541,7 +555,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                 .text_xs()
                 .text_color(p.text_muted)
                 .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
-                .tooltip(text_tooltip("Clear all filters"))
+                .tooltip(text_tooltip(t(loc, "Clear all filters", "清除全部筛选")))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -608,7 +622,10 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                     this.toggle_sidebar(cx);
                                 }),
                             )
-                            .tooltip(text_tooltip_with_kbd("Toggle sidebar", sidebar_kbd)),
+                            .tooltip(text_tooltip_with_kbd(
+                                t(loc, "Toggle sidebar", "切换侧栏"),
+                                sidebar_kbd,
+                            )),
                         )
                         .child(
                             div()
@@ -627,7 +644,7 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                 .text_size(px(12.5))
                                 .text_color(p.text_primary)
                                 .hover(move |s| s.bg(p.control_hover))
-                                .tooltip(text_tooltip("Workspace menu"))
+                                .tooltip(text_tooltip(t(loc, "Workspace menu", "工作区菜单")))
                                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                     window.prevent_default();
                                     cx.stop_propagation();
@@ -716,7 +733,10 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                             p.canvas
                                         })
                                         .hover(move |s| s.bg(p.control_hover))
-                                        .tooltip(text_tooltip_with_kbd("List view", list_kbd))
+                                        .tooltip(text_tooltip_with_kbd(
+                                            t(loc, "List view", "列表视图"),
+                                            list_kbd,
+                                        ))
                                         .child(list_view_glyph(view_mode == ViewMode::List, p))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_view_mode(ViewMode::List, cx);
@@ -751,7 +771,10 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                                 },
                                             )
                                         })
-                                        .tooltip(text_tooltip_with_kbd("Grid view", grid_kbd))
+                                        .tooltip(text_tooltip_with_kbd(
+                                            t(loc, "Grid view", "网格视图"),
+                                            grid_kbd,
+                                        ))
                                         .child(
                                             Icon::new(IconName::LayoutDashboard)
                                                 .with_size(Size::XSmall),
@@ -771,7 +794,10 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                     this.toggle_preview_drawer(cx);
                                 }),
                             )
-                            .tooltip(text_tooltip_with_kbd("Toggle inspector", inspector_kbd)),
+                            .tooltip(text_tooltip_with_kbd(
+                                t(loc, "Toggle inspector", "切换检查器"),
+                                inspector_kbd,
+                            )),
                         )
                         .child(
                             icon_btn_el(
@@ -788,7 +814,10 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
                                     );
                                 }),
                             )
-                            .tooltip(text_tooltip_with_kbd("Command palette", cmd_kbd)),
+                            .tooltip(text_tooltip_with_kbd(
+                                t(loc, "Command palette", "命令面板"),
+                                cmd_kbd,
+                            )),
                         ),
                 ),
         )

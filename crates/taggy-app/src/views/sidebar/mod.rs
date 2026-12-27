@@ -1,6 +1,7 @@
 mod folders;
 mod tags;
 
+use crate::i18n::t;
 use crate::model::{ContextMenuTarget, InlineEditState, SidebarMode};
 use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{ROW_H, ThemePalette, palette};
@@ -33,6 +34,7 @@ pub fn render_sidebar(
     cx: &mut Context<TaggyApp>,
 ) -> impl IntoElement {
     let p = palette(cx);
+    let loc = app.locale();
     let mode = app.sidebar_mode;
     let width = app.sidebar_width;
     let tag_count = app.tag_rows.len();
@@ -93,7 +95,7 @@ pub fn render_sidebar(
                         SmartFilterRow {
                             id: "smart-all",
                             icon: Icon::new(IconName::Inbox),
-                            label: "All Files",
+                            label: t(loc, "All Files", "全部文件"),
                             active: is_all_active,
                             badge: app.index_ready.then(|| format_count(app.all_files_count)),
                             warning: false,
@@ -115,7 +117,7 @@ pub fn render_sidebar(
                         SmartFilterRow {
                             id: "smart-untagged",
                             icon: Icon::default().data(TAG_ICON_SVG),
-                            label: "Untagged",
+                            label: t(loc, "Untagged", "未打标签"),
                             active: is_untagged_active,
                             badge: app.index_ready.then(|| format_count(app.untagged_count)),
                             warning: false,
@@ -131,7 +133,7 @@ pub fn render_sidebar(
                             SmartFilterRow {
                                 id: "smart-missing",
                                 icon: Icon::new(IconName::TriangleAlert),
-                                label: "Missing",
+                                label: t(loc, "Missing", "缺失文件"),
                                 active: is_missing_active,
                                 badge: (missing_count > 0).then(|| format!("{missing_count}")),
                                 warning: true,
@@ -214,7 +216,7 @@ pub fn render_sidebar(
                 .border_color(p.border_hairline)
                 .child(tab_pill(
                     "tab-tags",
-                    "Tags",
+                    t(loc, "Tags", "标签"),
                     mode == SidebarMode::Tags,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -223,7 +225,7 @@ pub fn render_sidebar(
                 ))
                 .child(tab_pill(
                     "tab-dirs",
-                    "Folders",
+                    t(loc, "Folders", "文件夹"),
                     mode == SidebarMode::Dirs,
                     p,
                     cx.listener(|this, _, _, cx| {
@@ -246,10 +248,14 @@ pub fn render_sidebar(
                             .text_color(p.text_muted)
                             .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
                             .tooltip(match mode {
-                                SidebarMode::Tags => text_tooltip_with_kbd("New tag", NEW_TAG_KBD),
-                                SidebarMode::Dirs => {
-                                    text_tooltip_with_kbd("New folder", NEW_FOLDER_KBD)
-                                }
+                                SidebarMode::Tags => text_tooltip_with_kbd(
+                                    t(loc, "New tag", "新建标签"),
+                                    NEW_TAG_KBD,
+                                ),
+                                SidebarMode::Dirs => text_tooltip_with_kbd(
+                                    t(loc, "New folder", "新建文件夹"),
+                                    NEW_FOLDER_KBD,
+                                ),
                             })
                             .child(Icon::new(IconName::Plus).with_size(Size::XSmall))
                             .on_click(cx.listener(|this, _, window, cx| match this.sidebar_mode {

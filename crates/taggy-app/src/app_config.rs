@@ -298,6 +298,8 @@ pub struct UiPrefs {
     pub grid_cover: bool,
     #[serde(default)]
     pub theme: ThemePreference,
+    #[serde(default)]
+    pub language: crate::i18n::LanguagePreference,
 }
 
 impl Default for UiPrefs {
@@ -317,6 +319,7 @@ impl Default for UiPrefs {
             grid_cell_w: default_grid_cell_w(),
             grid_cover: false,
             theme: ThemePreference::default(),
+            language: crate::i18n::LanguagePreference::default(),
         }
     }
 }
@@ -412,6 +415,7 @@ mod ui_prefs_tests {
             grid_cell_w: 208.0,
             grid_cover: true,
             theme: ThemePreference::Light,
+            language: crate::i18n::LanguagePreference::ZhCn,
         };
 
         let encoded = toml::to_string_pretty(&prefs).unwrap();

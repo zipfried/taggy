@@ -8,6 +8,9 @@ use gpui_kit::{
 use taggy_core::SortOrder;
 
 use crate::app_config::ThemePreference;
+use crate::i18n::{
+    LanguagePreference, Locale, items_count_label, scanning_label, selected_count_label, t,
+};
 use crate::model::{FlashSeverity, ViewMode, format_bytes};
 use crate::state::TaggyApp;
 use crate::theme::{GRID_CELL_MAX_W, GRID_CELL_MIN_W, GRID_ZOOM_STEP, STATUSBAR_H, palette};
@@ -23,6 +26,7 @@ const MOD: &str = "Ctrl+";
 
 pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl IntoElement {
     let p = palette(cx);
+    let loc = app.locale();
     let item_count = app.items.len();
     let total_matched = app.query_total_matched;
     let truncated = app.query_truncated;
@@ -40,19 +44,14 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
         ((cell_w - GRID_CELL_MIN_W) / (GRID_CELL_MAX_W - GRID_CELL_MIN_W)).clamp(0.0, 1.0);
     let settings_open = app.settings_open;
 
-    let count_label = if truncated {
-        format!("{}+ items", format_count(item_count))
-    } else if !app.is_browse_mode(cx) && total_matched > item_count {
-        format!(
-            "{} / {} items",
-            format_count(item_count),
-            format_count(total_matched)
-        )
-    } else if item_count == 1 {
-        "1 item".to_string()
-    } else {
-        format!("{} items", format_count(item_count))
-    };
+    let count_label = items_count_label(
+        loc,
+        item_count,
+        total_matched,
+        truncated,
+        !app.is_browse_mode(cx),
+        format_count,
+    );
 
     let name_active = matches!(sort_order, SortOrder::NameAsc | SortOrder::NameDesc);
     let size_active = matches!(sort_order, SortOrder::SizeAsc | SortOrder::SizeDesc);
@@ -103,19 +102,15 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                 div()
                     .flex_shrink_0()
                     .text_color(p.text_secondary)
-                    .child(format!("{selected_count} selected")),
+                    .child(selected_count_label(loc, selected_count)),
             )
         })
         .when(is_busy, |el| {
             let label = if scanning {
                 let count = app.scan_progress.load(std::sync::atomic::Ordering::Relaxed);
-                if count > 0 {
-                    format!("Scanning {}…", format_count(count))
-                } else {
-                    "Scanning…".to_string()
-                }
+                scanning_label(loc, count, format_count)
             } else {
-                "Indexing…".to_string()
+                t(loc, "Indexing…", "索引中…").to_string()
             };
             el.child(
                 div()
@@ -128,13 +123,17 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                     .rounded(px(3.0))
                     .text_color(p.accent)
                     .when(scanning, |s| {
-                        s.tooltip(text_tooltip("Workspace scan in progress…"))
+                        s.tooltip(text_tooltip(t(
+                            loc,
+                            "Workspace scan in progress…",
+                            "正在扫描工作区…",
+                        )))
                     })
                     .when(!scanning, |s| {
                         s.cursor_pointer()
                             .hover(move |h| h.bg(p.control_hover))
                             .tooltip(text_tooltip_with_kbd(
-                                "Rescan & reconcile workspace",
+                                t(loc, "Rescan & reconcile workspace", "重新扫描并校准工作区"),
                                 reconcile_kbd,
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -167,9 +166,27 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                             .gap(px(2.0))
                             .children(
                                 [
-                                    ("btn-sort-name", "Name", name_active, name_ind, 0u8),
-                                    ("btn-sort-size", "Size", size_active, size_ind, 1u8),
-                                    ("btn-sort-date", "Date", date_active, date_ind, 2u8),
+                                    (
+                                        "btn-sort-name",
+                                        t(loc, "Name", "名称"),
+                                        name_active,
+                                        name_ind,
+                                        0u8,
+                                    ),
+                                    (
+                                        "btn-sort-size",
+                                        t(loc, "Size", "大小"),
+                                        size_active,
+                                        size_ind,
+                                        1u8,
+                                    ),
+                                    (
+                                        "btn-sort-date",
+                                        t(loc, "Date", "日期"),
+                                        date_active,
+                                        date_ind,
+                                        2u8,
+                                    ),
                                 ]
                                 .into_iter()
                                 .map(
@@ -418,7 +435,7 @@ pub fn render_statusbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl 
                     p.text_muted
                 })
                 .hover(move |s| s.bg(p.control_hover).text_color(p.text_primary))
-                .tooltip(text_tooltip("Settings"))
+                .tooltip(text_tooltip(t(loc, "Settings", "设置")))
                 .child(
                     Icon::default()
                         .data(SETTINGS_ICON_SVG)
@@ -526,7 +543,9 @@ pub fn render_settings_popover(
         return None;
     }
     let p = palette(cx);
+    let loc = app.locale();
     let theme_pref = app.theme_pref;
+    let lang_pref = app.lang_pref;
     let has_ws = app.workspace.is_some();
     let hash_mb = app.eager_hash_mb;
     let hash_options = eager_hash_options(hash_mb);
@@ -585,7 +604,7 @@ pub fn render_settings_popover(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(p.text_muted)
-                                    .child("Theme"),
+                                    .child(t(loc, "Theme", "主题")),
                             )
                             .child(
                                 div()
@@ -599,9 +618,9 @@ pub fn render_settings_popover(
                                     .border_color(p.border_hairline)
                                     .children(
                                         [
-                                            (ThemePreference::System, "System"),
-                                            (ThemePreference::Dark, "Dark"),
-                                            (ThemePreference::Light, "Light"),
+                                            (ThemePreference::System, t(loc, "System", "跟随系统")),
+                                            (ThemePreference::Dark, t(loc, "Dark", "深色")),
+                                            (ThemePreference::Light, t(loc, "Light", "浅色")),
                                         ]
                                         .into_iter()
                                         .map(
@@ -644,6 +663,70 @@ pub fn render_settings_popover(
                                     ),
                             ),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(t(loc, "Language", "语言")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.canvas)
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .children(
+                                        [
+                                            (LanguagePreference::System, t(loc, "System", "系统")),
+                                            (LanguagePreference::En, "EN"),
+                                            (LanguagePreference::ZhCn, "中文"),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(pref, label)| {
+                                                let active = lang_pref == pref;
+                                                div()
+                                                    .id(SharedString::from(format!("lang-{label}")))
+                                                    .flex_1()
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(3.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .bg(if active { p.control } else { p.canvas })
+                                                    .text_color(if active {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .hover(move |s| {
+                                                        s.bg(p.control_hover)
+                                                            .text_color(p.text_primary)
+                                                    })
+                                                    .child(label)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.set_language_preference(
+                                                                pref, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            },
+                                        ),
+                                    ),
+                            ),
+                    )
                     .when(has_ws, |el| {
                         el.child(
                             div()
@@ -653,12 +736,11 @@ pub fn render_settings_popover(
                                 .pt_2()
                                 .border_t_1()
                                 .border_color(p.border_hairline)
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_muted)
-                                        .child("Ignore patterns"),
-                                )
+                                .child(div().text_size(px(11.5)).text_color(p.text_muted).child(t(
+                                    loc,
+                                    "Ignore patterns",
+                                    "忽略规则",
+                                )))
                                 .child(
                                     div()
                                         .px_2()
@@ -674,12 +756,11 @@ pub fn render_settings_popover(
                                                 .text_size(px(11.5)),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_muted)
-                                        .child("Eager hash limit"),
-                                )
+                                .child(div().text_size(px(11.5)).text_color(p.text_muted).child(t(
+                                    loc,
+                                    "Eager hash limit",
+                                    "预计算哈希上限",
+                                )))
                                 .child(div().flex().items_center().gap_1().children(
                                     hash_options.into_iter().map(|(mb, label)| {
                                         let active = hash_mb == mb;
@@ -730,7 +811,11 @@ pub fn render_settings_popover(
                                                         .flex_shrink_0()
                                                         .text_size(px(11.5))
                                                         .text_color(p.text_muted)
-                                                        .child("Thumbnail cache"),
+                                                        .child(t(
+                                                            loc,
+                                                            "Thumbnail cache",
+                                                            "缩略图缓存",
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
@@ -739,6 +824,7 @@ pub fn render_settings_popover(
                                                         .text_size(px(11.0))
                                                         .text_color(p.text_secondary)
                                                         .child(format_thumb_cache_label(
+                                                            loc,
                                                             cache_usage,
                                                         )),
                                                 ),
@@ -772,9 +858,9 @@ pub fn render_settings_popover(
                                                         }))
                                                 })
                                                 .child(if clearing_cache {
-                                                    "Clearing…"
+                                                    t(loc, "Clearing…", "清理中…")
                                                 } else {
-                                                    "Clear"
+                                                    t(loc, "Clear", "清理")
                                                 }),
                                         ),
                                 )
@@ -827,7 +913,7 @@ pub fn render_settings_popover(
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(p.text_muted)
-                                            .child("Media tools"),
+                                            .child(t(loc, "Media tools", "媒体工具")),
                                     )
                                     .child(
                                         div()
@@ -916,15 +1002,20 @@ pub(crate) fn eager_hash_options(current_mb: u64) -> Vec<(u64, String)> {
     out
 }
 
-fn format_thumb_cache_label(usage: Option<crate::preview::ThumbCacheUsage>) -> String {
+fn format_thumb_cache_label(loc: Locale, usage: Option<crate::preview::ThumbCacheUsage>) -> String {
     match usage {
         None => "…".to_string(),
-        Some(u) if u.file_count == 0 => "Empty".to_string(),
+        Some(u) if u.file_count == 0 => t(loc, "Empty", "空").to_string(),
         Some(u) => {
-            let files = if u.file_count == 1 {
-                "1 file".to_string()
-            } else {
-                format!("{} files", format_count(u.file_count))
+            let files = match loc {
+                Locale::En => {
+                    if u.file_count == 1 {
+                        "1 file".to_string()
+                    } else {
+                        format!("{} files", format_count(u.file_count))
+                    }
+                }
+                Locale::ZhCn => format!("{} 个文件", format_count(u.file_count)),
             };
             format!("{files} · {}", format_bytes(u.total_bytes))
         }

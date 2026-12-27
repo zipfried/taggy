@@ -2,6 +2,7 @@
 
 mod actions;
 mod app_config;
+mod i18n;
 mod logging;
 mod model;
 mod platform;

@@ -28,6 +28,7 @@ pub(super) fn render_thumbnail_grid(
     cx: &mut Context<TaggyApp>,
 ) -> impl IntoElement {
     let p = palette(cx);
+    let loc = app.locale();
     let cols = app.grid_cols.max(1);
     let cell_w = app.grid_cell_w;
     let max_dots: usize = if cell_w < 145.0 {
@@ -110,7 +111,7 @@ pub(super) fn render_thumbnail_grid(
                             );
                         }),
                     )
-                    .child(render_no_items_state(browse_mode, cx)),
+                    .child(render_no_items_state(browse_mode, loc, cx)),
             )
         })
         .when(!is_empty, |el| {

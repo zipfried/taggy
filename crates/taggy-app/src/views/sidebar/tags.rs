@@ -7,6 +7,7 @@ use gpui_kit::{
     div, prelude::FluentBuilder, px, uniform_list,
 };
 
+use crate::i18n::t;
 use crate::model::{ContextMenuTarget, DragEntries, DragTag, InlineEditState, SidebarTagRow};
 use crate::state::TaggyApp;
 use crate::theme::{ROW_H, ThemePalette, tag_color_for};
@@ -25,6 +26,7 @@ pub(super) fn render_tags_section(
     p: ThemePalette,
     cx: &mut Context<TaggyApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let loc = app.locale();
     let new_tag_inline = matches!(app.inline_edit, Some(InlineEditState::NewTag { .. }));
     let el = el.when(new_tag_inline, |el| {
         el.child(
@@ -65,23 +67,30 @@ pub(super) fn render_tags_section(
                 .justify_center()
                 .when(has_ws && !new_tag_inline, |el| {
                     let entity = cx.entity().clone();
-                    el.child(empty_state(IconName::Inbox, "No tags yet", None).action(
-                        "sidebar-empty-new-tag",
-                        "New Tag",
-                        move |_, window, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.start_inline_edit(
-                                    InlineEditState::NewTag { parent_id: None },
-                                    "",
-                                    window,
-                                    cx,
-                                );
-                            });
-                        },
-                    ))
+                    el.child(
+                        empty_state(IconName::Inbox, t(loc, "No tags yet", "暂无标签"), None)
+                            .action(
+                                "sidebar-empty-new-tag",
+                                t(loc, "New Tag", "新建标签"),
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.start_inline_edit(
+                                            InlineEditState::NewTag { parent_id: None },
+                                            "",
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ),
+                    )
                 })
                 .when(!has_ws, |el| {
-                    el.child(empty_state(IconName::Folder, "No workspace", None))
+                    el.child(empty_state(
+                        IconName::Folder,
+                        t(loc, "No workspace", "未打开工作区"),
+                        None,
+                    ))
                 }),
         )
     } else {

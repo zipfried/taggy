@@ -41,6 +41,7 @@ pub use query::SearchCompletionKind;
 pub use selection::{MarqueeRect, marquee_intersecting_grid, marquee_intersecting_list};
 
 use crate::app_config::{RecentWorkspaces, ThemePreference, UiPrefs, WorkspaceUiState};
+use crate::i18n::{LanguagePreference, Locale, resolve_locale, t};
 use crate::model::{
     ActivePopover, ContextMenuState, DirTreeRow, FlashSeverity, InlineEditState, ItemKey,
     LauncherMode, ModalKind, SidebarMode, SidebarTagRow, StatusFlash, TagFilterChip, ViewMode,
@@ -286,6 +287,7 @@ pub struct TaggyApp {
     pub sidebar_mode: SidebarMode,
     pub view_mode: ViewMode,
     pub theme_pref: ThemePreference,
+    pub lang_pref: LanguagePreference,
     pub narrow_overlay_pane: Option<ResizeSide>,
     pub settings_open: bool,
     pub settings_tools_expanded: bool,
@@ -346,18 +348,24 @@ impl TaggyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search files, #tag…"));
-        let modal_input = cx.new(|cx| InputState::new(window, cx));
-        let inline_edit_input = cx.new(|cx| InputState::new(window, cx));
-        let color_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
-        let ignore_patterns_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(".git, node_modules, …"));
         let ui_prefs = if runtime.persist_user_config {
             UiPrefs::load()
         } else {
             UiPrefs::default()
         };
+        let init_locale = resolve_locale(ui_prefs.language);
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(
+                init_locale,
+                "Search files, #tag…",
+                "搜索文件、#标签…",
+            ))
+        });
+        let modal_input = cx.new(|cx| InputState::new(window, cx));
+        let inline_edit_input = cx.new(|cx| InputState::new(window, cx));
+        let color_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
+        let ignore_patterns_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(".git, node_modules, …"));
 
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -621,6 +629,7 @@ impl TaggyApp {
             sidebar_mode,
             view_mode,
             theme_pref: ui_prefs.theme,
+            lang_pref: ui_prefs.language,
             narrow_overlay_pane: None,
             settings_open: false,
             settings_tools_expanded: false,
@@ -709,6 +718,7 @@ impl TaggyApp {
         self.ui_prefs.grid_cell_w = self.grid_cell_w.clamp(GRID_CELL_MIN_W, GRID_CELL_MAX_W);
         self.ui_prefs.grid_cover = self.grid_cover;
         self.ui_prefs.theme = self.theme_pref;
+        self.ui_prefs.language = self.lang_pref;
         if self.runtime.persist_user_config {
             self.ui_prefs.save();
         }
@@ -1023,6 +1033,30 @@ impl TaggyApp {
         }
         self.active_popover = ActivePopover::None;
         self.refresh_items(cx);
+        cx.notify();
+    }
+
+    #[inline]
+    pub fn locale(&self) -> Locale {
+        resolve_locale(self.lang_pref)
+    }
+
+    pub fn set_language_preference(
+        &mut self,
+        pref: LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.lang_pref = pref;
+        let loc = self.locale();
+        self.search_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                t(loc, "Search files, #tag…", "搜索文件、#标签…"),
+                window,
+                cx,
+            );
+        });
+        self.save_ui_prefs();
         cx.notify();
     }
 

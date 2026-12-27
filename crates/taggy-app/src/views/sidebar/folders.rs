@@ -7,6 +7,7 @@ use gpui_kit::{
     uniform_list,
 };
 
+use crate::i18n::t;
 use crate::model::{ContextMenuTarget, DragEntries, InlineEditState};
 use crate::state::TaggyApp;
 use crate::theme::{ROW_H, ThemePalette};
@@ -22,6 +23,7 @@ pub(super) fn render_folders_section(
     p: ThemePalette,
     cx: &mut Context<TaggyApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let loc = app.locale();
     let is_root_active = app.active_dir.is_none();
     let ws_name = app.workspace_name();
     let el = el.when(has_ws, |el| {
@@ -87,9 +89,9 @@ pub(super) fn render_folders_section(
                 .child(empty_state(
                     IconName::Folder,
                     if has_ws {
-                        "No subfolders"
+                        t(loc, "No subfolders", "无子文件夹")
                     } else {
-                        "No workspace"
+                        t(loc, "No workspace", "未打开工作区")
                     },
                     None,
                 )),

@@ -7,6 +7,7 @@ use gpui_kit::{
     prelude::FluentBuilder, px,
 };
 
+use crate::i18n::t;
 use crate::state::TaggyApp;
 use crate::theme::palette;
 use crate::views::components::{empty_state, text_tooltip};
@@ -25,6 +26,7 @@ pub(super) fn render_empty_or_uninitialized(
     cx: &mut Context<TaggyApp>,
 ) -> impl IntoElement {
     let p = palette(cx);
+    let loc = app.locale();
     let uninit = app.uninitialized_dir.clone();
     let recent = app.recent.recent.clone();
 
@@ -78,7 +80,7 @@ pub(super) fn render_empty_or_uninitialized(
                     .gap_2()
                     .child(action_btn(
                         "btn-init-ws",
-                        "Initialize Workspace",
+                        t(loc, "Initialize Workspace", "初始化工作区"),
                         true,
                         p,
                         cx.listener(|this, _, _, cx| {
@@ -87,7 +89,7 @@ pub(super) fn render_empty_or_uninitialized(
                     ))
                     .child(action_btn(
                         "btn-open-other",
-                        "Open Folder…",
+                        t(loc, "Open Folder…", "打开文件夹…"),
                         false,
                         p,
                         cx.listener(|this, _, _, cx| {
@@ -99,7 +101,7 @@ pub(super) fn render_empty_or_uninitialized(
         .when(app.uninitialized_dir.is_none(), |el| {
             el.child(action_btn(
                 "btn-open-ws",
-                "Open Folder…",
+                t(loc, "Open Folder…", "打开文件夹…"),
                 true,
                 p,
                 cx.listener(|this, _, _, cx| {
@@ -206,6 +208,7 @@ pub(super) fn render_empty_or_uninitialized(
 
 pub(super) fn render_no_items_state(
     browse_mode: bool,
+    loc: crate::i18n::Locale,
     cx: &mut Context<TaggyApp>,
 ) -> impl IntoElement {
     div()
@@ -214,11 +217,20 @@ pub(super) fn render_no_items_state(
         .items_center()
         .justify_center()
         .child(if browse_mode {
-            empty_state(IconName::FolderOpen, "Empty folder", None)
+            empty_state(
+                IconName::FolderOpen,
+                t(loc, "Empty folder", "空文件夹"),
+                None,
+            )
         } else {
-            empty_state(IconName::Search, "No matching files", None).action(
+            empty_state(
+                IconName::Search,
+                t(loc, "No matching files", "无匹配文件"),
+                None,
+            )
+            .action(
                 "btn-clear-filters",
-                "Clear filters",
+                t(loc, "Clear filters", "清除筛选"),
                 cx.listener(|this, _, window, cx| {
                     this.clear_all_filters(window, cx);
                 }),

@@ -4374,3 +4374,53 @@ fn a7_find_duplicates_command_sets_query(cx: &mut TestAppContext) {
         });
     });
 }
+
+#[test]
+fn a8a_i18n_locale_parsing_prefs_and_strings() {
+    use crate::app_config::UiPrefs;
+    use crate::i18n::{
+        LanguagePreference, Locale, items_count_label, parse_locale_tag, resolve_locale,
+        scanning_label, selected_count_label, t,
+    };
+
+    // Parsing locale tags
+    assert_eq!(parse_locale_tag("zh_CN.UTF-8"), Some(Locale::ZhCn));
+    assert_eq!(parse_locale_tag("zh-Hans"), Some(Locale::ZhCn));
+    assert_eq!(parse_locale_tag("en_US.UTF-8"), Some(Locale::En));
+    assert_eq!(parse_locale_tag("C"), Some(Locale::En));
+    assert_eq!(parse_locale_tag(""), None);
+
+    // Explicit resolution overrides system
+    assert_eq!(resolve_locale(LanguagePreference::En), Locale::En);
+    assert_eq!(resolve_locale(LanguagePreference::ZhCn), Locale::ZhCn);
+
+    // UiPrefs round-trip and backwards-compatible default
+    let decoded_empty: UiPrefs = toml::from_str("").unwrap();
+    assert_eq!(decoded_empty.language, LanguagePreference::System);
+
+    let prefs = UiPrefs {
+        language: LanguagePreference::ZhCn,
+        ..UiPrefs::default()
+    };
+    let encoded = toml::to_string_pretty(&prefs).unwrap();
+    assert!(encoded.contains("language = \"zh-cn\""));
+    let decoded: UiPrefs = toml::from_str(&encoded).unwrap();
+    assert_eq!(decoded.language, LanguagePreference::ZhCn);
+
+    // Strings and count formatters
+    assert_eq!(t(Locale::En, "Tags", "标签"), "Tags");
+    assert_eq!(t(Locale::ZhCn, "Tags", "标签"), "标签");
+    assert_eq!(
+        items_count_label(Locale::En, 1, 1, false, false, |n| n.to_string()),
+        "1 item"
+    );
+    assert_eq!(
+        items_count_label(Locale::ZhCn, 12, 12, false, false, |n| n.to_string()),
+        "12 项"
+    );
+    assert_eq!(selected_count_label(Locale::ZhCn, 3), "已选 3 项");
+    assert_eq!(
+        scanning_label(Locale::ZhCn, 42, |n| n.to_string()),
+        "正在扫描 42…"
+    );
+}
