@@ -30,6 +30,7 @@ pub struct LoadDiagnostics {
     pub invalid_entry_statuses: usize,
     pub skipped_entry_tags: usize,
     pub skipped_saved_views: usize,
+    pub skipped_tag_aliases: usize,
 }
 
 impl LoadDiagnostics {
@@ -41,6 +42,7 @@ impl LoadDiagnostics {
             + self.invalid_entry_statuses
             + self.skipped_entry_tags
             + self.skipped_saved_views
+            + self.skipped_tag_aliases
     }
 
     pub fn is_clean(&self) -> bool {

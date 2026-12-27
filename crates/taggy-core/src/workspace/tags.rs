@@ -298,6 +298,60 @@ impl Workspace {
         out
     }
 
+    pub fn find_tags_by_leaf_or_alias(&self, name: &str) -> Vec<TagId> {
+        let mut out = self.find_tags_by_leaf_name(name);
+        let lower = name.to_lowercase();
+        if let Some(alias_ids) = self.state.alias_to_tags.get(&lower) {
+            for &tid in alias_ids {
+                if self.state.tags.get(&tid).is_some_and(|t| !t.is_divider) {
+                    out.push(tid);
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn tag_aliases(&self, id: TagId) -> Vec<String> {
+        self.state.tag_aliases.get(&id).cloned().unwrap_or_default()
+    }
+
+    pub fn all_tag_aliases(&self) -> HashMap<TagId, Vec<String>> {
+        self.state.tag_aliases.clone()
+    }
+
+    pub fn set_tag_aliases(&mut self, id: TagId, aliases: &[String]) -> Result<Vec<String>> {
+        self.sync_if_externally_modified()?;
+        let current = self.get_tag(id)?;
+        if current.is_divider {
+            return Err(TaggyError::CannotTagDivider(id));
+        }
+        let own_lower = current.name.to_lowercase();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut cleaned: Vec<String> = Vec::new();
+        for raw in aliases {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(TaggyError::InvalidTagName(
+                    "tag alias cannot be empty".into(),
+                ));
+            }
+            if trimmed.contains('/') || trimmed.chars().any(char::is_control) {
+                return Err(TaggyError::InvalidTagName(trimmed.to_string()));
+            }
+            let lower = trimmed.to_lowercase();
+            if lower == own_lower || !seen.insert(lower) {
+                continue;
+            }
+            cleaned.push(trimmed.to_string());
+        }
+        let mut patch = DomainPatch::default();
+        patch.record_tag_aliases(&self.state, id, cleaned.clone());
+        self.commit_patch(patch, format!("Update aliases for '{}'", current.name))?;
+        Ok(cleaned)
+    }
+
     pub fn ensure_tag_path(&mut self, path: &str) -> Result<TagId> {
         self.ensure_tag_path_under(None, path)
     }
@@ -616,6 +670,9 @@ impl Workspace {
             }
         }
         for tid in removed_tag_ids {
+            if self.state.tag_aliases.contains_key(&tid) {
+                patch.record_tag_aliases(&self.state, tid, Vec::new());
+            }
             patch.record_tag(&self.state, tid, None);
         }
         for eid in deleted_entries {
@@ -717,6 +774,25 @@ impl Workspace {
             if tid == source {
                 patch.record_entry_tag(&self.state, eid, tid, false);
             }
+        }
+        // Transfer source's aliases onto target (dedup case-insensitively, drop target's own name).
+        if let Some(src_aliases) = self.state.tag_aliases.get(&source) {
+            let tgt_name_lower = tgt.name.to_lowercase();
+            let mut merged = self
+                .state
+                .tag_aliases
+                .get(&target)
+                .cloned()
+                .unwrap_or_default();
+            let mut seen: HashSet<String> = merged.iter().map(|a| a.to_lowercase()).collect();
+            for alias in src_aliases {
+                let lower = alias.to_lowercase();
+                if lower != tgt_name_lower && seen.insert(lower) {
+                    merged.push(alias.clone());
+                }
+            }
+            patch.record_tag_aliases(&self.state, source, Vec::new());
+            patch.record_tag_aliases(&self.state, target, merged);
         }
         patch.record_tag(&self.state, source, None);
 

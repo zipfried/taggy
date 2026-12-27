@@ -1244,3 +1244,94 @@ fn saved_views_crud_persists_and_supports_undo_redo() {
     assert_eq!(listed[1].dir_scope.as_deref(), Some("samples/drums"));
     assert!(listed[1].dir_recursive);
 }
+
+#[test]
+fn tag_aliases_crud_merge_delete_persist_and_undo_redo() {
+    let dir = tempdir().unwrap();
+    let (kick_id, drums_id, bass_id) = {
+        let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+        let div = ws.create_divider(None, "Section").unwrap();
+        let kick = ws.create_tag(None, "kick", None).unwrap();
+        let snare = ws.create_tag(None, "snare", None).unwrap();
+        let drums = ws.create_tag(None, "drums", None).unwrap();
+        let bass = ws.create_tag(None, "bass", None).unwrap();
+
+        // Reject dividers, empty, slash, and control chars
+        assert!(matches!(
+            ws.set_tag_aliases(div, &["sec".into()]),
+            Err(TaggyError::CannotTagDivider(id)) if id == div
+        ));
+        assert!(matches!(
+            ws.set_tag_aliases(kick, &["   ".into()]),
+            Err(TaggyError::InvalidTagName(_))
+        ));
+        assert!(matches!(
+            ws.set_tag_aliases(kick, &["bad/alias".into()]),
+            Err(TaggyError::InvalidTagName(_))
+        ));
+        assert!(matches!(
+            ws.set_tag_aliases(kick, &["bad\nalias".into()]),
+            Err(TaggyError::InvalidTagName(_))
+        ));
+
+        // Trim, dedup case-insensitively, drop tag's own name
+        let saved = ws
+            .set_tag_aliases(
+                kick,
+                &[
+                    "  BD  ".into(),
+                    "bd".into(),
+                    "KICK".into(),
+                    "BassDrum".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(saved, vec!["BD", "BassDrum"]);
+        assert_eq!(ws.tag_aliases(kick), vec!["BD", "BassDrum"]);
+        assert_eq!(ws.find_tags_by_leaf_or_alias("bassdrum"), vec![kick]);
+        assert_eq!(ws.all_tag_aliases().len(), 1);
+
+        // Undo / redo set_tag_aliases
+        ws.undo().unwrap();
+        assert!(ws.tag_aliases(kick).is_empty());
+        assert!(ws.find_tags_by_leaf_or_alias("bd").is_empty());
+        ws.redo().unwrap();
+        assert_eq!(ws.tag_aliases(kick), vec!["BD", "BassDrum"]);
+
+        // Delete tag removes aliases; undo restores them
+        ws.set_tag_aliases(snare, &["sd".into(), "rim".into()])
+            .unwrap();
+        assert_eq!(ws.find_tags_by_leaf_or_alias("SD"), vec![snare]);
+        ws.delete_tag(snare, DeleteTagMode::PromoteChildren)
+            .unwrap();
+        assert!(ws.find_tags_by_leaf_or_alias("sd").is_empty());
+        ws.undo().unwrap();
+        assert_eq!(ws.tag_aliases(snare), vec!["sd", "rim"]);
+        assert_eq!(ws.find_tags_by_leaf_or_alias("sd"), vec![snare]);
+
+        // Merge transfers aliases (dedup & drop target's own name), undo restores both
+        ws.set_tag_aliases(drums, &["SD".into(), "perc".into(), "kit".into()])
+            .unwrap();
+        ws.set_tag_aliases(snare, &["sd".into(), "rim".into(), "drums".into()])
+            .unwrap();
+        ws.merge_tags(snare, drums).unwrap();
+        assert_eq!(ws.tag_aliases(drums), vec!["SD", "perc", "kit", "rim"]);
+        assert!(ws.tag_aliases(snare).is_empty());
+        ws.undo().unwrap();
+        assert_eq!(ws.tag_aliases(drums), vec!["SD", "perc", "kit"]);
+        assert_eq!(ws.tag_aliases(snare), vec!["sd", "rim", "drums"]);
+        ws.redo().unwrap();
+        assert_eq!(ws.tag_aliases(drums), vec!["SD", "perc", "kit", "rim"]);
+
+        ws.set_tag_aliases(bass, &["sub".into()]).unwrap();
+        (kick, drums, bass)
+    };
+
+    // Reopen from disk and verify persistence & alias lookup index
+    let ws = Workspace::open(dir.path()).unwrap();
+    assert_eq!(ws.tag_aliases(kick_id), vec!["BD", "BassDrum"]);
+    assert_eq!(ws.tag_aliases(drums_id), vec!["SD", "perc", "kit", "rim"]);
+    assert_eq!(ws.tag_aliases(bass_id), vec!["sub"]);
+    assert_eq!(ws.find_tags_by_leaf_or_alias("SUB"), vec![bass_id]);
+    assert_eq!(ws.all_tag_aliases().len(), 3);
+}

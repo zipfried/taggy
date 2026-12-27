@@ -111,10 +111,12 @@ pub struct DomainState {
     pub entries: HashMap<EntryId, EntryState>,
     pub entry_tags: HashSet<(EntryId, TagId)>,
     pub saved_views: HashMap<SavedViewId, SavedViewState>,
+    pub tag_aliases: HashMap<TagId, Vec<String>>,
 
     // Derived materialized views (recomputed by `finalize`)
     pub effective_parent: HashMap<TagId, Option<TagId>>,
     pub resolved_names: HashMap<TagId, String>,
+    pub alias_to_tags: HashMap<String, Vec<TagId>>,
     pub ancestors: HashMap<TagId, HashSet<TagId>>,
     pub descendants: HashMap<TagId, HashSet<TagId>>,
     pub tag_paths: HashMap<TagId, String>,
@@ -144,6 +146,7 @@ pub struct DomainPatch {
     pub entries: HashMap<EntryId, (Option<EntryState>, Option<EntryState>)>,
     pub entry_tags: HashMap<(EntryId, TagId), (bool, bool)>,
     pub saved_views: HashMap<SavedViewId, (Option<SavedViewState>, Option<SavedViewState>)>,
+    pub tag_aliases: HashMap<TagId, (Vec<String>, Vec<String>)>,
     pub file_ids: HashMap<EntryId, (FileIdSnapshot, FileIdSnapshot)>,
     pub media_meta_ops: Vec<MediaMetaOp>,
 }
@@ -154,6 +157,7 @@ impl DomainPatch {
             && self.entries.is_empty()
             && self.entry_tags.is_empty()
             && self.saved_views.is_empty()
+            && self.tag_aliases.is_empty()
             && self.file_ids.is_empty()
             && self.media_meta_ops.is_empty()
     }
@@ -222,6 +226,19 @@ impl DomainPatch {
         }
     }
 
+    pub fn record_tag_aliases(&mut self, state: &DomainState, tag_id: TagId, after: Vec<String>) {
+        let before = self
+            .tag_aliases
+            .get(&tag_id)
+            .map(|(b, _)| b.clone())
+            .unwrap_or_else(|| state.tag_aliases.get(&tag_id).cloned().unwrap_or_default());
+        if before == after {
+            self.tag_aliases.remove(&tag_id);
+        } else {
+            self.tag_aliases.insert(tag_id, (before, after));
+        }
+    }
+
     pub fn record_file_id(
         &mut self,
         entry_id: EntryId,
@@ -248,6 +265,7 @@ impl DomainState {
     pub fn apply_patch(&mut self, patch: &DomainPatch, forward: bool) {
         self.apply_saved_views_patch(patch, forward);
         if patch.tags.is_empty() && (self.tags.is_empty() || !self.effective_parent.is_empty()) {
+            self.apply_tag_aliases_patch(patch, forward);
             self.apply_patch_incremental(patch, forward);
             return;
         }
@@ -260,6 +278,14 @@ impl DomainState {
                 None => {
                     self.tags.remove(&id);
                 }
+            }
+        }
+        for (&id, (before, after)) in &patch.tag_aliases {
+            let target = if forward { after } else { before };
+            if target.is_empty() {
+                self.tag_aliases.remove(&id);
+            } else {
+                self.tag_aliases.insert(id, target.clone());
             }
         }
         for (&id, (before, after)) in &patch.entries {
@@ -298,6 +324,41 @@ impl DomainState {
                     self.saved_views.remove(&id);
                 }
             }
+        }
+    }
+
+    fn apply_tag_aliases_patch(&mut self, patch: &DomainPatch, forward: bool) {
+        if patch.tag_aliases.is_empty() {
+            return;
+        }
+        for (&id, (before, after)) in &patch.tag_aliases {
+            let target = if forward { after } else { before };
+            if target.is_empty() || !self.tags.get(&id).is_some_and(|t| !t.is_divider) {
+                self.tag_aliases.remove(&id);
+            } else {
+                self.tag_aliases.insert(id, target.clone());
+            }
+        }
+        self.rebuild_alias_to_tags();
+    }
+
+    fn rebuild_alias_to_tags(&mut self) {
+        self.alias_to_tags.clear();
+        for (&tid, aliases) in &self.tag_aliases {
+            if !self.tags.get(&tid).is_some_and(|t| !t.is_divider) {
+                continue;
+            }
+            for alias in aliases {
+                let key = alias.to_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                self.alias_to_tags.entry(key).or_default().push(tid);
+            }
+        }
+        for ids in self.alias_to_tags.values_mut() {
+            ids.sort();
+            ids.dedup();
         }
     }
 
@@ -576,6 +637,12 @@ impl DomainState {
             }
             self.explicit_tags.insert(eid, antichain);
         }
+
+        // 6. Drop aliases for deleted/divider tags and rebuild lowercase alias index.
+        self.tag_aliases.retain(|tid, aliases| {
+            !aliases.is_empty() && self.tags.get(tid).is_some_and(|t| !t.is_divider)
+        });
+        self.rebuild_alias_to_tags();
     }
 
     pub fn active_entry_tags(&self, entry_id: EntryId) -> &[TagId] {
@@ -649,11 +716,13 @@ mod tests {
             tags: inc.tags.clone(),
             entries: inc.entries.clone(),
             entry_tags: inc.entry_tags.clone(),
+            tag_aliases: inc.tag_aliases.clone(),
             ..Default::default()
         };
         fresh.finalize();
         assert_eq!(inc.effective_parent, fresh.effective_parent);
         assert_eq!(inc.resolved_names, fresh.resolved_names);
+        assert_eq!(inc.alias_to_tags, fresh.alias_to_tags);
         assert_eq!(inc.ancestors, fresh.ancestors);
         assert_eq!(inc.descendants, fresh.descendants);
         assert_eq!(inc.tag_paths, fresh.tag_paths);

@@ -195,11 +195,29 @@ pub fn load_domain_state_with_diagnostics(
         }
     }
 
+    let mut tag_aliases: HashMap<TagId, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT tag_id, alias FROM tag_aliases ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (ts, alias) = row?;
+            if let Ok(tid) = TagId::from_str(&ts)
+                && tags.get(&tid).is_some_and(|t| !t.is_divider)
+                && !alias.trim().is_empty()
+            {
+                tag_aliases.entry(tid).or_default().push(alias);
+            } else {
+                diag.skipped_tag_aliases += 1;
+            }
+        }
+    }
+
     let mut state = DomainState {
         tags,
         entries,
         entry_tags,
         saved_views,
+        tag_aliases,
         ..Default::default()
     };
     state.finalize();
@@ -218,6 +236,7 @@ pub fn replace_domain_state(conn: &mut Connection, state: &DomainState) -> Resul
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "DELETE FROM entry_tags;
+         DELETE FROM tag_aliases;
          DELETE FROM entries;
          DELETE FROM tags;
          DELETE FROM saved_views;",
@@ -282,6 +301,19 @@ pub fn replace_domain_state(conn: &mut Connection, state: &DomainState) -> Resul
                 i64::from(v.dir_recursive),
                 v.sort_idx,
             ])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO tag_aliases (tag_id, alias, alias_lower) VALUES (?1, ?2, ?3)",
+        )?;
+        for (&tid, aliases) in &state.tag_aliases {
+            if state.tags.get(&tid).is_some_and(|t| !t.is_divider) {
+                let tid_s = tid.to_string();
+                for alias in aliases {
+                    stmt.execute(params![&tid_s, alias, alias.to_lowercase()])?;
+                }
+            }
         }
     }
     tx.commit()?;

@@ -800,3 +800,75 @@ fn duration_query_eval_stale_invalidation_and_video_probe_candidates() {
         .collect();
     assert_eq!(combined_hits, vec!["exact.mp4"]);
 }
+
+#[test]
+fn query_resolves_tag_aliases_with_exact_name_precedence() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("kick.wav"), b"k").unwrap();
+    std::fs::write(dir.path().join("bass.wav"), b"b").unwrap();
+    std::fs::write(dir.path().join("exact_bd.wav"), b"e").unwrap();
+
+    let mut ws = Workspace::init_and_open(dir.path()).unwrap();
+    let kick = ws.ensure_tag_path("kick").unwrap();
+    let bass = ws.ensure_tag_path("bass").unwrap();
+    ws.set_tag_aliases(kick, &["bd".into(), "low".into()])
+        .unwrap();
+    ws.set_tag_aliases(bass, &["sub".into(), "low".into()])
+        .unwrap();
+
+    ws.tag_path("kick.wav", EntryKind::File, kick).unwrap();
+    ws.tag_path("bass.wav", EntryKind::File, bass).unwrap();
+
+    let disk = vec![
+        ScannedItem {
+            rel_path: "kick.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "bass.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+        ScannedItem {
+            rel_path: "exact_bd.wav".into(),
+            kind: EntryKind::File,
+            ino: None,
+        },
+    ];
+    let meta = HashMap::new();
+    let media = MediaMetaCache::new();
+
+    let run = |ws: &Workspace, q: &str| -> Vec<String> {
+        let spec = ws.parse_query(q).unwrap();
+        assert!(
+            spec.warnings.is_empty(),
+            "warnings for {q}: {:?}",
+            spec.warnings
+        );
+        let mut paths: Vec<String> = ws
+            .eval_query(&spec, &disk, &meta, &media)
+            .into_iter()
+            .map(|b| b.rel_path)
+            .collect();
+        paths.sort();
+        paths
+    };
+
+    // Plain, `#`, `=`, `-` and case-insensitive alias lookup
+    assert_eq!(run(&ws, "bd"), vec!["kick.wav"]);
+    assert_eq!(run(&ws, "#BD"), vec!["kick.wav"]);
+    assert_eq!(run(&ws, "=bd"), vec!["kick.wav"]);
+    assert_eq!(run(&ws, "#sub"), vec!["bass.wav"]);
+    assert_eq!(run(&ws, "-bd"), vec!["bass.wav", "exact_bd.wav"]);
+
+    // Shared alias matches entries across both tags
+    assert_eq!(run(&ws, "#low"), vec!["bass.wav", "kick.wav"]);
+
+    // Exact canonical tag name takes precedence over alias when both exist
+    let real_bd = ws.ensure_tag_path("bd").unwrap();
+    ws.tag_path("exact_bd.wav", EntryKind::File, real_bd)
+        .unwrap();
+    assert_eq!(run(&ws, "bd"), vec!["exact_bd.wav"]);
+    assert_eq!(run(&ws, "#bd"), vec!["exact_bd.wav"]);
+}

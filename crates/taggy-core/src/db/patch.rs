@@ -167,6 +167,22 @@ pub fn apply_domain_patch(conn: &mut Connection, patch: &DomainPatch, forward: b
         }
     }
 
+    // 6c. Sync tag_aliases for modified tags (after tags are upserted so FK holds on Undo).
+    if !patch.tag_aliases.is_empty() {
+        let mut del_aliases = tx.prepare_cached("DELETE FROM tag_aliases WHERE tag_id = ?1")?;
+        let mut ins_alias = tx.prepare_cached(
+            "INSERT OR IGNORE INTO tag_aliases (tag_id, alias, alias_lower) VALUES (?1, ?2, ?3)",
+        )?;
+        for (&tid, (before, after)) in &patch.tag_aliases {
+            let target = if forward { after } else { before };
+            let tid_s = tid.to_string();
+            del_aliases.execute(params![&tid_s])?;
+            for alias in target {
+                ins_alias.execute(params![&tid_s, alias, alias.to_lowercase()])?;
+            }
+        }
+    }
+
     // 7. Apply local_file_ids patch atomically.
     if !patch.file_ids.is_empty() {
         let mut del_by_entry =

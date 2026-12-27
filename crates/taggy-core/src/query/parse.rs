@@ -238,13 +238,17 @@ impl Workspace {
             return self.resolve_tag_term(rest, negated, direct, explicit_tag, warnings);
         }
 
-        // Plain token: try resolving as a tag path / leaf name first; fallback to text search.
+        // Plain token: exact path/leaf match takes precedence over alias match; fallback to text.
         if let Some(tid) = self.resolve_tag_or_none(tok)? {
             return Ok(vec![Term::TagSubtree(tid)]);
         }
         let by_leaf = self.find_tags_by_leaf_name(tok);
         if !by_leaf.is_empty() {
             return Ok(by_leaf.into_iter().map(Term::TagSubtree).collect());
+        }
+        let by_alias = self.find_tags_by_leaf_or_alias(tok);
+        if !by_alias.is_empty() {
+            return Ok(by_alias.into_iter().map(Term::TagSubtree).collect());
         }
         Ok(vec![Term::Text(tok.to_string())])
     }
@@ -261,10 +265,12 @@ impl Workspace {
             self.resolve_tag_or_none(raw)?.into_iter().collect()
         } else {
             let leaves = self.find_tags_by_leaf_name(raw);
-            if leaves.is_empty() {
-                self.resolve_tag_or_none(raw)?.into_iter().collect()
-            } else {
+            if !leaves.is_empty() {
                 leaves
+            } else if let Some(tid) = self.resolve_tag_or_none(raw)? {
+                vec![tid]
+            } else {
+                self.find_tags_by_leaf_or_alias(raw)
             }
         };
         if ids.is_empty() {
