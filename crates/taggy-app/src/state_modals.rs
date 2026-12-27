@@ -175,7 +175,12 @@ impl TaggyApp {
                 })
                 .then_with(|| a_path.to_lowercase().cmp(&b_path.to_lowercase()))
         });
-        out.truncate(12);
+        const MIN_QUICK_TAG_CANDIDATES: usize = 12;
+        let priority_count = out
+            .iter()
+            .filter(|(is_exact, recent_ts, _)| *is_exact || recent_ts.is_some())
+            .count();
+        out.truncate(MIN_QUICK_TAG_CANDIDATES.max(priority_count));
         let exact =
             !lower.is_empty() && self.tag_paths.values().any(|fp| fp.to_lowercase() == lower);
         let mut candidates: Vec<QuickTagCandidate> = out
