@@ -4,6 +4,26 @@ use gpui_kit::{App, Hsla, Rgba, Window, px, rgb};
 
 use crate::app_config::ThemePreference;
 
+pub const UI_FONT_FAMILY: &str = "Taggy Sans";
+pub const MONO_FONT_FAMILY: &str = "IBM Plex Mono";
+
+const TAGGY_SANS_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/TaggySans-Regular.otf");
+const TAGGY_SANS_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/TaggySans-Medium.otf");
+const IBM_PLEX_MONO_REGULAR: &[u8] =
+    include_bytes!("../../../assets/fonts/IBMPlexMono-Regular.otf");
+
+/// Registers Taggy's bundled CFF/OTF fonts (IBM Plex Sans + Source Han Sans SC subset
+/// merged as "Taggy Sans", plus "IBM Plex Mono") into GPUI's text system.
+pub fn register_bundled_fonts(cx: &mut App) {
+    if let Err(err) = cx.text_system().add_fonts(vec![
+        std::borrow::Cow::Borrowed(TAGGY_SANS_REGULAR),
+        std::borrow::Cow::Borrowed(TAGGY_SANS_MEDIUM),
+        std::borrow::Cow::Borrowed(IBM_PLEX_MONO_REGULAR),
+    ]) {
+        crate::logging::warn(format!("failed to register bundled fonts: {err}"));
+    }
+}
+
 /// Runtime semantic color palette supporting both Dark (暗房石墨) and Light (温润纸白).
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
@@ -207,6 +227,8 @@ pub fn apply_gpui_theme(cx: &mut App) {
         rgba_f(76, 83, 98, 0.42)
     };
     Theme::update(cx, |theme| {
+        theme.font_family = UI_FONT_FAMILY.into();
+        theme.mono_font_family = MONO_FONT_FAMILY.into();
         theme.scrollbar_mode = ScrollbarMode::Scrolling;
         theme.colors.background = p.canvas;
         theme.colors.foreground = p.text_primary;

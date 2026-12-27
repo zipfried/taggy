@@ -694,6 +694,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            theme::register_bundled_fonts(cx);
             let prefs = app_config::UiPrefs::load();
             theme::apply_theme_preference(prefs.theme, None, cx);
             actions::bind_keys(cx);

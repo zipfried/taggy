@@ -8,6 +8,7 @@ use crate::state::TaggyApp;
 fn setup(cx: &mut TestAppContext, initial: Option<std::path::PathBuf>) -> Entity<TaggyApp> {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::theme::register_bundled_fonts(cx);
         actions::bind_keys(cx);
     });
     let (entity, _) = cx.add_window_view(|window, cx| TaggyApp::new(initial, window, cx));
@@ -4542,5 +4543,145 @@ fn reviewer_fixes_saved_view_highlight_quoting_drag_in_and_lightbox_sync(cx: &mu
             assert!(app.items.is_empty());
             assert!(!app.lightbox.open);
         });
+    });
+}
+
+#[gpui_kit::test]
+fn bundled_fonts_register_and_shape_latin_and_cjk(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme;
+    use gpui_kit::{Font, FontFeatures, FontStyle, FontWeight, TextRun, px};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::register_bundled_fonts(cx);
+        crate::theme::apply_theme_preference(crate::app_config::ThemePreference::Dark, None, cx);
+        assert_eq!(
+            cx.theme().font_family.as_ref(),
+            crate::theme::UI_FONT_FAMILY
+        );
+        assert_eq!(
+            cx.theme().mono_font_family.as_ref(),
+            crate::theme::MONO_FONT_FAMILY
+        );
+        crate::theme::apply_theme_preference(crate::app_config::ThemePreference::Light, None, cx);
+        assert_eq!(
+            cx.theme().font_family.as_ref(),
+            crate::theme::UI_FONT_FAMILY
+        );
+        assert_eq!(
+            cx.theme().mono_font_family.as_ref(),
+            crate::theme::MONO_FONT_FAMILY
+        );
+        actions::bind_keys(cx);
+    });
+
+    let (_, cx_handle) = cx.add_window_view(|window, cx| TaggyApp::new(None, window, cx));
+    cx_handle.update(|window, cx| {
+        let ts = cx.text_system();
+        let _ = ts.resolve_font(&Font {
+            family: crate::theme::UI_FONT_FAMILY.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        });
+        let _ = ts.resolve_font(&Font {
+            family: crate::theme::UI_FONT_FAMILY.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::MEDIUM,
+            style: FontStyle::Normal,
+        });
+        let _ = ts.resolve_font(&Font {
+            family: crate::theme::MONO_FONT_FAMILY.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        });
+
+        // Note: `TestAppContext` runs with GPUI's `NoopTextSystem`, so we verify
+        // registration, theme preservation, and non-empty shaping here without
+        // asserting platform-specific `FontId` equality.
+        let sample_ui = "IBM Plex 0123 暗房石墨 霓虹夜景";
+        let line_ui = window.text_system().shape_line(
+            sample_ui.into(),
+            px(13.0),
+            &[TextRun {
+                len: sample_ui.len(),
+                font: Font {
+                    family: crate::theme::UI_FONT_FAMILY.into(),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::NORMAL,
+                    style: FontStyle::Normal,
+                },
+                color: crate::theme::c(0xffffff),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        assert!(f32::from(line_ui.width) > 0.0);
+        assert!(!line_ui.runs.is_empty());
+        for run in &line_ui.runs {
+            for glyph in &run.glyphs {
+                assert_ne!(glyph.id.0, 0, "found .notdef glyph in UI sample");
+            }
+        }
+
+        let line_medium = window.text_system().shape_line(
+            "Medium 标题标签".into(),
+            px(13.0),
+            &[TextRun {
+                len: "Medium 标题标签".len(),
+                font: Font {
+                    family: crate::theme::UI_FONT_FAMILY.into(),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::MEDIUM,
+                    style: FontStyle::Normal,
+                },
+                color: crate::theme::c(0xffffff),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        assert!(f32::from(line_medium.width) > 0.0);
+        for run in &line_medium.runs {
+            for glyph in &run.glyphs {
+                assert_ne!(glyph.id.0, 0, "found .notdef glyph in Medium sample");
+            }
+        }
+
+        let sample_mono = "4096×2730 24.8 MB";
+        let line_mono = window.text_system().shape_line(
+            sample_mono.into(),
+            px(12.0),
+            &[TextRun {
+                len: sample_mono.len(),
+                font: Font {
+                    family: crate::theme::MONO_FONT_FAMILY.into(),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::NORMAL,
+                    style: FontStyle::Normal,
+                },
+                color: crate::theme::c(0xffffff),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        assert!(f32::from(line_mono.width) > 0.0);
+        for run in &line_mono.runs {
+            for glyph in &run.glyphs {
+                assert_ne!(glyph.id.0, 0, "found .notdef glyph in mono sample");
+            }
+        }
     });
 }
