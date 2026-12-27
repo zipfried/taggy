@@ -4,8 +4,8 @@ use std::path::Path;
 use gpui_kit::{App, Context, Focusable, Window};
 use rayon::prelude::*;
 use taggy_core::{
-    DirScope, EntryKind, MediaDimsRow, MediaMeta, QuerySpec, SortOrder, TagId, Term,
-    list_child_dirs_with_children, path::join_rel_path, read_dir_raw,
+    DirScope, EntryKind, EntryStatus, MediaDimsRow, MediaMeta, QuerySpec, SavedViewId, SortOrder,
+    TagId, Term, list_child_dirs_with_children, path::join_rel_path, read_dir_raw,
 };
 
 use super::{MAX_NAV_HISTORY, TaggyApp};
@@ -190,11 +190,7 @@ impl TaggyApp {
         }
 
         let tag_needle = body.trim_start_matches('#').to_lowercase();
-        let aliases = self
-            .workspace
-            .as_ref()
-            .map(|ws| ws.all_tag_aliases())
-            .unwrap_or_default();
+        let aliases = &self.tag_aliases;
 
         let mut out: Vec<SearchCompletion> = self
             .tags
@@ -353,6 +349,14 @@ impl TaggyApp {
             .collect();
         self.tag_counts = ws.tag_counts().clone();
         self.recent_tags = ws.recent_tags().clone();
+        self.tag_aliases = ws.all_tag_aliases();
+        self.saved_views = ws.list_saved_views();
+        if self
+            .active_saved_view
+            .is_some_and(|id| !self.saved_views.iter().any(|v| v.id == id))
+        {
+            self.active_saved_view = None;
+        }
         self.missing_count = ws.missing_count();
         if self.index_ready {
             self.recompute_smart_counts();
@@ -678,6 +682,109 @@ impl TaggyApp {
         cx.notify();
     }
 
+    pub fn sort_order_to_key(order: SortOrder) -> &'static str {
+        match order {
+            SortOrder::NameAsc => "name",
+            SortOrder::NameDesc => "name_desc",
+            SortOrder::SizeAsc => "size_asc",
+            SortOrder::SizeDesc => "size",
+            SortOrder::ModifiedAsc => "modified_asc",
+            SortOrder::ModifiedDesc => "date",
+        }
+    }
+
+    pub fn parse_sort_order_key(key: &str) -> SortOrder {
+        match key {
+            "name_desc" => SortOrder::NameDesc,
+            "size_asc" => SortOrder::SizeAsc,
+            "size" => SortOrder::SizeDesc,
+            "modified_asc" | "date_asc" => SortOrder::ModifiedAsc,
+            "modified" | "date" => SortOrder::ModifiedDesc,
+            _ => SortOrder::NameAsc,
+        }
+    }
+
+    pub fn compose_saved_view_query(&self, search_text: &str) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for chip in &self.filter_chips {
+            let prefix = match (chip.negated, chip.direct_only) {
+                (false, false) => "#",
+                (false, true) => "=#",
+                (true, false) => "-#",
+                (true, true) => "-=#",
+            };
+            parts.push(format!("{prefix}{}", chip.full_path));
+        }
+        for term in &self.special_terms {
+            match term {
+                Term::Untagged => parts.push("untagged".to_string()),
+                Term::Status(EntryStatus::Missing) => parts.push("status:missing".to_string()),
+                Term::Status(EntryStatus::Present) => parts.push("status:present".to_string()),
+                Term::Kind(EntryKind::File) => parts.push("type:file".to_string()),
+                Term::Kind(EntryKind::Dir) => parts.push("type:dir".to_string()),
+                _ => {}
+            }
+        }
+        let s = search_text.trim();
+        if !s.is_empty() {
+            parts.push(s.to_string());
+        }
+        parts.join(" ")
+    }
+
+    pub fn default_saved_view_name(&self, search_text: &str) -> String {
+        if let Some(chip) = self.filter_chips.first() {
+            return chip
+                .full_path
+                .rsplit_once('/')
+                .map(|(_, leaf)| leaf)
+                .unwrap_or(&chip.full_path)
+                .to_string();
+        }
+        if let Some(dir) = self.active_dir.as_deref() {
+            return taggy_core::path::rel_name(dir).to_string();
+        }
+        let s = search_text.trim();
+        if !s.is_empty() {
+            return s.chars().take(24).collect();
+        }
+        if self.special_terms.contains(&Term::Untagged) {
+            return "Untagged".to_string();
+        }
+        if self
+            .special_terms
+            .contains(&Term::Status(EntryStatus::Missing))
+        {
+            return "Missing".to_string();
+        }
+        "Saved View".to_string()
+    }
+
+    pub fn apply_saved_view(
+        &mut self,
+        view_id: SavedViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.saved_views.iter().find(|v| v.id == view_id).cloned() else {
+            return;
+        };
+        self.filter_chips.clear();
+        self.special_terms.clear();
+        self.dir_recursive = view.dir_recursive;
+        if let Some(sort_key) = view.sort_order.as_deref() {
+            self.sort_order = Self::parse_sort_order_key(sort_key);
+        }
+        self.record_nav_transition(view.dir_scope);
+        self.search_input
+            .update(cx, |s, cx| s.set_value(view.query, window, cx));
+        self.active_saved_view = Some(view.id);
+        self.preview.cancel_pending_thumbs();
+        self.refresh_items(cx);
+        self.sync_watcher_dirs(cx);
+        cx.notify();
+    }
+
     pub fn set_tag_filter(
         &mut self,
         tag_id: TagId,
@@ -685,6 +792,7 @@ impl TaggyApp {
         negated: bool,
         cx: &mut Context<Self>,
     ) {
+        self.active_saved_view = None;
         if let Some(pos) = self.filter_chips.iter().position(|c| c.tag_id == tag_id) {
             let existing = &self.filter_chips[pos];
             if existing.direct_only == direct_only && existing.negated == negated {
@@ -731,12 +839,14 @@ impl TaggyApp {
     }
 
     pub fn remove_tag_chip(&mut self, tag_id: TagId, cx: &mut Context<Self>) {
+        self.active_saved_view = None;
         self.filter_chips.retain(|c| c.tag_id != tag_id);
         self.refresh_items(cx);
         cx.notify();
     }
 
     pub fn toggle_special_term(&mut self, term: Term, cx: &mut Context<Self>) {
+        self.active_saved_view = None;
         if let Some(pos) = self.special_terms.iter().position(|t| t == &term) {
             self.special_terms.remove(pos);
         } else {
@@ -747,6 +857,7 @@ impl TaggyApp {
     }
 
     pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_saved_view = None;
         self.filter_chips.clear();
         self.special_terms.clear();
         self.record_nav_transition(None);
@@ -775,6 +886,7 @@ impl TaggyApp {
         if self.active_dir == dir {
             return;
         }
+        self.active_saved_view = None;
         self.record_nav_transition(dir);
         self.preview.cancel_pending_thumbs();
         self.refresh_items(cx);

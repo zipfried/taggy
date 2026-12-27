@@ -4130,3 +4130,124 @@ fn a5_smart_counts_track_tag_untag_and_index_updates(cx: &mut TestAppContext) {
         assert_eq!(app.untagged_count, 2);
     });
 }
+
+#[gpui_kit::test]
+fn a6_saved_views_compose_create_apply_rename_delete_and_undo(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("photos")).unwrap();
+    std::fs::write(dir.path().join("photos/a.png"), b"a").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let tid = ws.create_tag(None, "fav", None).unwrap();
+    drop(ws);
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, cx_handle) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    cx_handle.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            // Set up tag chip + special term + dir + search text and compose query
+            app.set_tag_filter(tid, true, false, cx);
+            app.toggle_special_term(taggy_core::Term::Kind(taggy_core::EntryKind::File), cx);
+            app.set_active_dir(Some("photos".to_string()), cx);
+            let composed = app.compose_saved_view_query("ext:png");
+            assert_eq!(composed, "=#fav type:file ext:png");
+            assert_eq!(app.default_saved_view_name("ext:png"), "fav");
+
+            // Create via SaveView modal
+            app.open_modal(crate::model::ModalKind::SaveView, "Fav PNGs", window, cx);
+            app.submit_modal_inner(false, window, cx);
+            assert_eq!(app.saved_views.len(), 1);
+            let sv_id = app.saved_views[0].id;
+            assert_eq!(app.saved_views[0].name, "Fav PNGs");
+            assert_eq!(app.active_saved_view, Some(sv_id));
+
+            // Clear filters and re-apply saved view
+            app.clear_all_filters(window, cx);
+            assert_eq!(app.active_saved_view, None);
+            assert_eq!(app.active_dir, None);
+
+            app.apply_saved_view(sv_id, window, cx);
+            assert_eq!(app.active_saved_view, Some(sv_id));
+            assert_eq!(app.active_dir.as_deref(), Some("photos"));
+            assert_eq!(
+                app.search_input.read(cx).value().as_ref(),
+                "=#fav type:file"
+            );
+
+            // Rename saved view
+            app.open_modal(
+                crate::model::ModalKind::RenameSavedView(sv_id),
+                "Best PNGs",
+                window,
+                cx,
+            );
+            app.submit_modal_inner(false, window, cx);
+            assert_eq!(app.saved_views[0].name, "Best PNGs");
+
+            // Delete saved view + Undo restores it
+            app.delete_saved_view(sv_id, cx);
+            assert!(app.saved_views.is_empty());
+            assert_eq!(app.active_saved_view, None);
+
+            app.undo_action(cx);
+            assert_eq!(app.saved_views.len(), 1);
+            assert_eq!(app.saved_views[0].name, "Best PNGs");
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn a6_tag_aliases_edit_and_match_in_quick_tag_and_quick_jump(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    let mut ws = taggy_core::Workspace::init_and_open(dir.path()).unwrap();
+    let tid = ws.create_tag(None, "synthesizer", None).unwrap();
+    drop(ws);
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        actions::bind_keys(cx);
+    });
+    let (app, cx_handle) =
+        cx.add_window_view(|window, cx| TaggyApp::new(Some(dir.path().to_path_buf()), window, cx));
+    cx_handle.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            // Edit aliases via EditTagAliases modal
+            app.open_modal(
+                crate::model::ModalKind::EditTagAliases(tid),
+                "synth, analog",
+                window,
+                cx,
+            );
+            app.submit_modal_inner(false, window, cx);
+            assert_eq!(
+                app.tag_aliases.get(&tid).cloned(),
+                Some(vec!["synth".to_string(), "analog".to_string()])
+            );
+
+            // QuickTag matches alias -> canonical tag path
+            let qt = app.quick_tag_candidates("analo");
+            assert!(qt.iter().any(|c| matches!(
+                c,
+                crate::state::QuickTagCandidate::Existing { path, .. } if path == "synthesizer"
+            )));
+
+            // QuickJump matches alias -> canonical TagId
+            let qj = app.filtered_quick_jump("synt");
+            assert!(
+                qj.iter()
+                    .any(|item| matches!(item, crate::state::QuickJumpItem::Tag(id) if *id == tid))
+            );
+            let qj_alias = app.filtered_quick_jump("analog");
+            assert!(
+                qj_alias
+                    .iter()
+                    .any(|item| matches!(item, crate::state::QuickJumpItem::Tag(id) if *id == tid))
+            );
+        });
+    });
+}

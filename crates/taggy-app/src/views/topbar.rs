@@ -12,7 +12,7 @@ use crate::model::{ActivePopover, LauncherMode, ModalKind, ViewMode};
 use crate::state::{SearchCompletionKind, TaggyApp};
 use crate::theme::{TOPBAR_H, ThemePalette, palette};
 use crate::views::components::{text_tooltip, text_tooltip_with_kbd};
-use crate::views::icons::{COMMAND_ICON_SVG, SUBFOLDERS_ICON_SVG};
+use crate::views::icons::{BOOKMARK_ICON_SVG, COMMAND_ICON_SVG, SUBFOLDERS_ICON_SVG};
 
 const QUICK_FILTER_CHIPS: &[(&str, &str)] = &[
     ("untagged", "untagged"),
@@ -498,6 +498,35 @@ pub fn render_topbar(app: &mut TaggyApp, cx: &mut Context<TaggyApp>) -> impl Int
     );
 
     if has_active_filters {
+        let default_name = app.default_saved_view_name(&search_val);
+        search_children.push(
+            div()
+                .id("btn-save-view")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .text_color(p.text_muted)
+                .hover(move |s| s.bg(p.control_hover).text_color(p.accent))
+                .tooltip(text_tooltip("Save current view…"))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .child(
+                    Icon::default()
+                        .data(BOOKMARK_ICON_SVG)
+                        .with_size(Size::Size(px(11.5))),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_modal(ModalKind::SaveView, &default_name, window, cx);
+                }))
+                .into_any_element(),
+        );
         search_children.push(
             div()
                 .id("btn-clear-filters")

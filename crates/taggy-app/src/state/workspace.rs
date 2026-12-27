@@ -68,6 +68,10 @@ impl TaggyApp {
         self.tag_library_order.clear();
         self.tag_colors.clear();
         self.recent_tags.clear();
+        self.tag_aliases.clear();
+        self.saved_views.clear();
+        self.active_saved_view = None;
+        self.search_has_text = false;
         self.active_dir = None;
         self.nav_back.clear();
         self.nav_forward.clear();

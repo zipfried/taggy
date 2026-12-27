@@ -213,6 +213,9 @@ pub struct TaggyApp {
     pub tag_colors: HashMap<TagId, Hsla>,
     pub tag_counts: HashMap<TagId, TagCounts>,
     pub recent_tags: HashMap<TagId, i64>,
+    pub tag_aliases: HashMap<TagId, Vec<String>>,
+    pub saved_views: Vec<taggy_core::SavedViewRecord>,
+    pub active_saved_view: Option<taggy_core::SavedViewId>,
     pub tag_rows: Vec<SidebarTagRow>,
     pub expanded_tags: HashSet<TagId>,
 
@@ -247,6 +250,7 @@ pub struct TaggyApp {
     pub filter_chips: Vec<TagFilterChip>,
     pub special_terms: Vec<Term>,
     pub search_input: Entity<InputState>,
+    pub search_has_text: bool,
     pub search_completion_cursor: Option<usize>,
     pub modal_input: Entity<InputState>,
     pub inline_edit_input: Entity<InputState>,
@@ -360,7 +364,9 @@ impl TaggyApp {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    this.search_has_text = !this.search_input.read(cx).value().trim().is_empty();
                     this.search_completion_cursor = None;
+                    this.active_saved_view = None;
                     this.search_epoch += 1;
                     let epoch = this.search_epoch;
                     cx.spawn(async move |this, cx| {
@@ -538,6 +544,9 @@ impl TaggyApp {
             tag_colors: HashMap::new(),
             tag_counts: HashMap::new(),
             recent_tags: HashMap::new(),
+            tag_aliases: HashMap::new(),
+            saved_views: Vec::new(),
+            active_saved_view: None,
             tag_rows: Vec::new(),
             expanded_tags: HashSet::new(),
 
@@ -571,6 +580,7 @@ impl TaggyApp {
             filter_chips: Vec::new(),
             special_terms: Vec::new(),
             search_input,
+            search_has_text: false,
             search_completion_cursor: None,
             modal_input,
             inline_edit_input,

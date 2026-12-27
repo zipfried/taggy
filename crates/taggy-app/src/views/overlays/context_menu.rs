@@ -125,6 +125,17 @@ pub fn render_context_menu(
                             this.open_modal(ModalKind::MergeTag(tid), "", window, cx);
                         }),
                     ))
+                    .child(menu_item("cm-tag-aliases", "Aliases…", None, false, p, {
+                        let initial = app
+                            .tag_aliases
+                            .get(&tid)
+                            .map(|list| list.join(", "))
+                            .unwrap_or_default();
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_context_menu(cx);
+                            this.open_modal(ModalKind::EditTagAliases(tid), &initial, window, cx);
+                        })
+                    }))
                     .child(menu_separator(p))
                     .child(menu_item(
                         "cm-tag-del",
@@ -149,7 +160,7 @@ pub fn render_context_menu(
                         }),
                     ))
                     .into_any_element();
-                (7, 1, el)
+                (8, 1, el)
             }
         }
         ContextMenuTarget::TagSidebarEmpty => (
@@ -308,6 +319,47 @@ pub fn render_context_menu(
                 ))
                 .into_any_element();
             (7, 2, el)
+        }
+        ContextMenuTarget::SavedView(sv_id) => {
+            let current_name = app
+                .saved_views
+                .iter()
+                .find(|v| v.id == sv_id)
+                .map(|v| v.name.clone())
+                .unwrap_or_default();
+            let el = div()
+                .flex()
+                .flex_col()
+                .child(menu_item(
+                    "cm-sv-rename",
+                    "Rename",
+                    None,
+                    false,
+                    p,
+                    cx.listener(move |this, _, window, cx| {
+                        this.close_context_menu(cx);
+                        this.open_modal(
+                            ModalKind::RenameSavedView(sv_id),
+                            &current_name,
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(menu_separator(p))
+                .child(menu_item(
+                    "cm-sv-del",
+                    "Delete",
+                    None,
+                    true,
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.close_context_menu(cx);
+                        this.delete_saved_view(sv_id, cx);
+                    }),
+                ))
+                .into_any_element();
+            (2, 1, el)
         }
         ContextMenuTarget::CanvasEmpty => {
             let new_folder_kbd = format!("{MOD}Shift+N");

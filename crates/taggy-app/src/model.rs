@@ -87,6 +87,9 @@ pub enum ModalKind {
     Launcher(LauncherMode),
     MergeTag(TagId),
     RelinkEntry(EntryId),
+    SaveView,
+    RenameSavedView(taggy_core::SavedViewId),
+    EditTagAliases(TagId),
     Confirm {
         title: String,
         detail: String,
@@ -102,6 +105,7 @@ pub enum ContextMenuTarget {
     Dir(String),
     Entry(taggy_core::BrowseItem),
     CanvasEmpty,
+    SavedView(taggy_core::SavedViewId),
 }
 
 #[derive(Debug, Clone)]

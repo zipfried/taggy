@@ -45,6 +45,9 @@ fn modal_placeholder(kind: &ModalKind) -> &'static str {
         ModalKind::Launcher(LauncherMode::Workspaces) => "Filter recent workspaces…",
         ModalKind::MergeTag(_) => "Filter target tag…",
         ModalKind::RelinkEntry(_) => "Relative path inside workspace…",
+        ModalKind::SaveView => "Saved view name…",
+        ModalKind::RenameSavedView(_) => "New view name…",
+        ModalKind::EditTagAliases(_) => "Comma-separated aliases…",
         ModalKind::Confirm { .. } | ModalKind::None => "",
     }
 }
@@ -124,19 +127,24 @@ impl TaggyApp {
         let segment = raw.rsplit_once(',').map(|(_, s)| s).unwrap_or(raw);
         let trimmed = segment.trim();
         let lower = trimmed.to_lowercase();
-        let mut out: Vec<(bool, Option<i64>, String)> = self
-            .tag_paths
-            .iter()
-            .filter_map(|(tid, fp)| {
-                let fp_lower = fp.to_lowercase();
-                if !lower.is_empty() && !fp_lower.contains(&lower) {
-                    return None;
-                }
-                let is_exact = !lower.is_empty() && fp_lower == lower;
-                let recent_ts = self.recent_tags.get(tid).copied();
-                Some((is_exact, recent_ts, fp.clone()))
-            })
-            .collect();
+        let mut out: Vec<(bool, Option<i64>, String)> =
+            self.tag_paths
+                .iter()
+                .filter_map(|(tid, fp)| {
+                    let fp_lower = fp.to_lowercase();
+                    let matches_path = lower.is_empty() || fp_lower.contains(&lower);
+                    let matches_alias = !lower.is_empty()
+                        && self.tag_aliases.get(tid).is_some_and(|list| {
+                            list.iter().any(|a| a.to_lowercase().contains(&lower))
+                        });
+                    if !matches_path && !matches_alias {
+                        return None;
+                    }
+                    let is_exact = !lower.is_empty() && fp_lower == lower;
+                    let recent_ts = self.recent_tags.get(tid).copied();
+                    Some((is_exact, recent_ts, fp.clone()))
+                })
+                .collect();
         out.sort_by(|(a_exact, a_ts, a_path), (b_exact, b_ts, b_path)| {
             b_exact
                 .cmp(a_exact)
@@ -460,6 +468,72 @@ impl TaggyApp {
                 } else {
                     self.close_modal(window, cx);
                 }
+            }
+            ModalKind::SaveView => {
+                if !trimmed.is_empty() {
+                    let search_text = self.search_input.read(cx).value().to_string();
+                    let query = self.compose_saved_view_query(&search_text);
+                    let sort_key = Self::sort_order_to_key(self.sort_order).to_string();
+                    let dir_scope = self.active_dir.clone();
+                    let dir_rec = self.dir_recursive;
+                    if let Some(ws) = &mut self.workspace {
+                        match ws.create_saved_view(
+                            &trimmed,
+                            &query,
+                            Some(sort_key),
+                            dir_scope,
+                            dir_rec,
+                        ) {
+                            Ok(rec) => {
+                                self.active_saved_view = Some(rec.id);
+                                self.refresh_all(cx);
+                                self.set_undoable_flash(
+                                    FlashSeverity::Info,
+                                    format!("Saved view {trimmed}"),
+                                    cx,
+                                );
+                            }
+                            Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                        }
+                    }
+                }
+                self.close_modal(window, cx);
+            }
+            ModalKind::RenameSavedView(id) => {
+                if !trimmed.is_empty()
+                    && let Some(ws) = &mut self.workspace
+                {
+                    match ws.rename_saved_view(id, &trimmed) {
+                        Ok(()) => {
+                            self.refresh_all(cx);
+                            self.set_undoable_flash(
+                                FlashSeverity::Info,
+                                format!("Renamed view to {trimmed}"),
+                                cx,
+                            );
+                        }
+                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                    }
+                }
+                self.close_modal(window, cx);
+            }
+            ModalKind::EditTagAliases(tid) => {
+                let aliases: Vec<String> = trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                if let Some(ws) = &mut self.workspace {
+                    match ws.set_tag_aliases(tid, &aliases) {
+                        Ok(_) => {
+                            self.refresh_all(cx);
+                            self.set_undoable_flash(FlashSeverity::Info, "Updated aliases", cx);
+                        }
+                        Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+                    }
+                }
+                self.close_modal(window, cx);
             }
         }
     }
@@ -898,6 +972,22 @@ impl TaggyApp {
         .detach();
     }
 
+    pub fn delete_saved_view(&mut self, id: taggy_core::SavedViewId, cx: &mut Context<Self>) {
+        if let Some(ws) = &mut self.workspace {
+            match ws.delete_saved_view(id) {
+                Ok(()) => {
+                    if self.active_saved_view == Some(id) {
+                        self.active_saved_view = None;
+                    }
+                    self.refresh_all(cx);
+                    self.set_undoable_flash(FlashSeverity::Info, "Deleted view", cx);
+                }
+                Err(err) => self.set_flash(FlashSeverity::Error, err.to_string(), cx),
+            }
+        }
+        cx.notify();
+    }
+
     fn command_available(&self, id: CommandId) -> bool {
         let has_ws = self.workspace.is_some();
         let focused_missing = self
@@ -954,6 +1044,13 @@ impl TaggyApp {
                     && (!self.filter_chips.is_empty()
                         || !self.special_terms.is_empty()
                         || self.active_dir.is_some())
+            }
+            CommandId::SaveCurrentView => {
+                has_ws
+                    && (!self.filter_chips.is_empty()
+                        || !self.special_terms.is_empty()
+                        || self.active_dir.is_some()
+                        || self.search_has_text)
             }
             CommandId::RelinkMissing | CommandId::PurgeMissing => has_ws && focused_missing,
             CommandId::DeleteActiveTag | CommandId::MergeActiveTag => has_ws && single_tag_filter,
@@ -1033,12 +1130,18 @@ impl TaggyApp {
             if tag.is_divider {
                 continue;
             }
-            if let Some(full_path) = self.tag_paths.get(&tag.id)
-                && (f.is_empty() || full_path.to_lowercase().contains(&f))
-            {
-                out.push(QuickJumpItem::Tag(tag.id));
-                if out.len() >= 28 {
-                    break;
+            if let Some(full_path) = self.tag_paths.get(&tag.id) {
+                let matches_path = f.is_empty() || full_path.to_lowercase().contains(&f);
+                let matches_alias = !f.is_empty()
+                    && self
+                        .tag_aliases
+                        .get(&tag.id)
+                        .is_some_and(|list| list.iter().any(|a| a.to_lowercase().contains(&f)));
+                if matches_path || matches_alias {
+                    out.push(QuickJumpItem::Tag(tag.id));
+                    if out.len() >= 28 {
+                        break;
+                    }
                 }
             }
         }
@@ -1070,6 +1173,11 @@ impl TaggyApp {
                 self.toggle_special_term(Term::Untagged, cx);
             }
             CommandId::ClearFilters => self.clear_all_filters(window, cx),
+            CommandId::SaveCurrentView => {
+                let search_val = self.search_input.read(cx).value().to_string();
+                let default_name = self.default_saved_view_name(&search_val);
+                self.open_modal(ModalKind::SaveView, &default_name, window, cx);
+            }
             CommandId::RelinkMissing => {
                 if let Some(item) = self
                     .focused_item()
@@ -1161,6 +1269,7 @@ pub enum CommandId {
     FilterMissing,
     FilterUntagged,
     ClearFilters,
+    SaveCurrentView,
     RelinkMissing,
     PurgeMissing,
     DeleteActiveTag,
@@ -1426,6 +1535,11 @@ pub const ALL_COMMANDS: &[CommandItem] = &[
     CommandItem {
         id: CommandId::ClearFilters,
         label: "Clear Filters",
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::SaveCurrentView,
+        label: "Save Current View…",
         shortcut: None,
     },
     CommandItem {

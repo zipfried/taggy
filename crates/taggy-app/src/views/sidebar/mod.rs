@@ -1,11 +1,11 @@
 mod folders;
 mod tags;
 
-use crate::model::{InlineEditState, SidebarMode};
+use crate::model::{ContextMenuTarget, InlineEditState, SidebarMode};
 use crate::state::{ResizeSide, TaggyApp};
 use crate::theme::{ROW_H, ThemePalette, palette};
 use crate::views::components::text_tooltip_with_kbd;
-use crate::views::icons::TAG_ICON_SVG;
+use crate::views::icons::{BOOKMARK_ICON_SVG, TAG_ICON_SVG};
 use crate::views::statusbar::format_count;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
@@ -56,6 +56,8 @@ pub fn render_sidebar(
         .special_terms
         .contains(&Term::Status(EntryStatus::Missing));
     let missing_count = app.missing_count;
+    let saved_views = app.saved_views.clone();
+    let active_saved_view = app.active_saved_view;
 
     div()
         .id("sidebar")
@@ -140,6 +142,62 @@ pub fn render_sidebar(
                                 this.toggle_special_term(Term::Status(EntryStatus::Missing), cx);
                             }),
                         ))
+                    })
+                    .when(!saved_views.is_empty(), |s| {
+                        s.children(saved_views.into_iter().map(|sv| {
+                            let sv_id = sv.id;
+                            let is_active = active_saved_view == Some(sv_id);
+                            div()
+                                .id(SharedString::from(format!("sv-{sv_id}")))
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .h(px(ROW_H))
+                                .pl(px(10.0))
+                                .pr_2()
+                                .gap_2()
+                                .cursor_pointer()
+                                .bg(if is_active { p.selected } else { p.chrome })
+                                .when(!is_active, |el| el.hover(move |s| s.bg(p.control_hover)))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_context_menu(
+                                            ContextMenuTarget::SavedView(sv_id),
+                                            ev.position,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    Icon::default()
+                                        .data(BOOKMARK_ICON_SVG)
+                                        .with_size(Size::XSmall)
+                                        .flex_shrink_0()
+                                        .text_color(if is_active {
+                                            p.accent
+                                        } else {
+                                            p.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .text_color(if is_active {
+                                            p.text_primary
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .truncate()
+                                        .child(sv.name),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_saved_view(sv_id, window, cx);
+                                }))
+                        }))
                     }),
             )
         })

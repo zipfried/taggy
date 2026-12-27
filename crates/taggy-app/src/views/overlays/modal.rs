@@ -112,6 +112,52 @@ pub fn render_overlay(
                 .into_any_element(),
             true,
         ),
+        ModalKind::SaveView => (
+            380.0,
+            "Save View".to_string(),
+            None,
+            Icon::default()
+                .data(crate::views::icons::BOOKMARK_ICON_SVG)
+                .with_size(Size::XSmall)
+                .text_color(p.accent)
+                .into_any_element(),
+            true,
+        ),
+        ModalKind::RenameSavedView(_) => (
+            380.0,
+            "Rename View".to_string(),
+            None,
+            Icon::default()
+                .data(crate::views::icons::BOOKMARK_ICON_SVG)
+                .with_size(Size::XSmall)
+                .text_color(p.accent)
+                .into_any_element(),
+            true,
+        ),
+        ModalKind::EditTagAliases(tid) => {
+            let tag_name = app
+                .tag_paths
+                .get(tid)
+                .cloned()
+                .or_else(|| {
+                    app.tags
+                        .iter()
+                        .find(|t| t.id == *tid)
+                        .map(|t| t.name.clone())
+                })
+                .unwrap_or_else(|| "tag".to_string());
+            (
+                400.0,
+                "Edit Aliases".to_string(),
+                Some(tag_name),
+                div()
+                    .text_xs()
+                    .text_color(p.accent)
+                    .child("#")
+                    .into_any_element(),
+                true,
+            )
+        }
         ModalKind::Confirm { title, .. } => (
             400.0,
             title.clone(),
@@ -807,6 +853,7 @@ pub fn render_overlay(
                     .into_any_element(),
             )
         }
+        ModalKind::SaveView | ModalKind::RenameSavedView(_) | ModalKind::EditTagAliases(_) => None,
         ModalKind::Confirm {
             detail,
             confirm_label,
